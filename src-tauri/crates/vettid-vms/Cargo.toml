@@ -31,6 +31,12 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 # ids (the relay crate of this workspace).
 hkdf = "0.12"
 url = "2"
+# The short pairing code's two Argon2id derivations (VAULT-MESSAGING
+# §6.7.2): RustCrypto's argon2 (MIT/Apache-2.0), pure Rust, a maintained
+# implementation checked by the vault's pair-code.json vectors (the
+# lead's choice, GC #20690). Pinned exactly; the caller gives it its
+# 256 MiB of memory blocks, so a failed allocation is caught first.
+argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }
 vettid-relay = { path = "../vettid-relay" }
 
 [lints.rust]
