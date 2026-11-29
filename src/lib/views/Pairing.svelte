@@ -69,8 +69,9 @@
   }
 
   async function submit() {
-    // The pairing code is pasted as the phone shows it; the backend reads
-    // it (only surrounding whitespace is dropped).
+    // The 8-character code is typed, or the link pasted, as the phone
+    // shows it; the backend reads it (VAULT-MESSAGING §6.7.2's input rule:
+    // only surrounding whitespace is dropped here).
     inviteCode = inviteCode.trim();
     if (!inviteCode) return;
     stopElsewhere();
@@ -133,7 +134,8 @@
       <ol class="instructions">
         <li>Open VettID on your phone.</li>
         <li>Go to <strong>Devices &amp; agents</strong>, tap <strong>+</strong>, then <strong>Pair a desktop</strong>.</li>
-        <li>Copy the pairing code your phone shows, and paste it below.</li>
+        <!-- NEW TEXT (owner approval needed), as AGENT-PLAN §11's "Pairing, start". -->
+        <li>Type the pairing code your phone shows, or paste its link. The code expires 10 minutes after the phone showed it.</li>
       </ol>
 
       <input

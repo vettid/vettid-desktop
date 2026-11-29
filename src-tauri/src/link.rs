@@ -51,6 +51,32 @@ pub type DeviceSession = Session<Http, SystemClock>;
 /// NEW TEXT (owner approval needed): the pasted code isn't a desktop
 /// pairing code, can't be read, or has expired.
 pub const PAIR_CODE_NOTICE: &str = "This isn't a desktop pairing code, or it has expired. Start again from your phone.";
+/// The relay a short pairing code is redeemed on (VAULT-MESSAGING
+/// §6.7.2): the environment's, which staging and production share
+/// (RELAY-PROTOCOL §9). A vault on another relay pairs with its link: the
+/// code then fails with [`CODE_FAILED_NOTICE`], which points to the link.
+pub const PAIR_CODE_RELAY: &str = "https://relay.vettid.org";
+
+/// NEW TEXT (owner approval needed): a short code with a character
+/// outside the alphabet, refused before anything is sent (ENROLLMENT-CODES
+/// §3.1's text, as AGENT-PLAN §11 has it, as a sentence).
+pub const CODE_SYMBOL_NOTICE: &str = "Codes never contain 0, 1, I, L or O.";
+/// NEW TEXT (owner approval needed): every failure of a short code (wrong,
+/// expired, spent, cancelled, or for another relay), as AGENT-PLAN §11's
+/// "Code didn't work".
+pub const CODE_FAILED_NOTICE: &str =
+    "That code didn't work. Check it, or choose Show a link instead on your phone and paste the link here.";
+/// NEW TEXT (owner approval needed): the relay's salt list fails the clock
+/// check, as AGENT-PLAN §11's "Clock may be wrong".
+pub const CODE_CLOCK_NOTICE: &str =
+    "Couldn't check the code: this computer's clock may be wrong. Check it, or choose Show a link instead on your phone and paste the link here.";
+/// NEW TEXT (owner approval needed): the relay couldn't be reached for the
+/// salts or the redeem, as AGENT-PLAN §11's "Relay not reached".
+pub const CODE_RELAY_NOTICE: &str = "Couldn't reach the relay. Try again, or get a new code on your phone.";
+/// NEW TEXT (owner approval needed): the 256 MiB couldn't be reserved, as
+/// AGENT-PLAN §11's "Not enough memory".
+pub const CODE_MEMORY_NOTICE: &str =
+    "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.";
 /// NEW TEXT (owner approval needed): pairing while already paired.
 pub const PAIR_ALREADY_NOTICE: &str = "This desktop is already paired. To pair it again, log out in Settings first.";
 /// NEW TEXT (owner approval needed): the pairing failed for any other

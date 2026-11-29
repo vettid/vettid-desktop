@@ -25,7 +25,9 @@ VettID Desktop extends your VettID vault to desktop environments. Sessions are t
 
 ### Pairing (no creds shipped in the binary)
 
-The member's phone shows a desktop pairing code. The desktop reads it and pairs with the vault through the relay (VAULT-MESSAGING §6.7, `src-tauri/crates/vettid-device`): a handshake, a six-digit code the member compares on the phone, and the owner's approval there. The keys are made on the desktop and kept sealed under a data key that a platform protector wraps (see Credential Binding); with no protector available the desktop doesn't pair.
+The member's phone shows a desktop pairing code. The desktop reads it and pairs with the vault through the relay (VAULT-MESSAGING §6.7, `src-tauri/crates/vettid-device`): a handshake, a six-digit code the member compares on the phone, and the owner's approval there.
+
+The member types the phone's 8-character code (`XXXX-XXXX`, VAULT-MESSAGING §6.7.2), or pastes its link ("Show a link instead" on the phone). For a code, the desktop reads the relay's hourly salts, checks them against this computer's clock, derives the code's lookup tag with Argon2id (256 MB of memory, checked before anything is spent), redeems the code once at the relay, and opens what it gets under a key derived from the code. Then the handshake and the six-digit comparison follow, as for a link. Codes are redeemed only on the environment's relay, `relay.vettid.org`, which staging and production share: a vault on another relay pairs with its link, and its code says "That code didn't work…", which points to the link. The keys are made on the desktop and kept sealed under a data key that a platform protector wraps (see Credential Binding); with no protector available the desktop doesn't pair.
 
 ## Project Structure
 

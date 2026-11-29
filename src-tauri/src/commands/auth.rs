@@ -132,6 +132,11 @@ fn pair_notice(e: &PairError, store: Option<&CredentialError>) -> String {
     match e {
         PairError::Code(_) | PairError::NotForDesktop | PairError::Expired => link::PAIR_CODE_NOTICE.into(),
         PairError::AlreadyPaired => link::PAIR_ALREADY_NOTICE.into(),
+        PairError::CodeSymbol => link::CODE_SYMBOL_NOTICE.into(),
+        PairError::CodeFailed => link::CODE_FAILED_NOTICE.into(),
+        PairError::CodeClock => link::CODE_CLOCK_NOTICE.into(),
+        PairError::CodeRelay => link::CODE_RELAY_NOTICE.into(),
+        PairError::CodeMemory => link::CODE_MEMORY_NOTICE.into(),
         PairError::Rejected | PairError::TimedOut => e.to_string(),
         PairError::Store(_) => store.and_then(link::plain_store_notice).unwrap_or_else(|| link::PAIR_FAILED_NOTICE.into()),
         // The pending pairing's keys are removed at the next start too.
@@ -187,7 +192,7 @@ pub async fn register(
     // opens the store meanwhile. After it, the pairing count keeps unlock
     // away.
     let opening = state.opening.lock().await;
-    let started = vettid_device::pairing::start(code, &name, Http::new, &mut store, SystemClock).await;
+    let started = vettid_device::pairing::start(code, link::PAIR_CODE_RELAY, &name, Http::new, &mut store, SystemClock).await;
     drop(opening);
     let pairing = match started {
         Ok(p) => p,
@@ -1902,6 +1907,14 @@ mod tests {
         assert_eq!(pair_notice(&PairError::TimedOut, None), vettid_device::display::NOT_CONFIRMED);
         assert_eq!(pair_notice(&PairError::Expired, None), link::PAIR_CODE_NOTICE);
         assert_eq!(pair_notice(&PairError::AlreadyPaired, None), link::PAIR_ALREADY_NOTICE);
+        // The short code's five (VAULT-MESSAGING §6.7.2; AGENT-PLAN §11).
+        assert_eq!(pair_notice(&PairError::CodeSymbol, None), link::CODE_SYMBOL_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeFailed, None), link::CODE_FAILED_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeClock, None), link::CODE_CLOCK_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeRelay, None), link::CODE_RELAY_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeMemory, None), link::CODE_MEMORY_NOTICE);
+        assert_eq!(pair_notice(&PairError::NotCleared(Box::new(PairError::CodeFailed)), None), link::CODE_FAILED_NOTICE);
+        assert_eq!(link::PAIR_CODE_RELAY, vettid_vms::paircode::canonical_relay(link::PAIR_CODE_RELAY).unwrap(), "canonical");
         assert_eq!(pair_notice(&PairError::BadAnswer, None), link::PAIR_FAILED_NOTICE);
         let store = PairError::Store(StoreError::Io);
         assert_eq!(pair_notice(&store, Some(&CredentialError::NoProtector)), store::NO_PROTECTOR_NOTICE);

@@ -1032,10 +1032,11 @@ mod tests {
         )]);
         let got = client(&base).pair_code_salts().await.unwrap();
         assert_eq!(got, vec![PairCodeSalt { salt_id: "a12213d1".into(), epoch: 493044, nonce: vec![0xa0; 16] }]);
-        let s = seen.lock().unwrap();
-        assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("GET", "/v1/pair-code/salts"));
-        assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
-        drop(s);
+        {
+            let s = seen.lock().unwrap();
+            assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("GET", "/v1/pair-code/salts"));
+            assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
+        }
         let (base, _) = stub(vec![(200, r#"{"salts":[{"salt_id":"a12213d1","epoch":1,"nonce":"!"}]}"#)]);
         assert_eq!(client(&base).pair_code_salts().await.unwrap_err(), RelayError::Malformed);
         let (base, _) = stub(vec![(200, r#"{"list":[]}"#)]);
@@ -1056,12 +1057,13 @@ mod tests {
         let got = client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.unwrap();
         assert_eq!(got.claim_id, "q4f7m2xk5n3p6r7t2v4w6y7z3a");
         assert_eq!((got.salt, got.blob, got.expires_at.as_str()), (vec![0xa1; 16], vec![0, 1, 2], "2026-03-31T12:27:00Z"));
-        let s = seen.lock().unwrap();
-        assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("POST", "/v1/pair-code/redeem"));
-        assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
-        let body: serde_json::Value = serde_json::from_slice(&s[0].body).unwrap();
-        assert_eq!(body, serde_json::json!({"tags": [{"salt_id": "a12213d1", "tag": STANDARD.encode([7u8; 32])}]}));
-        drop(s);
+        {
+            let s = seen.lock().unwrap();
+            assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("POST", "/v1/pair-code/redeem"));
+            assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
+            let body: serde_json::Value = serde_json::from_slice(&s[0].body).unwrap();
+            assert_eq!(body, serde_json::json!({"tags": [{"salt_id": "a12213d1", "tag": STANDARD.encode([7u8; 32])}]}));
+        }
         for (status, body) in [(503, r#"{"code":"internal"}"#), (429, r#"{"code":"rate_limited","retry_after":1}"#)] {
             let (base, seen) = stub(vec![(status, body), (200, "{}")]);
             assert!(client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.is_err());
