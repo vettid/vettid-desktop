@@ -1,5 +1,6 @@
 //! The relay transport (RELAY-PROTOCOL §6, §7; VAULT-MESSAGING §8.6,
-//! §13.6): register, deposit, long-poll collect, ack, and the claim fetch.
+//! §13.6): register, deposit, long-poll collect, ack, the claim fetch, and
+//! the short pairing code's salt list and redeem (§6.9.1).
 //!
 //! - Every authenticated request is signed afresh for each attempt (§4.1).
 //! - Retries: `429 rate_limited`, `5xx` and transport errors, with full
@@ -295,6 +296,37 @@ pub struct Limits {
     pub open_token_max_lifetime_seconds: u64,
     pub max_claim_bytes: u64,
     pub claim_ttl_seconds: u64,
+    /// The relay offers short pairing codes (§6.9.1, 0.14.0).
+    pub pair_codes: bool,
+}
+
+/// One entry of the relay's pair-code salt list (§6.9.1), as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairCodeSalt {
+    pub salt_id: String,
+    pub epoch: i64,
+    pub nonce: Vec<u8>,
+}
+
+/// A redeemed code claim (§6.9.1): single fetch, deleted at the relay.
+/// `Debug` leaves out the salt and the blob.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedeemedClaim {
+    pub claim_id: String,
+    pub salt: Vec<u8>,
+    pub blob: Vec<u8>,
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for RedeemedClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedeemedClaim").field("claim_id", &self.claim_id).field("blob_len", &self.blob.len()).finish_non_exhaustive()
+    }
+}
+
+/// Whether `s` is a pair-code salt id: 8 lowercase hex characters.
+fn valid_salt_id(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 /// A registration (§6.1).
@@ -562,6 +594,73 @@ impl RelayClient {
         let resp = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await.map_err(|e| RelayError::from_reqwest(&e))?;
         let (_, bytes) = read_response(resp, MAX_CLAIM_BODY, &[200]).await?;
         Ok(bytes)
+    }
+
+    /// `GET /v1/pair-code/salts` (§6.9.1): the hourly lookup salts,
+    /// unsigned. The caller checks the list (VAULT-MESSAGING §6.7.2) before
+    /// it derives anything. Not retried here.
+    pub async fn pair_code_salts(&self) -> Result<Vec<PairCodeSalt>, RelayError> {
+        #[derive(Deserialize)]
+        struct Entry {
+            salt_id: String,
+            epoch: i64,
+            nonce: String,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            salts: Vec<Entry>,
+        }
+        let url = format!("{}/v1/pair-code/salts", self.base_url);
+        let resp = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await.map_err(|e| RelayError::from_reqwest(&e))?;
+        let (_, bytes) = read_response(resp, MAX_SMALL_BODY, &[200]).await?;
+        let w: Wire = serde_json::from_slice(&bytes).map_err(|_| RelayError::Malformed)?;
+        w.salts
+            .into_iter()
+            .map(|e| {
+                let nonce = STANDARD.decode(e.nonce).map_err(|_| RelayError::Malformed)?;
+                Ok(PairCodeSalt { salt_id: e.salt_id, epoch: e.epoch, nonce })
+            })
+            .collect()
+    }
+
+    /// `POST /v1/pair-code/redeem` (§6.9.1), unsigned, sent **once and
+    /// never retried**: a redeem that may have been answered spent the
+    /// code. Every failure of the code itself is `404 code_unknown`; a
+    /// `429`, a `5xx` or a transport error means the relay may not have
+    /// redeemed it (except a lost `200`). The tags are search material and
+    /// are never logged.
+    pub async fn pair_code_redeem(&self, tags: &[(String, [u8; 32])]) -> Result<RedeemedClaim, RelayError> {
+        #[derive(Deserialize)]
+        struct Wire {
+            claim_id: String,
+            salt: String,
+            blob: String,
+            expires_at: String,
+        }
+        if tags.is_empty() || tags.len() > 2 || tags.iter().any(|(id, _)| !valid_salt_id(id)) {
+            return Err(RelayError::Invalid);
+        }
+        let list: Vec<serde_json::Value> =
+            tags.iter().map(|(id, t)| serde_json::json!({ "salt_id": id, "tag": STANDARD.encode(t) })).collect();
+        let body = zeroize::Zeroizing::new(serde_json::json!({ "tags": list }).to_string().into_bytes());
+        let url = format!("{}/v1/pair-code/redeem", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| RelayError::from_reqwest(&e))?;
+        let (_, bytes) = read_response(resp, MAX_CLAIM_BODY, &[200]).await?;
+        let w: Wire = serde_json::from_slice(&bytes).map_err(|_| RelayError::Malformed)?;
+        Ok(RedeemedClaim {
+            claim_id: w.claim_id,
+            salt: STANDARD.decode(w.salt).map_err(|_| RelayError::Malformed)?,
+            blob: STANDARD.decode(w.blob).map_err(|_| RelayError::Malformed)?,
+            expires_at: w.expires_at,
+        })
     }
 
     /// Send `r`, retrying retryable failures (§7.2), each attempt signed
@@ -921,6 +1020,62 @@ mod tests {
         assert_eq!(s.len(), 1, "not retried");
         assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
         assert_eq!(s[0].header("user-agent"), Some(USER_AGENT));
+    }
+
+    /// The salt list: unsigned, read and decoded; a bad nonce or shape is
+    /// `Malformed`; an error is not retried.
+    #[tokio::test]
+    async fn pair_code_salts_are_read() {
+        let (base, seen) = stub(vec![(
+            200,
+            r#"{"salts":[{"salt_id":"a12213d1","epoch":493044,"nonce":"oKCgoKCgoKCgoKCgoKCgoA==","future":1}]}"#,
+        )]);
+        let got = client(&base).pair_code_salts().await.unwrap();
+        assert_eq!(got, vec![PairCodeSalt { salt_id: "a12213d1".into(), epoch: 493044, nonce: vec![0xa0; 16] }]);
+        let s = seen.lock().unwrap();
+        assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("GET", "/v1/pair-code/salts"));
+        assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
+        drop(s);
+        let (base, _) = stub(vec![(200, r#"{"salts":[{"salt_id":"a12213d1","epoch":1,"nonce":"!"}]}"#)]);
+        assert_eq!(client(&base).pair_code_salts().await.unwrap_err(), RelayError::Malformed);
+        let (base, _) = stub(vec![(200, r#"{"list":[]}"#)]);
+        assert_eq!(client(&base).pair_code_salts().await.unwrap_err(), RelayError::Malformed);
+        let (base, seen) = stub(vec![(503, r#"{"code":"internal"}"#), (200, "{}")]);
+        assert_eq!(client(&base).pair_code_salts().await.unwrap_err().code(), Some("internal"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "not retried");
+    }
+
+    /// A redeem is one unsigned POST with the tags, never retried, even
+    /// on a 5xx; its answer is decoded; bad tags are refused unsent.
+    #[tokio::test]
+    async fn pair_code_redeem_is_sent_once() {
+        let (base, seen) = stub(vec![(
+            200,
+            r#"{"claim_id":"q4f7m2xk5n3p6r7t2v4w6y7z3a","salt":"oaGhoaGhoaGhoaGhoaGhoQ==","blob":"AAEC","expires_at":"2026-03-31T12:27:00Z"}"#,
+        )]);
+        let got = client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.unwrap();
+        assert_eq!(got.claim_id, "q4f7m2xk5n3p6r7t2v4w6y7z3a");
+        assert_eq!((got.salt, got.blob, got.expires_at.as_str()), (vec![0xa1; 16], vec![0, 1, 2], "2026-03-31T12:27:00Z"));
+        let s = seen.lock().unwrap();
+        assert_eq!((s[0].method.as_str(), s[0].target.as_str()), ("POST", "/v1/pair-code/redeem"));
+        assert_eq!(s[0].header("x-vettid-sig"), None, "unsigned");
+        let body: serde_json::Value = serde_json::from_slice(&s[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({"tags": [{"salt_id": "a12213d1", "tag": STANDARD.encode([7u8; 32])}]}));
+        drop(s);
+        for (status, body) in [(503, r#"{"code":"internal"}"#), (429, r#"{"code":"rate_limited","retry_after":1}"#)] {
+            let (base, seen) = stub(vec![(status, body), (200, "{}")]);
+            assert!(client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.is_err());
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status}: not retried");
+        }
+        let (base, _) = stub(vec![(404, r#"{"code":"code_unknown"}"#)]);
+        assert_eq!(client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.unwrap_err().code(), Some("code_unknown"));
+        let c = client("http://127.0.0.1:1");
+        assert_eq!(c.pair_code_redeem(&[]).await.unwrap_err(), RelayError::Invalid);
+        assert_eq!(c.pair_code_redeem(&[("A12213D1".into(), [0; 32])]).await.unwrap_err(), RelayError::Invalid);
+        let three: Vec<(String, [u8; 32])> = (0..3).map(|_| ("a12213d1".to_string(), [0; 32])).collect();
+        assert_eq!(c.pair_code_redeem(&three).await.unwrap_err(), RelayError::Invalid);
+        assert_eq!(format!("{got:?}", got = RedeemedClaim { claim_id: "c".into(), salt: vec![1], blob: vec![2, 3], expires_at: "t".into() }),
+            r#"RedeemedClaim { claim_id: "c", blob_len: 2, .. }"#);
     }
 
     /// Ids are checked before they go into a path; a non-https base is

@@ -2,11 +2,16 @@
 //! Go device client does it (`client.startPairing`, `awaitHandshake`,
 //! `awaitPaired`):
 //!
-//! 1. Read the code the member's phone shows (QR or pasted), which must be
+//! 1. Read what the member typed or pasted: the 8-character code
+//!    (§6.7.2), or the link the phone shows (QR or pasted), which must be
 //!    a desktop pairing code (`t` = `d`) that hasn't expired.
 //! 2. Make fresh keys (identity, KEM, relay) and register this device's
-//!    mailbox on the code's relay.
-//! 3. Fetch the claim (single use) and open the bundle (§6.4).
+//!    mailbox on the code's relay. For a short code, before registering:
+//!    read the relay's hourly salts and check them, and reserve the
+//!    256 MiB the derivations need.
+//! 3. Fetch the claim (single use) and open the bundle (§6.4). For a
+//!    short code: derive its lookup tags, redeem it once, derive the blob
+//!    key, and open the blob as that claim.
 //! 4. Mint the vault's standing token ([`crate::token`]) and send
 //!    `hs.init` (purpose `desktop`) on the bundle's open token.
 //! 5. Collect `hs.resp` from the vault's relay key, check the request
@@ -36,7 +41,8 @@ use vettid_relay::client::{Message, RelayError};
 use vettid_relay::token::Token;
 use vettid_vms::envelope::{Envelope, Mode};
 use vettid_vms::handshake::{Epoch, HandshakeError, Initiator, InitiatorConfig, Purpose, RelayAddr, POLICY_VAULT_TO_DEVICE};
-use vettid_vms::invite::{open_bundle, InviteError, Kind, Qr};
+use vettid_vms::invite::{open_bundle, Bundle, InviteError, Kind, Qr};
+use vettid_vms::paircode::{self, CheckedSalt, Code, CodeError, Memory};
 use vettid_vms::strict_json::{self, Builder};
 use vettid_vms::suite::kem::PrivateKey;
 use zeroize::Zeroizing;
@@ -110,6 +116,23 @@ pub enum PairError {
     /// state (keys included) could not be removed: the caller must try
     /// again or tell the person.
     NotCleared(Box<PairError>),
+    /// A short code with a character outside the alphabet ("codes never
+    /// contain 0, 1, I, L or O"): refused before anything was sent.
+    CodeSymbol,
+    /// A short code that didn't work: the relay doesn't offer codes, its
+    /// salt list was refused (other than for the clock), the redeem
+    /// answered `code_unknown`, or the blob or bundle didn't check out.
+    /// The device learns nothing more (§6.7.2).
+    CodeFailed,
+    /// The relay's salt list failed the clock check: this computer's
+    /// clock may be wrong. Nothing was redeemed.
+    CodeClock,
+    /// The relay couldn't be reached for the salts or the redeem (a `429`,
+    /// a `5xx` or a network error). The redeem is never retried.
+    CodeRelay,
+    /// The 256 MiB the derivations need couldn't be reserved: nothing was
+    /// derived or redeemed, and the code isn't spent.
+    CodeMemory,
 }
 
 impl PairError {
@@ -141,6 +164,11 @@ impl std::fmt::Display for PairError {
             Self::Rejected => f.write_str(crate::display::REJECTED_ON_PHONE),
             Self::TimedOut => f.write_str(crate::display::NOT_CONFIRMED),
             Self::NotCleared(e) => write!(f, "{e}; and the pairing's stored keys could not be removed"),
+            Self::CodeSymbol => f.write_str("pairing: the code has a character outside the alphabet"),
+            Self::CodeFailed => f.write_str("pairing: the code did not work"),
+            Self::CodeClock => f.write_str("pairing: the relay's salt list failed the clock check"),
+            Self::CodeRelay => f.write_str("pairing: the relay could not be reached for the code"),
+            Self::CodeMemory => f.write_str("pairing: not enough memory to check the code"),
         }
     }
 }
@@ -278,8 +306,11 @@ async fn deposit(
     }
 }
 
-/// Start pairing from `code`: steps 1–5 above. `device_name` is this
-/// desktop's name, sent to the vault (the member sees it on their phone).
+/// Start pairing from `code`: steps 1–5 above. `code` is a short code or
+/// a link, by §6.7.2's input rule. `code_relay` is the relay a short code
+/// is redeemed on: the environment's (a vault on another relay pairs with
+/// its link). `device_name` is this desktop's name, sent to the vault (the
+/// member sees it on their phone).
 /// `make_transport` gets this device's new relay key. On any error nothing
 /// is left in `store` (or [`PairError::NotCleared`] says otherwise). A
 /// desktop that is already paired is refused (`AlreadyPaired`) before
@@ -287,6 +318,7 @@ async fn deposit(
 /// by an earlier, interrupted pairing is removed first.
 pub async fn start<T: Transport, C: Clock>(
     code: &str,
+    code_relay: &str,
     device_name: &str,
     make_transport: impl FnOnce(SigningKey) -> T,
     store: &mut impl Persist,
@@ -296,28 +328,60 @@ pub async fn start<T: Transport, C: Clock>(
         return Err(PairError::AlreadyPaired);
     }
     let now = clock.now();
-    let qr = Qr::parse_any(code).map_err(PairError::Code)?;
-    if qr.kind != Kind::Desktop {
-        return Err(PairError::NotForDesktop);
-    }
-    if qr.expired(now) {
-        return Err(PairError::Expired);
-    }
+    // §6.7.2's input rule: 8 characters left once spaces and hyphens are
+    // removed is a short code (refused at once for a bad character);
+    // anything else is a link.
+    let input = match paircode::normalize(code) {
+        Ok(c) => Input::Code(c),
+        Err(CodeError::BadSymbol) => return Err(PairError::CodeSymbol),
+        Err(CodeError::NotACode) => {
+            let qr = Qr::parse_any(code).map_err(PairError::Code)?;
+            if qr.kind != Kind::Desktop {
+                return Err(PairError::NotForDesktop);
+            }
+            if qr.expired(now) {
+                return Err(PairError::Expired);
+            }
+            Input::Link(qr)
+        }
+    };
+    // Fresh keys are local: nothing is registered or spent yet.
     let (ik_seed, kem_seed, relay_seed) = (seed()?, seed()?, seed()?);
     let ik = SigningKey::from_bytes(&ik_seed);
     let kem = PrivateKey::from_seed(&kem_seed).map_err(|_| PairError::Keys)?;
     let relay_key = SigningKey::from_bytes(&relay_seed);
     let own_pk = relay_key.verifying_key();
     let transport = make_transport(relay_key.clone());
-    let own_url = qr.relay.clone();
-    // The code's own expiry bounds these steps, and never more than a
-    // pairing window from now.
-    let code_exp = i64::try_from(qr.exp).ok().and_then(|e| DateTime::from_timestamp(e, 0)).unwrap_or(now);
-    let code_deadline = Deadline::new(&clock, code_exp.min(now + PAIRING_WINDOW));
-    let registration = retrying(&clock, &code_deadline, || transport.register(&own_url)).await?;
-    // Not retried: a claim is single-fetch, and a lost answer means it is gone.
-    let blob = transport.get_claim(&qr.relay, &qr.claim_id).await?;
-    let bundle = open_bundle(&blob, &qr, Kind::Desktop, clock.now()).map_err(PairError::Code)?;
+    let (own_url, registration, bundle) = match input {
+        Input::Link(qr) => {
+            let own_url = qr.relay.clone();
+            // The code's own expiry bounds these steps, and never more than a
+            // pairing window from now.
+            let code_exp = i64::try_from(qr.exp).ok().and_then(|e| DateTime::from_timestamp(e, 0)).unwrap_or(now);
+            let code_deadline = Deadline::new(&clock, code_exp.min(now + PAIRING_WINDOW));
+            let registration = retrying(&clock, &code_deadline, || transport.register(&own_url)).await?;
+            // Not retried: a claim is single-fetch, and a lost answer means it is gone.
+            let blob = transport.get_claim(&qr.relay, &qr.claim_id).await?;
+            let bundle = open_bundle(&blob, &qr, Kind::Desktop, clock.now()).map_err(PairError::Code)?;
+            (own_url, registration, bundle)
+        }
+        Input::Code(c) => {
+            let r = paircode::canonical_relay(code_relay).map_err(|_| PairError::CodeFailed)?;
+            // The salts and the memory before anything is registered or
+            // spent: nothing is derived from a refused list, and without
+            // the 256 MiB the code is not redeemed.
+            let salts = checked_salts(&transport, &r, now).await?;
+            let mem = Memory::reserve().map_err(|_| PairError::CodeMemory)?;
+            // A code lives 10 minutes from when the phone showed it.
+            let deadline = Deadline::new(&clock, now + PAIRING_WINDOW);
+            let registration = retrying(&clock, &deadline, || transport.register(&r)).await?;
+            if !registration.limits.pair_codes {
+                return Err(PairError::CodeFailed);
+            }
+            let bundle = redeem(&transport, &clock, c, &r, salts, mem).await?;
+            (r, registration, bundle)
+        }
+    };
     let vault = VaultRecord { ik: bundle.vault.ik, kem: bundle.vault.kem.clone(), relay: bundle.vault.relay.clone() };
 
     let now = clock.now();
@@ -413,6 +477,88 @@ pub async fn start<T: Transport, C: Clock>(
     // duplicate (it no longer decrypts under the finished handshake).
     let _ = transport.ack(&own_url, &resp_msg).await;
     Ok(Pairing { transport, clock, state, epoch: out.epoch, sas, inviter: bundle.hint_name.as_deref().and_then(shown_name) })
+}
+
+/// What the member gave: a short code or a link.
+enum Input {
+    Code(Code),
+    Link(Qr),
+}
+
+/// Read the relay's salt list and check it by this computer's clock
+/// (§6.7.2). A list refused for the clock is [`PairError::CodeClock`],
+/// any other refusal [`PairError::CodeFailed`]; a relay that can't be
+/// reached is [`PairError::CodeRelay`], and one that doesn't serve the
+/// route (`404`) doesn't offer codes. Not retried.
+async fn checked_salts<T: Transport>(transport: &T, r: &str, now: DateTime<Utc>) -> Result<Vec<CheckedSalt>, PairError> {
+    let list = match transport.pair_code_salts(r).await {
+        Ok(l) => l,
+        Err(RelayError::Relay { status: 404, .. }) | Err(RelayError::Malformed) | Err(RelayError::TooLarge) => {
+            return Err(PairError::CodeFailed)
+        }
+        Err(_) => return Err(PairError::CodeRelay),
+    };
+    let list: Vec<paircode::Salt> =
+        list.into_iter().map(|e| paircode::Salt { salt_id: e.salt_id, epoch: e.epoch, nonce: e.nonce }).collect();
+    paircode::check_salts(r, &list, now, &Default::default()).map_err(|e| match e {
+        paircode::SaltRefused::Clock => PairError::CodeClock,
+        _ => PairError::CodeFailed,
+    })
+}
+
+/// Derive the lookup tags (one per listed salt, one at a time), redeem the
+/// code **once**, then derive `x` and `k_w` and open the blob as the
+/// redeemed claim, under §6.4's bundle rules. The derivations run off the
+/// async runtime, one after another, in `mem`. Every failure of the code
+/// itself is [`PairError::CodeFailed`]; a relay that can't be reached at
+/// the redeem is [`PairError::CodeRelay`], and nothing is retried.
+async fn redeem<T: Transport, C: Clock>(
+    transport: &T,
+    clock: &C,
+    code: Code,
+    r: &str,
+    salts: Vec<CheckedSalt>,
+    mem: Memory,
+) -> Result<Bundle, PairError> {
+    let r_owned = r.to_string();
+    let code_t = code.clone();
+    let (tags, mut mem) = blocking(move || {
+        let mut mem = mem;
+        let mut tags: Vec<(String, Zeroizing<[u8; 32]>)> = Vec::with_capacity(salts.len());
+        for s in &salts {
+            let t = paircode::tag(Purpose::Desktop, &r_owned, &code_t, &s.s_r, &mut mem).map_err(|_| PairError::CodeFailed)?;
+            tags.push((s.salt_id.clone(), t));
+        }
+        Ok((tags, mem))
+    })
+    .await?;
+    let wire: Vec<(String, [u8; 32])> = tags.iter().map(|(id, t)| (id.clone(), **t)).collect();
+    let sent = transport.pair_code_redeem(r, &wire).await;
+    drop(wire);
+    drop(tags);
+    let claim = match sent {
+        Ok(c) => c,
+        Err(RelayError::Relay { status: 404, .. }) | Err(RelayError::Malformed) | Err(RelayError::TooLarge) | Err(RelayError::Invalid) => {
+            return Err(PairError::CodeFailed)
+        }
+        Err(_) => return Err(PairError::CodeRelay),
+    };
+    let r_owned = r.to_string();
+    let salt = claim.salt.clone();
+    let x = blocking(move || {
+        let x = paircode::x(Purpose::Desktop, &r_owned, &code, &salt, &mut mem).map_err(|_| PairError::CodeFailed)?;
+        drop(mem);
+        Ok(x)
+    })
+    .await?;
+    let kw = paircode::k_w(&x);
+    drop(x);
+    paircode::open(&kw, Purpose::Desktop, r, &claim.claim_id, &claim.salt, &claim.blob, clock.now()).map_err(|_| PairError::CodeFailed)
+}
+
+/// Run a derivation on the blocking pool, off the async runtime.
+async fn blocking<R: Send + 'static>(f: impl FnOnce() -> Result<R, PairError> + Send + 'static) -> Result<R, PairError> {
+    tokio::task::spawn_blocking(f).await.map_err(|_| PairError::CodeFailed)?
 }
 
 /// The relay sender, if `m` may be this handshake's `hs.resp`: a sealed
@@ -559,3 +705,5 @@ fn paired_body(body: &str) -> Option<(Paired, Zeroizing<String>)> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod code_tests;

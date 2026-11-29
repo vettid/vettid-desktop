@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::SigningKey;
 use vettid_relay::auth::{encode_key, mailbox_id};
-use vettid_relay::client::{DepositError, Limits, Message, Registration, RelayError};
+use vettid_relay::client::{DepositError, Limits, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError};
 use vettid_relay::token::Token;
 use vettid_vms::envelope::{new_ulid, open_sealed, Envelope, Inner, Mode, Sealer};
 use vettid_vms::handshake::{
@@ -40,6 +40,16 @@ pub(crate) struct Relay {
     pub(crate) claims: HashMap<String, Vec<u8>>,
     pub(crate) fetches: usize,
     pub(crate) log: Vec<String>,
+    /// The relay offers short pairing codes (its registration says so).
+    pub(crate) pair_codes: bool,
+    /// The pair-code salt list it answers.
+    pub(crate) pair_salts: Vec<PairCodeSalt>,
+    /// Live code claims: the tag, its salt id, and the claim.
+    pub(crate) code_claims: Vec<([u8; 32], String, RedeemedClaim)>,
+    /// Salt-list reads and redeems seen, and the tags of every redeem.
+    pub(crate) salt_reads: usize,
+    pub(crate) redeems: usize,
+    pub(crate) redeemed_tags: Vec<Vec<(String, [u8; 32])>>,
 }
 
 /// Failures to inject into one party's relay calls.
@@ -73,6 +83,9 @@ pub(crate) struct Faults {
     /// Take this many deposits, then answer them as a transport failure
     /// (`possibly_delivered`): stored at the relay, the answer lost.
     pub(crate) lost_answers: usize,
+    /// Answer the pair-code salt list, or the redeem, with this error.
+    pub(crate) salts_error: Option<RelayError>,
+    pub(crate) redeem_error: Option<RelayError>,
 }
 
 #[derive(Clone)]
@@ -92,7 +105,8 @@ impl Mem {
 impl Transport for Mem {
     async fn register(&self, _base: &str) -> Result<Registration, RelayError> {
         self.relay.lock().unwrap().mailboxes.entry(self.mailbox()).or_default();
-        Ok(Registration { mailbox_id: self.mailbox(), limits: Limits::default(), created: true })
+        let pair_codes = self.relay.lock().unwrap().pair_codes;
+        Ok(Registration { mailbox_id: self.mailbox(), limits: Limits { pair_codes, ..Limits::default() }, created: true })
     }
     async fn deposit(&self, _base: &str, mailbox: &str, _token: &Token, payload: &[u8]) -> Result<String, DepositError> {
         {
@@ -192,6 +206,31 @@ impl Transport for Mem {
         let mut r = self.relay.lock().unwrap();
         r.fetches += 1;
         r.claims.remove(claim_id).ok_or(RelayError::Relay { status: 404, code: "claim_unknown".into(), retry_after: None, quota: None })
+    }
+    async fn pair_code_salts(&self, _base: &str) -> Result<Vec<PairCodeSalt>, RelayError> {
+        if let Some(e) = self.faults.lock().unwrap().salts_error.clone() {
+            self.relay.lock().unwrap().salt_reads += 1;
+            return Err(e);
+        }
+        let mut r = self.relay.lock().unwrap();
+        r.salt_reads += 1;
+        r.log.push("pair-code salts".into());
+        Ok(r.pair_salts.clone())
+    }
+    async fn pair_code_redeem(&self, _base: &str, tags: &[(String, [u8; 32])]) -> Result<RedeemedClaim, RelayError> {
+        let fault = self.faults.lock().unwrap().redeem_error.clone();
+        let mut r = self.relay.lock().unwrap();
+        r.redeems += 1;
+        r.redeemed_tags.push(tags.to_vec());
+        r.log.push("pair-code redeem".into());
+        if let Some(e) = fault {
+            return Err(e);
+        }
+        let hit = r.code_claims.iter().position(|(t, id, _)| tags.iter().any(|(sid, tag)| sid == id && tag == t));
+        match hit {
+            Some(i) => Ok(r.code_claims.remove(i).2),
+            None => Err(RelayError::Relay { status: 404, code: "code_unknown".into(), retry_after: None, quota: None }),
+        }
     }
 }
 
@@ -304,6 +343,43 @@ impl Vault {
         self.mem.relay.lock().unwrap().claims.insert(claim_id.clone(), blob);
         let qr = Qr { kind, relay: URL.into(), claim_id, hash, key: Zeroizing::new(key), exp: bundle.exp.timestamp() as u64 };
         qr.link().unwrap()
+    }
+
+    /// A short code pairing (VAULT-MESSAGING §6.7.2), made as the vault
+    /// makes it at `now`: the hour's salt listed at the relay, the tag and
+    /// the blob sealed under the code, the claim stored. The relay offers
+    /// codes from then on. Returns the code as the phone shows it.
+    pub(crate) fn code_invite(&self, code: &str, now: DateTime<Utc>) -> String {
+        use vettid_vms::paircode;
+        let c = paircode::normalize(code).unwrap();
+        let ep = paircode::epoch(now);
+        let nonce = vec![0xa0u8; 16];
+        let s_r = paircode::salt_r(URL, ep, &nonce);
+        let sid = paircode::salt_id(&s_r);
+        let mut mem = paircode::Memory::reserve().unwrap();
+        let tag = paircode::tag(Purpose::Desktop, URL, &c, &s_r, &mut mem).unwrap();
+        let s_c = vec![0xa1u8; 16];
+        let x = paircode::x(Purpose::Desktop, URL, &c, &s_c, &mut mem).unwrap();
+        let kw = paircode::k_w(&x);
+        let claim_id = "q4f7m2xk5n3p6r7t2v4w6y7z3a".to_string();
+        let bundle = Bundle {
+            kind: Purpose::Desktop,
+            invite_id: new_ulid(Utc::now()).unwrap(),
+            remote: false,
+            vault: self.principal(),
+            token: "v4.public.b3Blbi10b2tlbg".into(),
+            exp: DateTime::from_timestamp(now.timestamp() + 600, 0).unwrap(),
+            hint_name: None,
+            service: false,
+        };
+        let bnonce = fresh_nonce().unwrap();
+        let mut blob = bnonce.to_vec();
+        blob.extend(seal_x(&kw, &bnonce, &paircode::aad("d", URL, &claim_id, &s_c), bundle.marshal().unwrap().as_bytes()).unwrap());
+        let mut r = self.mem.relay.lock().unwrap();
+        r.pair_codes = true;
+        r.pair_salts = vec![PairCodeSalt { salt_id: sid.clone(), epoch: ep, nonce }];
+        r.code_claims.push((*tag, sid, RedeemedClaim { claim_id, salt: s_c, blob, expires_at: String::new() }));
+        paircode::normalize(code).map(|_| code.to_string()).unwrap()
     }
 
     pub(crate) async fn next(&self) -> Message {
@@ -485,7 +561,7 @@ pub(crate) async fn handshake_done(
     clock: Ticking,
 ) -> Pairing<Mem, Ticking> {
     let code = vault.invite(Kind::Desktop, Utc::now() + TimeDelta::minutes(10), Some("Al's vault"));
-    let (pairing, ()) = tokio::join!(start(&code, "Work laptop", mem(relay, faults), store, clock), vault.answer_init());
+    let (pairing, ()) = tokio::join!(start(&code, URL, "Work laptop", mem(relay, faults), store, clock), vault.answer_init());
     let pairing = pairing.unwrap();
     assert_eq!(pairing.sas(), vault.check_fin().await, "both sides show the same code");
     pairing
