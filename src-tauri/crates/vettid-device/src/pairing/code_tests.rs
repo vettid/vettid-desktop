@@ -13,6 +13,13 @@ const CODE: &str = "K7QM-4XPZ";
 /// Each derivation takes 256 MiB: these tests take turns.
 static ARGON: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The desktop's pairing and the vault's side together, bounded: when
+/// the pairing fails early the vault would wait for ever, so the test
+/// fails instead of hanging.
+async fn joined<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> (A, B) {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(a, b) }).await.expect("the pairing hung")
+}
+
 fn relay_error(status: u16, code: &str) -> RelayError {
     RelayError::Relay { status, code: code.into(), retry_after: None, quota: None }
 }
@@ -27,7 +34,7 @@ async fn a_code_pairs() {
     let code = vault.code_invite(CODE, Utc::now());
     // Typed in lower case, with spaces around it.
     let typed = format!(" {} ", code.to_lowercase());
-    let (pairing, ()) = tokio::join!(start(&typed, URL, "Work laptop", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init());
+    let (pairing, ()) = joined(start(&typed, URL, "Work laptop", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init()).await;
     let pairing = pairing.unwrap();
     assert_eq!(pairing.sas(), vault.check_fin().await, "both sides show the same code");
     let r = relay.lock().unwrap();
@@ -112,7 +119,7 @@ async fn the_salts_are_read_first() {
         let mut store = MemStore::default();
         assert_eq!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), want, "{e:?}");
         let r = relay.lock().unwrap();
-        assert_eq!((r.salt_reads, r.redeems), (1, 0), "{e:?}");
+        assert_eq!((r.salt_reads, r.registers, r.redeems), (1, 0, 0), "read before anything is registered: {e:?}");
     }
 }
 
@@ -137,6 +144,7 @@ async fn a_refused_list_redeems_nothing() {
     let err = start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err();
     assert_eq!(err, PairError::CodeFailed);
     assert_eq!(relay.lock().unwrap().redeems, 0);
+    assert_eq!(relay.lock().unwrap().registers, 0, "a refused list registers nothing");
     assert!(store.data.is_none());
 }
 
@@ -212,7 +220,7 @@ async fn two_salts_near_the_hour_send_two_tags() {
     let at = DateTime::from_timestamp(next * 3600 - 60, 0).unwrap();
     vault.code_invite_listed(CODE, at, &[next - 1, next], next);
     let clock = Ticking::offset((at - Utc::now()).num_seconds());
-    let (pairing, ()) = tokio::join!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, clock), vault.answer_init());
+    let (pairing, ()) = joined(start(CODE, URL, "x", mem(&relay, &faults), &mut store, clock), vault.answer_init()).await;
     let pairing = pairing.unwrap();
     assert_eq!(pairing.sas(), vault.check_fin().await);
     let r = relay.lock().unwrap();
@@ -232,7 +240,56 @@ async fn a_hint_in_a_code_bundle_is_not_shown() {
     let mut store = MemStore::default();
     vault.code_hint = Some("Not your vault".into());
     vault.code_invite(CODE, Utc::now());
-    let (pairing, ()) = tokio::join!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init());
+    let (pairing, ()) = joined(start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init()).await;
     let pairing = pairing.unwrap();
     assert_eq!(pairing.inviter_name(), None);
+}
+
+/// The registration took two hours (it retries): the list checked before
+/// it is checked again by the clock, out of its window now, so nothing is
+/// derived or redeemed.
+#[tokio::test]
+async fn the_list_is_checked_again_after_a_slow_registration() {
+    let _turn = ARGON.lock().await;
+    let (relay, vault, faults) = setup();
+    vault.code_invite(CODE, Utc::now());
+    let clock = Ticking::new();
+    faults.lock().unwrap().register_takes = Some((clock.ticks.clone(), 2 * 3600));
+    let mut store = MemStore::default();
+    assert_eq!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, clock).await.unwrap_err(), PairError::CodeFailed);
+    let r = relay.lock().unwrap();
+    assert_eq!((r.salt_reads, r.registers, r.redeems), (1, 1, 0));
+    assert_eq!(r.code_claims.len(), 1, "the code is not spent");
+}
+
+/// Without the 256 MiB the code isn't redeemed: the memory text, and the
+/// code is not spent.
+#[tokio::test]
+async fn without_the_memory_the_code_is_not_redeemed() {
+    let _turn = ARGON.lock().await;
+    let (relay, vault, faults) = setup();
+    vault.code_invite(CODE, Utc::now());
+    let mut store = MemStore::default();
+    NO_MEMORY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err();
+    NO_MEMORY.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(err, PairError::CodeMemory);
+    let r = relay.lock().unwrap();
+    assert_eq!((r.salt_reads, r.redeems), (1, 0));
+    assert_eq!(r.code_claims.len(), 1, "the code is not spent");
+    assert!(store.data.is_none());
+}
+
+/// The bundle's `exp` is judged by this computer's clock: 11 minutes on,
+/// the 10-minute bundle has expired, after its one redeem.
+#[tokio::test]
+async fn an_expired_bundle_is_judged_by_this_clock() {
+    let _turn = ARGON.lock().await;
+    let (relay, vault, faults) = setup();
+    vault.code_invite(CODE, Utc::now());
+    let mut store = MemStore::default();
+    let err = start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::offset(11 * 60)).await.unwrap_err();
+    assert_eq!(err, PairError::CodeFailed);
+    assert_eq!(relay.lock().unwrap().redeems, 1);
+    assert!(store.data.is_none());
 }

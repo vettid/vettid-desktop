@@ -313,6 +313,14 @@ pub fn check_salts(r: &str, list: &[Salt], now: DateTime<Utc>, seen: &HashMap<i6
     Ok(out)
 }
 
+/// Whether every salt of a list [`check_salts`] passed is still in its
+/// listing window at `now`: a list checked before a slow step (the
+/// mailbox's registration can retry for minutes) is checked again just
+/// before anything is derived from it.
+pub fn still_listed(salts: &[CheckedSalt], now: DateTime<Utc>) -> bool {
+    !salts.is_empty() && salts.iter().all(|e| in_window(e.epoch, now))
+}
+
 /// Whether `epoch`'s listing window, widened by the skew on both sides,
 /// holds `now`.
 fn in_window(epoch: i64, now: DateTime<Utc>) -> bool {

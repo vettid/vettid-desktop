@@ -518,12 +518,17 @@ async fn checked_salts<T: Transport>(transport: &T, r: &str, now: DateTime<Utc>)
 /// code itself is [`PairError::CodeFailed`]; a relay that can't be
 /// reached at the redeem is [`PairError::CodeRelay`]; nothing is retried.
 async fn redeem<T: Transport, C: Clock>(transport: &T, clock: &C, code: Code, r: &str, salts: Vec<CheckedSalt>) -> Result<Bundle, PairError> {
+    // The list was checked before the registration, which can retry for
+    // minutes: checked again by the clock just before anything is derived.
+    if !paircode::still_listed(&salts, clock.now()) {
+        return Err(PairError::CodeFailed);
+    }
     let r_owned = r.to_string();
     let code_t = code.clone();
     // A panic in a derivation before the redeem spent nothing: it is the
     // failure text, as for any other unexpected failure here.
     let (tags, mem) = blocking(move || {
-        let mut mem = Memory::reserve().map_err(|_| PairError::CodeMemory)?;
+        let mut mem = reserve()?;
         let mut tags: Vec<(String, Zeroizing<[u8; 32]>)> = Vec::with_capacity(salts.len());
         for s in &salts {
             match paircode::tag(Purpose::Desktop, &r_owned, &code_t, &s.s_r, &mut mem) {
@@ -558,6 +563,20 @@ async fn redeem<T: Transport, C: Clock>(transport: &T, clock: &C, code: Code, r:
     // the vault's to show, so none is shown.
     bundle.hint_name = None;
     Ok(bundle)
+}
+
+/// Tests make the reservation fail (a real failure can't be forced).
+#[cfg(test)]
+pub(crate) static NO_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reserve the derivations' 256 MiB: too little memory is
+/// [`PairError::CodeMemory`], before anything is derived or redeemed.
+fn reserve() -> Result<Memory, PairError> {
+    #[cfg(test)]
+    if NO_MEMORY.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(PairError::CodeMemory);
+    }
+    Memory::reserve().map_err(|_| PairError::CodeMemory)
 }
 
 /// Run a derivation on the blocking pool, off the async runtime.

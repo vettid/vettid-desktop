@@ -230,6 +230,42 @@ fn derivation_inputs() {
     assert_eq!(x(Purpose::Desktop, "relay.vettid.org", &c, &[0; 16], &mut mem).unwrap_err(), DeriveError::Input);
 }
 
+/// A claim id not in the relay's form is refused by `open` before the
+/// blob is tried, even when the blob was sealed for exactly that id.
+#[test]
+fn open_refuses_a_claim_id_out_of_form() {
+    use crate::suite::aead::seal_x;
+    let v = vectors::load("pair-code");
+    let r = s(&v["r"]);
+    let sc = vectors::b64(&v["s_c_b64"]);
+    let kw: [u8; 32] = vectors::hex(&v["desktop"]["k_w_hex"]).try_into().unwrap();
+    let now = at(&v["created"]);
+    let json = s(&v["desktop"]["bundle_json"]);
+    for bad in ["Q4F7M2XK5N3P6R7T2V4W6Y7Z3A", "q4f7m2xk5n3p6r7t2v4w6y7z3b", "q4f7m2xk5n3p6r7t2v4w6y7z3"] {
+        assert!(!valid_claim_id(bad), "{bad}");
+        let nonce = [7u8; XNONCE_SIZE];
+        let mut blob = nonce.to_vec();
+        blob.extend_from_slice(&seal_x(&kw, &nonce, &aad("d", r, bad, &sc), json.as_bytes()).unwrap());
+        assert_eq!(open(&kw, Purpose::Desktop, r, bad, &sc, &blob, now).unwrap_err(), OpenError::Open, "{bad}");
+    }
+}
+
+/// A list checked a while ago is checked again by the clock: still in
+/// its window a few minutes on, not two hours on.
+#[test]
+fn a_list_is_still_listed_only_in_its_window() {
+    let v = vectors::load("pair-code");
+    let r = s(&v["r"]);
+    let now = at(&v["created"]);
+    let ep = epoch(now);
+    let nonce = vec![0xa0u8; NONCE_SIZE];
+    let list = vec![Salt { salt_id: salt_id(&salt_r(r, ep, &nonce)), epoch: ep, nonce }];
+    let checked = check_salts(r, &list, now, &Default::default()).unwrap();
+    assert!(still_listed(&checked, now + chrono::TimeDelta::minutes(10)));
+    assert!(!still_listed(&checked, now + chrono::TimeDelta::hours(3)));
+    assert!(!still_listed(&[], now));
+}
+
 /// The bundle rules after opening: another kind, `remote` true, expired.
 #[test]
 fn bundle_rules() {

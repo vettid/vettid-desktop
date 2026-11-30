@@ -39,11 +39,19 @@ pub struct AuthStatus {
     pub key_notices: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RegisterRequest {
-    /// The desktop pairing code the member's phone shows (VAULT-MESSAGING
-    /// §6.4: a link or the QR's text), pasted as it is.
+    /// What the member's phone shows, typed or pasted as it is: the
+    /// 8-character pairing code (VAULT-MESSAGING §6.7.2) or the pairing
+    /// link (§6.4, a link or the QR's text). `register` moves it into a
+    /// wiped buffer at once; `Debug` prints none of it.
     pub invite_code: String,
+}
+
+impl std::fmt::Debug for RegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterRequest").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +171,9 @@ pub async fn register(
     // #30: first, before anything that waits. A log-out from here on means
     // this pairing is not saved.
     let since = store::wipe_epoch();
+    // The code (or link) is a secret until it is spent: moved, not copied,
+    // into a buffer wiped when it drops, right after `start` returns.
+    let input = zeroize::Zeroizing::new(request.invite_code);
     let mark = reset_mark(&state);
     // Review MEDIUM 3: an unlock meanwhile leaves the device store alone.
     // #79: and a second pairing waits for this one to end.
@@ -184,7 +195,7 @@ pub async fn register(
     // Only the ASCII space, tab, CR and LF, which §6.7.2's input rule
     // removes anyway: nothing else is removed from a short code (a link's
     // own parse trims the same).
-    let code = request.invite_code.trim_matches([' ', '\t', '\r', '\n']);
+    let code = input.trim_matches([' ', '\t', '\r', '\n']);
     if code.is_empty() {
         return Ok(RegisterResponse::failed(link::PAIR_CODE_NOTICE));
     }
@@ -197,6 +208,8 @@ pub async fn register(
     let opening = state.opening.lock().await;
     let started = vettid_device::pairing::start(code, link::PAIR_CODE_RELAY, &name, Http::new, &mut store, SystemClock).await;
     drop(opening);
+    // Spent or refused either way: not kept through the approval wait.
+    drop(input);
     let pairing = match started {
         Ok(p) => p,
         Err(e) => {
@@ -1253,6 +1266,14 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<AuthStatus, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code (or link) the member typed is never printed.
+    #[test]
+    fn a_register_request_prints_no_code() {
+        let request: RegisterRequest = serde_json::from_str(r#"{"invite_code":"K7QM-4XPZ"}"#).unwrap();
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("K7QM") && !shown.contains("4XPZ"), "{shown}");
+    }
 
     #[test]
     fn logout_notice_never_claims_what_did_not_happen() {

@@ -112,6 +112,9 @@
     } catch (e: any) {
       step = 'error';
       errorMessage = e.toString();
+    } finally {
+      // Spent or refused: the code isn't kept on this screen.
+      inviteCode = '';
     }
   }
 

@@ -46,6 +46,8 @@ pub(crate) struct Relay {
     pub(crate) pair_salts: Vec<PairCodeSalt>,
     /// Live code claims: the tag, its salt id, and the claim.
     pub(crate) code_claims: Vec<([u8; 32], String, RedeemedClaim)>,
+    /// The desktop's registrations.
+    pub(crate) registers: usize,
     /// Salt-list reads and redeems seen, and the tags of every redeem.
     pub(crate) salt_reads: usize,
     pub(crate) redeems: usize,
@@ -86,6 +88,9 @@ pub(crate) struct Faults {
     /// Answer the pair-code salt list, or the redeem, with this error.
     pub(crate) salts_error: Option<RelayError>,
     pub(crate) redeem_error: Option<RelayError>,
+    /// Move this clock on by this many seconds at the next registration
+    /// (a registration that took that long).
+    pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
 }
 
 #[derive(Clone)]
@@ -104,6 +109,12 @@ impl Mem {
 
 impl Transport for Mem {
     async fn register(&self, _base: &str) -> Result<Registration, RelayError> {
+        if let Some((ticks, secs)) = self.faults.lock().unwrap().register_takes.take() {
+            ticks.fetch_add(secs, Ordering::SeqCst);
+        }
+        if self.name == "desktop" {
+            self.relay.lock().unwrap().registers += 1;
+        }
         self.relay.lock().unwrap().mailboxes.entry(self.mailbox()).or_default();
         let pair_codes = self.relay.lock().unwrap().pair_codes;
         Ok(Registration { mailbox_id: self.mailbox(), limits: Limits { pair_codes, ..Limits::default() }, created: true })
