@@ -33,6 +33,10 @@ hkdf = "0.12"
 url = "2"
 vettid-relay = { path = "../vettid-relay" }
 
+[lints.rust]
+# Set in .cargo/config.toml; checked in src/lib.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(curve25519_dalek_backend, values("serial"))'] }
+
 [dev-dependencies]
 hex = "0.4"
 rand_core = "0.10"

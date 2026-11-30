@@ -11,6 +11,14 @@
 //! Nothing here logs. Secret types print nothing in `Debug` and are wiped
 //! when dropped.
 
+// curve25519-dalek must be built with its serial backend (RUSTSEC-2026-0620,
+// a wrong result in the AVX-512 one); the repository's .cargo/config.toml
+// sets the cfg for every crate. A build without it (a RUSTFLAGS or a
+// target's rustflags replacing that list, or cargo run from outside the
+// repository) stops here.
+#[cfg(not(curve25519_dalek_backend = "serial"))]
+compile_error!("build with --cfg curve25519_dalek_backend=\"serial\" (.cargo/config.toml): RUSTSEC-2026-0620");
+
 pub mod envelope;
 pub mod handshake;
 pub mod invite;
