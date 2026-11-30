@@ -16,4 +16,11 @@ ignore = [
     # that the tauri 2.11.1 fix can merge. The scan's expiry check passes it
     # through 2026-12-05 and fails the scan from 2026-12-06 while it is here.
     "RUSTSEC-2026-0592",
+    # RUSTSEC-2026-0620 expires 2026-12-13
+    # curve25519-dalek 4.1.3 and 5.0.0: a wrong result from scalar
+    # multiplication in the AVX-512 backend. The serial backend is forced in
+    # .cargo/config.toml, so that code is never built; bump to 5.1.x once it
+    # is 14 days old (5.1.0 was published 2026-11-29). 4.1.3 has no fixed
+    # release: it keeps the serial cfg until ed25519-dalek moves to 5.
+    "RUSTSEC-2026-0620",
 ]
