@@ -609,7 +609,7 @@ impl Transport for FakeVault {
         Err(RelayError::Invalid)
     }
 
-    async fn pair_code_redeem(&self, _base: &str, _tags: &[(String, [u8; 32])]) -> Result<RedeemedClaim, RelayError> {
+    async fn pair_code_redeem(&self, _base: &str, _tags: &[(String, zeroize::Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         Err(RelayError::Invalid)
     }
 }

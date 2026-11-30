@@ -2,13 +2,16 @@
 //! in-memory relay and the test vault: the salts, the memory, the one
 //! redeem, the blob opened, then the same handshake and SAS as a link.
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
 use crate::store::MemStore;
 use crate::testutil::*;
 
 const CODE: &str = "K7QM-4XPZ";
+
+/// Each derivation takes 256 MiB: these tests take turns.
+static ARGON: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn relay_error(status: u16, code: &str) -> RelayError {
     RelayError::Relay { status, code: code.into(), retry_after: None, quota: None }
@@ -18,6 +21,7 @@ fn relay_error(status: u16, code: &str) -> RelayError {
 /// one tag, the blob opened, then the handshake and the SAS as for a link.
 #[tokio::test]
 async fn a_code_pairs() {
+    let _turn = ARGON.lock().await;
     let (relay, mut vault, faults) = setup();
     let mut store = MemStore::default();
     let code = vault.code_invite(CODE, Utc::now());
@@ -41,6 +45,7 @@ async fn a_code_pairs() {
 /// ASCII. Something longer is read as a link.
 #[tokio::test]
 async fn a_bad_code_is_refused_before_anything() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     let mut store = MemStore::default();
@@ -60,6 +65,7 @@ async fn a_bad_code_is_refused_before_anything() {
 /// code didn't work", and nothing kept.
 #[tokio::test]
 async fn a_wrong_code_did_not_work() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     let mut store = MemStore::default();
@@ -75,6 +81,7 @@ async fn a_wrong_code_did_not_work() {
 /// reach the relay", sent once, never retried.
 #[tokio::test]
 async fn a_relay_failure_at_the_redeem_is_not_retried() {
+    let _turn = ARGON.lock().await;
     for e in [relay_error(503, "internal"), relay_error(429, "rate_limited"), RelayError::Transport] {
         let (relay, vault, faults) = setup();
         vault.code_invite(CODE, Utc::now());
@@ -92,6 +99,7 @@ async fn a_relay_failure_at_the_redeem_is_not_retried() {
 /// "That code didn't work". Nothing is redeemed.
 #[tokio::test]
 async fn the_salts_are_read_first() {
+    let _turn = ARGON.lock().await;
     for (e, want) in [
         (relay_error(503, "internal"), PairError::CodeRelay),
         (RelayError::Transport, PairError::CodeRelay),
@@ -113,6 +121,7 @@ async fn the_salts_are_read_first() {
 /// or redeemed from a refused list.
 #[tokio::test]
 async fn a_refused_list_redeems_nothing() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     let mut store = MemStore::default();
@@ -134,6 +143,7 @@ async fn a_refused_list_redeems_nothing() {
 /// A relay whose registration doesn't offer codes: nothing is redeemed.
 #[tokio::test]
 async fn a_relay_without_codes_redeems_nothing() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     relay.lock().unwrap().pair_codes = false;
@@ -147,6 +157,7 @@ async fn a_relay_without_codes_redeems_nothing() {
 /// its link). A relay setting that isn't a relay URL works no code.
 #[tokio::test]
 async fn the_code_belongs_to_its_relay() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     let mut store = MemStore::default();
@@ -162,6 +173,7 @@ async fn the_code_belongs_to_its_relay() {
 /// back another claim id) is "That code didn't work", and nothing is kept.
 #[tokio::test]
 async fn a_blob_that_does_not_open_did_not_work() {
+    let _turn = ARGON.lock().await;
     let (relay, vault, faults) = setup();
     vault.code_invite(CODE, Utc::now());
     relay.lock().unwrap().code_claims[0].2.claim_id = "q4f7m2xk5n3p6r7t2v4w6y7z3e".into();
@@ -175,6 +187,7 @@ async fn a_blob_that_does_not_open_did_not_work() {
 /// code is not spent.
 #[tokio::test]
 async fn an_already_paired_desktop_spends_no_code() {
+    let _turn = ARGON.lock().await;
     let (relay, mut vault, faults) = setup();
     let mut store = MemStore::default();
     let pairing = handshake_done(&relay, &mut vault, &faults, &mut store, Ticking::new()).await;
@@ -185,4 +198,41 @@ async fn an_already_paired_desktop_spends_no_code() {
     assert_eq!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::AlreadyPaired);
     let r = relay.lock().unwrap();
     assert_eq!((r.salt_reads, r.redeems), (0, 0));
+}
+
+/// Near the hour the relay lists two salts: a tag is derived and sent for
+/// each, in one redeem, and the claim made under the second one pairs.
+#[tokio::test]
+async fn two_salts_near_the_hour_send_two_tags() {
+    let _turn = ARGON.lock().await;
+    let (relay, mut vault, faults) = setup();
+    let mut store = MemStore::default();
+    // 60 s before the next hour: both hours are listed.
+    let next = vettid_vms::paircode::epoch(Utc::now()) + 1;
+    let at = DateTime::from_timestamp(next * 3600 - 60, 0).unwrap();
+    vault.code_invite_listed(CODE, at, &[next - 1, next], next);
+    let clock = Ticking::offset((at - Utc::now()).num_seconds());
+    let (pairing, ()) = tokio::join!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, clock), vault.answer_init());
+    let pairing = pairing.unwrap();
+    assert_eq!(pairing.sas(), vault.check_fin().await);
+    let r = relay.lock().unwrap();
+    assert_eq!(r.redeems, 1, "one redeem");
+    let ids: Vec<&str> = r.redeemed_tags[0].iter().map(|(id, _)| id.as_str()).collect();
+    let listed: Vec<&str> = r.pair_salts.iter().map(|e| e.salt_id.as_str()).collect();
+    assert_eq!(ids, listed, "a tag for each listed salt, in its order");
+    assert_ne!(r.redeemed_tags[0][0].1, r.redeemed_tags[0][1].1, "each tag under its own salt");
+}
+
+/// The bundle of a code carries no hint (§6.7.2): a name in one is not
+/// shown.
+#[tokio::test]
+async fn a_hint_in_a_code_bundle_is_not_shown() {
+    let _turn = ARGON.lock().await;
+    let (relay, mut vault, faults) = setup();
+    let mut store = MemStore::default();
+    vault.code_hint = Some("Not your vault".into());
+    vault.code_invite(CODE, Utc::now());
+    let (pairing, ()) = tokio::join!(start(CODE, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init());
+    let pairing = pairing.unwrap();
+    assert_eq!(pairing.inviter_name(), None);
 }

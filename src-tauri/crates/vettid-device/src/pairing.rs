@@ -7,11 +7,11 @@
 //!    a desktop pairing code (`t` = `d`) that hasn't expired.
 //! 2. Make fresh keys (identity, KEM, relay) and register this device's
 //!    mailbox on the code's relay. For a short code, before registering:
-//!    read the relay's hourly salts and check them, and reserve the
-//!    256 MiB the derivations need.
+//!    read the relay's hourly salts and check them.
 //! 3. Fetch the claim (single use) and open the bundle (§6.4). For a
-//!    short code: derive its lookup tags, redeem it once, derive the blob
-//!    key, and open the blob as that claim.
+//!    short code: reserve the 256 MiB the derivations need (nothing is
+//!    redeemed without it), derive its lookup tags, redeem it once,
+//!    derive the blob key, and open the blob as that claim.
 //! 4. Mint the vault's standing token ([`crate::token`]) and send
 //!    `hs.init` (purpose `desktop`) on the bundle's open token.
 //! 5. Collect `hs.resp` from the vault's relay key, check the request
@@ -367,18 +367,16 @@ pub async fn start<T: Transport, C: Clock>(
         }
         Input::Code(c) => {
             let r = paircode::canonical_relay(code_relay).map_err(|_| PairError::CodeFailed)?;
-            // The salts and the memory before anything is registered or
-            // spent: nothing is derived from a refused list, and without
-            // the 256 MiB the code is not redeemed.
+            // The salts before anything is registered or spent: nothing
+            // is derived from a refused list.
             let salts = checked_salts(&transport, &r, now).await?;
-            let mem = Memory::reserve().map_err(|_| PairError::CodeMemory)?;
             // A code lives 10 minutes from when the phone showed it.
             let deadline = Deadline::new(&clock, now + PAIRING_WINDOW);
             let registration = retrying(&clock, &deadline, || transport.register(&r)).await?;
             if !registration.limits.pair_codes {
                 return Err(PairError::CodeFailed);
             }
-            let bundle = redeem(&transport, &clock, c, &r, salts, mem).await?;
+            let bundle = redeem(&transport, &clock, c, &r, salts).await?;
             (r, registration, bundle)
         }
     };
@@ -485,19 +483,24 @@ enum Input {
     Link(Qr),
 }
 
+/// A relay call of the short code that failed: "Couldn't reach the relay"
+/// for what §6.7.2 calls so (a `429`, a `5xx`, a network error), and
+/// "That code didn't work" for every other answer (a `404 code_unknown`,
+/// any other `4xx`, a malformed or oversized body).
+fn code_relay_error(e: &RelayError) -> PairError {
+    match e {
+        RelayError::Relay { status, .. } if *status == 429 || *status >= 500 => PairError::CodeRelay,
+        RelayError::Connect | RelayError::Transport => PairError::CodeRelay,
+        _ => PairError::CodeFailed,
+    }
+}
+
 /// Read the relay's salt list and check it by this computer's clock
 /// (§6.7.2). A list refused for the clock is [`PairError::CodeClock`],
-/// any other refusal [`PairError::CodeFailed`]; a relay that can't be
-/// reached is [`PairError::CodeRelay`], and one that doesn't serve the
-/// route (`404`) doesn't offer codes. Not retried.
+/// any other refusal [`PairError::CodeFailed`]; a failed read is as
+/// [`code_relay_error`] says. Not retried.
 async fn checked_salts<T: Transport>(transport: &T, r: &str, now: DateTime<Utc>) -> Result<Vec<CheckedSalt>, PairError> {
-    let list = match transport.pair_code_salts(r).await {
-        Ok(l) => l,
-        Err(RelayError::Relay { status: 404, .. }) | Err(RelayError::Malformed) | Err(RelayError::TooLarge) => {
-            return Err(PairError::CodeFailed)
-        }
-        Err(_) => return Err(PairError::CodeRelay),
-    };
+    let list = transport.pair_code_salts(r).await.map_err(|e| code_relay_error(&e))?;
     let list: Vec<paircode::Salt> =
         list.into_iter().map(|e| paircode::Salt { salt_id: e.salt_id, epoch: e.epoch, nonce: e.nonce }).collect();
     paircode::check_salts(r, &list, now, &Default::default()).map_err(|e| match e {
@@ -506,59 +509,66 @@ async fn checked_salts<T: Transport>(transport: &T, r: &str, now: DateTime<Utc>)
     })
 }
 
-/// Derive the lookup tags (one per listed salt, one at a time), redeem the
-/// code **once**, then derive `x` and `k_w` and open the blob as the
-/// redeemed claim, under §6.4's bundle rules. The derivations run off the
-/// async runtime, one after another, in `mem`. Every failure of the code
-/// itself is [`PairError::CodeFailed`]; a relay that can't be reached at
-/// the redeem is [`PairError::CodeRelay`], and nothing is retried.
-async fn redeem<T: Transport, C: Clock>(
-    transport: &T,
-    clock: &C,
-    code: Code,
-    r: &str,
-    salts: Vec<CheckedSalt>,
-    mem: Memory,
-) -> Result<Bundle, PairError> {
+/// Reserve the 256 MiB and derive the lookup tags (one per listed salt,
+/// one at a time), redeem the code **once**, then derive `x` and `k_w` and
+/// open the blob as the redeemed claim, under §6.4's bundle rules. The
+/// memory is reserved, used, wiped and freed only on the blocking pool,
+/// never on the async runtime, and never twice at once. Without it the
+/// code is not redeemed ([`PairError::CodeMemory`]). Every failure of the
+/// code itself is [`PairError::CodeFailed`]; a relay that can't be
+/// reached at the redeem is [`PairError::CodeRelay`]; nothing is retried.
+async fn redeem<T: Transport, C: Clock>(transport: &T, clock: &C, code: Code, r: &str, salts: Vec<CheckedSalt>) -> Result<Bundle, PairError> {
     let r_owned = r.to_string();
     let code_t = code.clone();
-    let (tags, mut mem) = blocking(move || {
-        let mut mem = mem;
+    // A panic in a derivation before the redeem spent nothing: it is the
+    // failure text, as for any other unexpected failure here.
+    let (tags, mem) = blocking(move || {
+        let mut mem = Memory::reserve().map_err(|_| PairError::CodeMemory)?;
         let mut tags: Vec<(String, Zeroizing<[u8; 32]>)> = Vec::with_capacity(salts.len());
         for s in &salts {
-            let t = paircode::tag(Purpose::Desktop, &r_owned, &code_t, &s.s_r, &mut mem).map_err(|_| PairError::CodeFailed)?;
-            tags.push((s.salt_id.clone(), t));
+            match paircode::tag(Purpose::Desktop, &r_owned, &code_t, &s.s_r, &mut mem) {
+                Ok(t) => tags.push((s.salt_id.clone(), t)),
+                Err(_) => return Err(PairError::CodeFailed),
+            }
         }
         Ok((tags, mem))
     })
     .await?;
-    let wire: Vec<(String, [u8; 32])> = tags.iter().map(|(id, t)| (id.clone(), **t)).collect();
-    let sent = transport.pair_code_redeem(r, &wire).await;
-    drop(wire);
+    let sent = transport.pair_code_redeem(r, &tags).await;
     drop(tags);
     let claim = match sent {
         Ok(c) => c,
-        Err(RelayError::Relay { status: 404, .. }) | Err(RelayError::Malformed) | Err(RelayError::TooLarge) | Err(RelayError::Invalid) => {
-            return Err(PairError::CodeFailed)
+        Err(e) => {
+            free(mem);
+            return Err(code_relay_error(&e));
         }
-        Err(_) => return Err(PairError::CodeRelay),
     };
     let r_owned = r.to_string();
     let salt = claim.salt.clone();
     let x = blocking(move || {
-        let x = paircode::x(Purpose::Desktop, &r_owned, &code, &salt, &mut mem).map_err(|_| PairError::CodeFailed)?;
-        drop(mem);
-        Ok(x)
+        let mut mem = mem;
+        paircode::x(Purpose::Desktop, &r_owned, &code, &salt, &mut mem).map_err(|_| PairError::CodeFailed)
     })
     .await?;
     let kw = paircode::k_w(&x);
     drop(x);
-    paircode::open(&kw, Purpose::Desktop, r, &claim.claim_id, &claim.salt, &claim.blob, clock.now()).map_err(|_| PairError::CodeFailed)
+    let mut bundle =
+        paircode::open(&kw, Purpose::Desktop, r, &claim.claim_id, &claim.salt, &claim.blob, clock.now()).map_err(|_| PairError::CodeFailed)?;
+    // A code's bundle has no `hint` (§6.7.2, §13.6): a name in one is not
+    // the vault's to show, so none is shown.
+    bundle.hint_name = None;
+    Ok(bundle)
 }
 
 /// Run a derivation on the blocking pool, off the async runtime.
 async fn blocking<R: Send + 'static>(f: impl FnOnce() -> Result<R, PairError> + Send + 'static) -> Result<R, PairError> {
     tokio::task::spawn_blocking(f).await.map_err(|_| PairError::CodeFailed)?
+}
+
+/// Wipe and free the derivations' memory on the blocking pool, not on the
+/// async runtime (it is 256 MiB).
+fn free(mem: Memory) {
+    drop(tokio::task::spawn_blocking(move || drop(mem)));
 }
 
 /// The relay sender, if `m` may be this handshake's `hs.resp`: a sealed

@@ -217,16 +217,16 @@ impl Transport for Mem {
         r.log.push("pair-code salts".into());
         Ok(r.pair_salts.clone())
     }
-    async fn pair_code_redeem(&self, _base: &str, tags: &[(String, [u8; 32])]) -> Result<RedeemedClaim, RelayError> {
+    async fn pair_code_redeem(&self, _base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         let fault = self.faults.lock().unwrap().redeem_error.clone();
         let mut r = self.relay.lock().unwrap();
         r.redeems += 1;
-        r.redeemed_tags.push(tags.to_vec());
+        r.redeemed_tags.push(tags.iter().map(|(id, t)| (id.clone(), **t)).collect());
         r.log.push("pair-code redeem".into());
         if let Some(e) = fault {
             return Err(e);
         }
-        let hit = r.code_claims.iter().position(|(t, id, _)| tags.iter().any(|(sid, tag)| sid == id && tag == t));
+        let hit = r.code_claims.iter().position(|(t, id, _)| tags.iter().any(|(sid, tag)| sid == id && **tag == *t));
         match hit {
             Some(i) => Ok(r.code_claims.remove(i).2),
             None => Err(RelayError::Relay { status: 404, code: "code_unknown".into(), retry_after: None, quota: None }),
@@ -295,6 +295,8 @@ pub(crate) struct Vault {
     pub(crate) rekey: Option<(PrivateKey, Vec<u8>, Zeroizing<[u8; 32]>)>,
     /// The epoch before the last rekey.
     pub(crate) old: Option<Epoch>,
+    /// A hint to plant in a code bundle (a vault never sends one).
+    pub(crate) code_hint: Option<String>,
 }
 
 impl Vault {
@@ -310,6 +312,7 @@ impl Vault {
             handshake: None,
             rekey: None,
             old: None,
+            code_hint: None,
         }
     }
 
@@ -350,11 +353,21 @@ impl Vault {
     /// the blob sealed under the code, the claim stored. The relay offers
     /// codes from then on. Returns the code as the phone shows it.
     pub(crate) fn code_invite(&self, code: &str, now: DateTime<Utc>) -> String {
+        let ep = vettid_vms::paircode::epoch(now);
+        self.code_invite_listed(code, now, &[ep], ep)
+    }
+
+    /// [`Vault::code_invite`] with the relay listing the salts of `listed`
+    /// (one or two hours) and the claim made under `under`'s.
+    pub(crate) fn code_invite_listed(&self, code: &str, now: DateTime<Utc>, listed: &[i64], under: i64) -> String {
         use vettid_vms::paircode;
         let c = paircode::normalize(code).unwrap();
-        let ep = paircode::epoch(now);
-        let nonce = vec![0xa0u8; 16];
-        let s_r = paircode::salt_r(URL, ep, &nonce);
+        let nonce_of = |e: i64| vec![(e & 0xff) as u8; 16];
+        let salts: Vec<PairCodeSalt> = listed
+            .iter()
+            .map(|e| PairCodeSalt { salt_id: paircode::salt_id(&paircode::salt_r(URL, *e, &nonce_of(*e))), epoch: *e, nonce: nonce_of(*e) })
+            .collect();
+        let s_r = paircode::salt_r(URL, under, &nonce_of(under));
         let sid = paircode::salt_id(&s_r);
         let mut mem = paircode::Memory::reserve().unwrap();
         let tag = paircode::tag(Purpose::Desktop, URL, &c, &s_r, &mut mem).unwrap();
@@ -369,7 +382,7 @@ impl Vault {
             vault: self.principal(),
             token: "v4.public.b3Blbi10b2tlbg".into(),
             exp: DateTime::from_timestamp(now.timestamp() + 600, 0).unwrap(),
-            hint_name: None,
+            hint_name: self.code_hint.clone(),
             service: false,
         };
         let bnonce = fresh_nonce().unwrap();
@@ -377,7 +390,7 @@ impl Vault {
         blob.extend(seal_x(&kw, &bnonce, &paircode::aad("d", URL, &claim_id, &s_c), bundle.marshal().unwrap().as_bytes()).unwrap());
         let mut r = self.mem.relay.lock().unwrap();
         r.pair_codes = true;
-        r.pair_salts = vec![PairCodeSalt { salt_id: sid.clone(), epoch: ep, nonce }];
+        r.pair_salts = salts;
         r.code_claims.push((*tag, sid, RedeemedClaim { claim_id, salt: s_c, blob, expires_at: String::new() }));
         paircode::normalize(code).map(|_| code.to_string()).unwrap()
     }

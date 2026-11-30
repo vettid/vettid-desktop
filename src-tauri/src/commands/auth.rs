@@ -181,7 +181,10 @@ pub async fn register(
 
     // The code is read as it is (it holds base64): only surrounding
     // whitespace from a paste is dropped.
-    let code = request.invite_code.trim();
+    // Only the ASCII space, tab, CR and LF, which §6.7.2's input rule
+    // removes anyway: nothing else is removed from a short code (a link's
+    // own parse trims the same).
+    let code = request.invite_code.trim_matches([' ', '\t', '\r', '\n']);
     if code.is_empty() {
         return Ok(RegisterResponse::failed(link::PAIR_CODE_NOTICE));
     }

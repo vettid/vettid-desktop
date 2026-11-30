@@ -143,6 +143,16 @@ fn normalize_vectors() {
     }
 }
 
+/// Characters whose low byte is in the alphabet are still refused: the
+/// ASCII check comes before anything takes a byte of them (U+0141 is 0x41
+/// 'A' truncated; U+0532 is '2'; U+FF2B, a fullwidth K, is 0x2B).
+#[test]
+fn non_ascii_is_refused_whatever_its_low_byte() {
+    for input in ["K7QM-4XP\u{0141}", "K7QM-4XP\u{0532}", "\u{FF2B}7QM-4XPZ"] {
+        assert_eq!(normalize(input).unwrap_err(), CodeError::BadSymbol, "{input:?}");
+    }
+}
+
 #[test]
 fn code_is_not_printed() {
     let c = normalize("K7QM-4XPZ").unwrap();

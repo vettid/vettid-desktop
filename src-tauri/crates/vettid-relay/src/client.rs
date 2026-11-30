@@ -629,7 +629,7 @@ impl RelayClient {
     /// `429`, a `5xx` or a transport error means the relay may not have
     /// redeemed it (except a lost `200`). The tags are search material and
     /// are never logged.
-    pub async fn pair_code_redeem(&self, tags: &[(String, [u8; 32])]) -> Result<RedeemedClaim, RelayError> {
+    pub async fn pair_code_redeem(&self, tags: &[(String, zeroize::Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         #[derive(Deserialize)]
         struct Wire {
             claim_id: String,
@@ -640,9 +640,23 @@ impl RelayClient {
         if tags.is_empty() || tags.len() > 2 || tags.iter().any(|(id, _)| !valid_salt_id(id)) {
             return Err(RelayError::Invalid);
         }
-        let list: Vec<serde_json::Value> =
-            tags.iter().map(|(id, t)| serde_json::json!({ "salt_id": id, "tag": STANDARD.encode(t) })).collect();
-        let body = zeroize::Zeroizing::new(serde_json::json!({ "tags": list }).to_string().into_bytes());
+        // Written by hand into wiped buffers (the salt ids are checked hex,
+        // so nothing needs escaping). reqwest gets one copy of the body,
+        // which it frees when the request is sent; it isn't wiped.
+        let mut body = zeroize::Zeroizing::new(Vec::with_capacity(16 + tags.len() * 80));
+        body.extend_from_slice(br#"{"tags":["#);
+        for (i, (id, t)) in tags.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            let tag = zeroize::Zeroizing::new(STANDARD.encode(&t[..]));
+            body.extend_from_slice(br#"{"salt_id":""#);
+            body.extend_from_slice(id.as_bytes());
+            body.extend_from_slice(br#"","tag":""#);
+            body.extend_from_slice(tag.as_bytes());
+            body.extend_from_slice(br#""}"#);
+        }
+        body.extend_from_slice(b"]}");
         let url = format!("{}/v1/pair-code/redeem", self.base_url);
         let resp = self
             .http
@@ -1046,6 +1060,10 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "not retried");
     }
 
+    fn tags1() -> Vec<(String, zeroize::Zeroizing<[u8; 32]>)> {
+        vec![("a12213d1".into(), zeroize::Zeroizing::new([7; 32]))]
+    }
+
     /// A redeem is one unsigned POST with the tags, never retried, even
     /// on a 5xx; its answer is decoded; bad tags are refused unsent.
     #[tokio::test]
@@ -1054,7 +1072,7 @@ mod tests {
             200,
             r#"{"claim_id":"q4f7m2xk5n3p6r7t2v4w6y7z3a","salt":"oaGhoaGhoaGhoaGhoaGhoQ==","blob":"AAEC","expires_at":"2026-03-31T12:27:00Z"}"#,
         )]);
-        let got = client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.unwrap();
+        let got = client(&base).pair_code_redeem(&tags1()).await.unwrap();
         assert_eq!(got.claim_id, "q4f7m2xk5n3p6r7t2v4w6y7z3a");
         assert_eq!((got.salt, got.blob, got.expires_at.as_str()), (vec![0xa1; 16], vec![0, 1, 2], "2026-03-31T12:27:00Z"));
         {
@@ -1066,15 +1084,15 @@ mod tests {
         }
         for (status, body) in [(503, r#"{"code":"internal"}"#), (429, r#"{"code":"rate_limited","retry_after":1}"#)] {
             let (base, seen) = stub(vec![(status, body), (200, "{}")]);
-            assert!(client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.is_err());
+            assert!(client(&base).pair_code_redeem(&tags1()).await.is_err());
             assert_eq!(seen.lock().unwrap().len(), 1, "{status}: not retried");
         }
         let (base, _) = stub(vec![(404, r#"{"code":"code_unknown"}"#)]);
-        assert_eq!(client(&base).pair_code_redeem(&[("a12213d1".into(), [7; 32])]).await.unwrap_err().code(), Some("code_unknown"));
+        assert_eq!(client(&base).pair_code_redeem(&tags1()).await.unwrap_err().code(), Some("code_unknown"));
         let c = client("http://127.0.0.1:1");
         assert_eq!(c.pair_code_redeem(&[]).await.unwrap_err(), RelayError::Invalid);
-        assert_eq!(c.pair_code_redeem(&[("A12213D1".into(), [0; 32])]).await.unwrap_err(), RelayError::Invalid);
-        let three: Vec<(String, [u8; 32])> = (0..3).map(|_| ("a12213d1".to_string(), [0; 32])).collect();
+        assert_eq!(c.pair_code_redeem(&[("A12213D1".into(), zeroize::Zeroizing::new([0; 32]))]).await.unwrap_err(), RelayError::Invalid);
+        let three: Vec<(String, zeroize::Zeroizing<[u8; 32]>)> = (0..3).map(|_| ("a12213d1".to_string(), zeroize::Zeroizing::new([0; 32]))).collect();
         assert_eq!(c.pair_code_redeem(&three).await.unwrap_err(), RelayError::Invalid);
         assert_eq!(format!("{got:?}", got = RedeemedClaim { claim_id: "c".into(), salt: vec![1], blob: vec![2, 3], expires_at: "t".into() }),
             r#"RedeemedClaim { claim_id: "c", blob_len: 2, .. }"#);

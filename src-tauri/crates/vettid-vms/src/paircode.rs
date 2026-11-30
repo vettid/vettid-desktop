@@ -64,8 +64,10 @@ pub enum CodeError {
     BadSymbol,
 }
 
-/// A normalized code: the 8 ASCII bytes, wiped when dropped.
-#[derive(Clone, PartialEq, Eq)]
+/// A normalized code: the 8 ASCII bytes, wiped when dropped. Compared only
+/// in tests (not in constant time).
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Code(Zeroizing<[u8; LENGTH]>);
 
 impl Code {
@@ -107,7 +109,9 @@ pub fn is_removed(c: char) -> bool {
 /// refuse any character outside the alphabet; otherwise it is not a code
 /// (the caller parses the original input as a link).
 pub fn normalize(input: &str) -> Result<Code, CodeError> {
-    let kept: Zeroizing<Vec<char>> = Zeroizing::new(input.chars().filter(|c| !is_removed(*c)).collect());
+    // Sized up front, so that no reallocation leaves an unwiped copy.
+    let mut kept: Zeroizing<Vec<char>> = Zeroizing::new(Vec::with_capacity(input.chars().count()));
+    kept.extend(input.chars().filter(|c| !is_removed(*c)));
     if kept.len() != LENGTH {
         return Err(CodeError::NotACode);
     }
@@ -118,7 +122,8 @@ pub fn normalize(input: &str) -> Result<Code, CodeError> {
         if !c.is_ascii() {
             return Err(CodeError::BadSymbol);
         }
-        let b = (*c as u8).to_ascii_uppercase();
+        // Checked, not truncated: a second guard on the ASCII check.
+        let b = u8::try_from(u32::from(*c)).map_err(|_| CodeError::BadSymbol)?.to_ascii_uppercase();
         if !ALPHABET.contains(&b) {
             return Err(CodeError::BadSymbol);
         }

@@ -71,8 +71,9 @@
   async function submit() {
     // The 8-character code is typed, or the link pasted, as the phone
     // shows it; the backend reads it (VAULT-MESSAGING §6.7.2's input rule:
-    // only surrounding whitespace is dropped here).
-    inviteCode = inviteCode.trim();
+    // only the ASCII space, tab, CR and LF around it are dropped here,
+    // which the rule removes anyway).
+    inviteCode = inviteCode.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
     if (!inviteCode) return;
     stopElsewhere();
     // #80: an end on an earlier pairing doesn't follow into this one.
