@@ -125,7 +125,7 @@ async fn an_undelivered_hs_fin_leaves_nothing() {
     faults.lock().unwrap().deposit = Some(1); // the desktop's second deposit: hs.fin
     let code = vault.invite(Kind::Desktop, Utc::now() + TimeDelta::minutes(10), None);
     let mut store = LoggingStore { inner: MemStore::default(), relay: relay.clone() };
-    let (result, ()) = tokio::join!(start(&code, "x", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init());
+    let (result, ()) = tokio::join!(start(&code, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()), vault.answer_init());
     assert!(matches!(result.unwrap_err(), PairError::NotSent(_)));
     assert!(store.inner.data.is_none());
     assert!(relay.lock().unwrap().log.ends_with(&["save".to_string(), "clear".to_string()]));
@@ -170,7 +170,7 @@ async fn an_already_paired_desktop_is_not_overwritten() {
     let before = store.data.clone().unwrap();
     let code = vault.invite(Kind::Desktop, Utc::now() + TimeDelta::minutes(10), None);
     let fetches = relay.lock().unwrap().fetches;
-    assert_eq!(start(&code, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::AlreadyPaired);
+    assert_eq!(start(&code, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::AlreadyPaired);
     assert_eq!(relay.lock().unwrap().fetches, fetches, "no claim spent");
     assert_eq!(store.data.as_ref().map(|d| d.as_slice()), Some(before.as_slice()), "the pairing is untouched");
 }
@@ -191,10 +191,12 @@ async fn codes_are_checked_before_anything_is_spent() {
     let (relay, vault, faults) = setup();
     let mut store = MemStore::default();
     let agent = vault.invite(Kind::Agent, Utc::now() + TimeDelta::minutes(10), None);
-    assert_eq!(start(&agent, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::NotForDesktop);
+    assert_eq!(start(&agent, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::NotForDesktop);
     let expired = vault.invite(Kind::Desktop, Utc::now() - TimeDelta::seconds(5), None);
-    assert_eq!(start(&expired, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::Expired);
-    assert_eq!(start("not a code", "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::Code(InviteError::Qr));
+    assert_eq!(start(&expired, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::Expired);
+    // Not 8 characters once spaces and hyphens are removed: read as a link
+    // ("not a code" is 8, a short code with bad symbols: code_tests).
+    assert_eq!(start("not a pairing link", URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::Code(InviteError::Qr));
     assert_eq!(relay.lock().unwrap().fetches, 0, "no claim spent");
     assert!(store.data.is_none());
 }
@@ -205,7 +207,7 @@ async fn no_answer_times_out() {
     let (relay, vault, faults) = setup();
     let code = vault.invite(Kind::Desktop, Utc::now() + TimeDelta::minutes(10), None);
     let mut store = MemStore::default();
-    assert_eq!(start(&code, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::TimedOut);
+    assert_eq!(start(&code, URL, "x", mem(&relay, &faults), &mut store, Ticking::new()).await.unwrap_err(), PairError::TimedOut);
     assert!(store.data.is_none());
 }
 

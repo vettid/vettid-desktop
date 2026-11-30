@@ -34,6 +34,10 @@ use vettid_relay::dev::DevRelay;
 use vettid_vms::envelope::Status;
 use zeroize::Zeroizing;
 
+/// The relay a code would be redeemed on: unused, since this test pairs
+/// with a link.
+const CODE_RELAY: &str = "https://relay.vettid.org";
+
 /// The device state, in memory only (nothing of the test is kept).
 #[derive(Default)]
 struct Mem(Option<Zeroizing<Vec<u8>>>);
@@ -118,7 +122,7 @@ async fn pairs_and_collects_on_the_dev_stack() {
     // 2. The desktop pairs through the relay and shows the SAS.
     let mut store = Mem::default();
     let d = dev.clone();
-    let pairing = start(&link, "Devstack desktop", move |k| Http::dev(k, d), &mut store, SystemClock).await.expect("the handshake");
+    let pairing = start(&link, CODE_RELAY, "Devstack desktop", move |k| Http::dev(k, d), &mut store, SystemClock).await.expect("the handshake");
     println!("the desktop shows {}", pairing.sas());
 
     // 3. The owner's device shows the same SAS.

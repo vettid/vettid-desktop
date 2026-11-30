@@ -39,11 +39,19 @@ pub struct AuthStatus {
     pub key_notices: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RegisterRequest {
-    /// The desktop pairing code the member's phone shows (VAULT-MESSAGING
-    /// §6.4: a link or the QR's text), pasted as it is.
+    /// What the member's phone shows, typed or pasted as it is: the
+    /// 8-character pairing code (VAULT-MESSAGING §6.7.2) or the pairing
+    /// link (§6.4, a link or the QR's text). `register` moves it into a
+    /// wiped buffer at once; `Debug` prints none of it.
     pub invite_code: String,
+}
+
+impl std::fmt::Debug for RegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterRequest").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +140,11 @@ fn pair_notice(e: &PairError, store: Option<&CredentialError>) -> String {
     match e {
         PairError::Code(_) | PairError::NotForDesktop | PairError::Expired => link::PAIR_CODE_NOTICE.into(),
         PairError::AlreadyPaired => link::PAIR_ALREADY_NOTICE.into(),
+        PairError::CodeSymbol => link::CODE_SYMBOL_NOTICE.into(),
+        PairError::CodeFailed => link::CODE_FAILED_NOTICE.into(),
+        PairError::CodeClock => link::CODE_CLOCK_NOTICE.into(),
+        PairError::CodeRelay => link::CODE_RELAY_NOTICE.into(),
+        PairError::CodeMemory => link::CODE_MEMORY_NOTICE.into(),
         PairError::Rejected | PairError::TimedOut => e.to_string(),
         PairError::Store(_) => store.and_then(link::plain_store_notice).unwrap_or_else(|| link::PAIR_FAILED_NOTICE.into()),
         // The pending pairing's keys are removed at the next start too.
@@ -158,6 +171,9 @@ pub async fn register(
     // #30: first, before anything that waits. A log-out from here on means
     // this pairing is not saved.
     let since = store::wipe_epoch();
+    // The code (or link) is a secret until it is spent: moved, not copied,
+    // into a buffer wiped when it drops, right after `start` returns.
+    let input = zeroize::Zeroizing::new(request.invite_code);
     let mark = reset_mark(&state);
     // Review MEDIUM 3: an unlock meanwhile leaves the device store alone.
     // #79: and a second pairing waits for this one to end.
@@ -176,7 +192,10 @@ pub async fn register(
 
     // The code is read as it is (it holds base64): only surrounding
     // whitespace from a paste is dropped.
-    let code = request.invite_code.trim();
+    // Only the ASCII space, tab, CR and LF, which §6.7.2's input rule
+    // removes anyway: nothing else is removed from a short code (a link's
+    // own parse trims the same).
+    let code = input.trim_matches([' ', '\t', '\r', '\n']);
     if code.is_empty() {
         return Ok(RegisterResponse::failed(link::PAIR_CODE_NOTICE));
     }
@@ -187,8 +206,10 @@ pub async fn register(
     // opens the store meanwhile. After it, the pairing count keeps unlock
     // away.
     let opening = state.opening.lock().await;
-    let started = vettid_device::pairing::start(code, &name, Http::new, &mut store, SystemClock).await;
+    let started = vettid_device::pairing::start(code, link::PAIR_CODE_RELAY, &name, Http::new, &mut store, SystemClock).await;
     drop(opening);
+    // Spent or refused either way: not kept through the approval wait.
+    drop(input);
     let pairing = match started {
         Ok(p) => p,
         Err(e) => {
@@ -1246,6 +1267,14 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<AuthStatus, String
 mod tests {
     use super::*;
 
+    /// The code (or link) the member typed is never printed.
+    #[test]
+    fn a_register_request_prints_no_code() {
+        let request: RegisterRequest = serde_json::from_str(r#"{"invite_code":"K7QM-4XPZ"}"#).unwrap();
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("K7QM") && !shown.contains("4XPZ"), "{shown}");
+    }
+
     #[test]
     fn logout_notice_never_claims_what_did_not_happen() {
         assert_eq!(logout_notice(true, true), None);
@@ -1902,6 +1931,14 @@ mod tests {
         assert_eq!(pair_notice(&PairError::TimedOut, None), vettid_device::display::NOT_CONFIRMED);
         assert_eq!(pair_notice(&PairError::Expired, None), link::PAIR_CODE_NOTICE);
         assert_eq!(pair_notice(&PairError::AlreadyPaired, None), link::PAIR_ALREADY_NOTICE);
+        // The short code's five (VAULT-MESSAGING §6.7.2; AGENT-PLAN §11).
+        assert_eq!(pair_notice(&PairError::CodeSymbol, None), link::CODE_SYMBOL_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeFailed, None), link::CODE_FAILED_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeClock, None), link::CODE_CLOCK_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeRelay, None), link::CODE_RELAY_NOTICE);
+        assert_eq!(pair_notice(&PairError::CodeMemory, None), link::CODE_MEMORY_NOTICE);
+        assert_eq!(pair_notice(&PairError::NotCleared(Box::new(PairError::CodeFailed)), None), link::CODE_FAILED_NOTICE);
+        assert_eq!(link::PAIR_CODE_RELAY, vettid_vms::paircode::canonical_relay(link::PAIR_CODE_RELAY).unwrap(), "canonical");
         assert_eq!(pair_notice(&PairError::BadAnswer, None), link::PAIR_FAILED_NOTICE);
         let store = PairError::Store(StoreError::Io);
         assert_eq!(pair_notice(&store, Some(&CredentialError::NoProtector)), store::NO_PROTECTOR_NOTICE);

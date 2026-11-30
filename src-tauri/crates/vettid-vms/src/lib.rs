@@ -22,5 +22,6 @@ compile_error!("build with --cfg curve25519_dalek_backend=\"serial\" (.cargo/con
 pub mod envelope;
 pub mod handshake;
 pub mod invite;
+pub mod paircode;
 pub mod strict_json;
 pub mod suite;

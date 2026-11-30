@@ -175,3 +175,11 @@ devtools = ["tauri/devtools"]
 # audio/video flows — useful for testing the call UX without paying the
 # webrtc-rs compile cost (~5–10 min on a clean build).
 webrtc = ["dep:webrtc", "dep:async-trait", "dep:cpal", "dep:opus", "dep:bytes"]
+
+# The short pairing code's Argon2id (256 MiB, t = 3) takes about a minute
+# per run unoptimized: optimized in debug builds and tests too, so that a
+# debug desktop pairs in seconds and the vectors run in CI's time.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

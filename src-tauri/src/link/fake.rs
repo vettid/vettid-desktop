@@ -18,7 +18,7 @@ use vettid_device::access::Access;
 use vettid_device::store::{DeviceState, PendingEnd, Phase, VaultRecord};
 use vettid_device::transport::Transport;
 use vettid_relay::auth::{encode_key, mailbox_id};
-use vettid_relay::client::{DepositError, Message, Registration, RelayError};
+use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError};
 use vettid_relay::token::Token;
 use vettid_vms::envelope::{format_ts, new_ulid, parse_ts, Envelope, Inner, Response, Status};
 use vettid_vms::handshake::{Epoch, RelayAddr, Role, Schedule, POLICY_VAULT_TO_DEVICE};
@@ -602,6 +602,14 @@ impl Transport for FakeVault {
     }
 
     async fn get_claim(&self, _base: &str, _claim_id: &str) -> Result<Vec<u8>, RelayError> {
+        Err(RelayError::Invalid)
+    }
+
+    async fn pair_code_salts(&self, _base: &str) -> Result<Vec<PairCodeSalt>, RelayError> {
+        Err(RelayError::Invalid)
+    }
+
+    async fn pair_code_redeem(&self, _base: &str, _tags: &[(String, zeroize::Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         Err(RelayError::Invalid)
     }
 }

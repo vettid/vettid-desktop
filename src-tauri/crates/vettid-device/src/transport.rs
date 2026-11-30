@@ -6,8 +6,9 @@
 use std::future::Future;
 
 use ed25519_dalek::SigningKey;
-use vettid_relay::client::{DepositError, Message, Registration, RelayClient, RelayError};
+use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayClient, RelayError};
 use vettid_relay::token::Token;
+use zeroize::Zeroizing;
 
 /// What the engine asks of the relay. Every call signs as this device's
 /// relay key; `base` is the relay base URL it goes to.
@@ -22,6 +23,10 @@ pub trait Transport {
     fn ack(&self, base: &str, msg_id: &str) -> impl Future<Output = Result<(), RelayError>> + Send;
     /// Fetch (and so spend) a claim at `base`.
     fn get_claim(&self, base: &str, claim_id: &str) -> impl Future<Output = Result<Vec<u8>, RelayError>> + Send;
+    /// The short pairing code's hourly salts at `base` (§6.9.1).
+    fn pair_code_salts(&self, base: &str) -> impl Future<Output = Result<Vec<PairCodeSalt>, RelayError>> + Send;
+    /// Redeem a short code at `base` with its tags, once (§6.9.1).
+    fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> impl Future<Output = Result<RedeemedClaim, RelayError>> + Send;
 }
 
 /// The real relay, over HTTPS.
@@ -81,5 +86,11 @@ impl Transport for Http {
     }
     async fn get_claim(&self, base: &str, claim_id: &str) -> Result<Vec<u8>, RelayError> {
         self.client(base)?.get_claim(claim_id).await
+    }
+    async fn pair_code_salts(&self, base: &str) -> Result<Vec<PairCodeSalt>, RelayError> {
+        self.client(base)?.pair_code_salts().await
+    }
+    async fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
+        self.client(base)?.pair_code_redeem(tags).await
     }
 }
