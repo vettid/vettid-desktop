@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 /// here is rand 0.8's, so the bytes are drawn here.)
 ///
 /// SECURITY: the buffer is zeroized on drop; the key itself implements
-/// `Zeroize` and is cleared on drop.
+/// `Zeroize` and is cleared on drop. The by-value copy handed to
+/// `StaticSecret::from` is not wiped, as with `random_from_rng`.
 pub fn random_static_secret() -> StaticSecret {
     let mut bytes = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *bytes);
