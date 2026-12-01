@@ -1,13 +1,27 @@
 use rand::rngs::OsRng;
 use rand::RngCore;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+/// A random X25519 private key, from OS-provided cryptographic randomness
+/// via `OsRng`: 32 random bytes, as `StaticSecret::random_from_rng` takes
+/// them. (x25519-dalek 3 takes a generator of rand_core 0.10, and `OsRng`
+/// here is rand 0.8's, so the bytes are drawn here.)
+///
+/// SECURITY: the buffer is zeroized on drop; the key itself implements
+/// `Zeroize` and is cleared on drop.
+pub fn random_static_secret() -> StaticSecret {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    StaticSecret::from(*bytes)
+}
 
 /// Generate a random X25519 keypair for ECDH key exchange.
 ///
 /// Uses OS-provided cryptographic randomness via `OsRng`.
 /// The private key implements `Zeroize` and will be cleared on drop.
 pub fn generate_x25519_keypair() -> (StaticSecret, PublicKey) {
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = random_static_secret();
     let public = PublicKey::from(&secret);
     (secret, public)
 }
