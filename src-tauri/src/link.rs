@@ -583,6 +583,11 @@ pub struct Link<T: Transport = Http, C: Clock = SystemClock> {
     backoff: Option<std::time::Duration>,
     /// A vault notice or a resume asks for the next refresh at once.
     read_now: bool,
+    /// While a request waits for the phone (the refresh loop can't run: the
+    /// request holds the link), `vault.status` is read once the vault's
+    /// state is this old (#17615 item 3). [`REFRESH_EVERY`]; shorter in
+    /// tests.
+    status_while_waiting: TimeDelta,
     /// What the refresh loop records of its own rounds ([`LoopMarks`]).
     /// Shared with the loop, which writes to it without the link's lock,
     /// and kept in the link, so that a loop restarted by a command after a
@@ -674,6 +679,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             locked_as_of: false,
             backoff: None,
             read_now: false,
+            status_while_waiting: TimeDelta::seconds(REFRESH_EVERY.as_secs() as i64),
             marks: Arc::default(),
             resumes: 0,
             last_attempt: None,
@@ -1224,7 +1230,22 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// `on_requested` runs once the vault has taken the request; `stop`
     /// is checked between polls (each at most 25 s).
     pub async fn request_access(&mut self, on_requested: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), RequestFailed> {
-        let r = self.request_and_wait(on_requested, stop).await;
+        self.request_access_showing(on_requested, stop, |_| {}).await
+    }
+
+    /// [`Link::request_access`], with `show` given a snapshot after each
+    /// `vault.status` read while the request waits for the phone (#17615
+    /// item 3): the request holds the link, so the refresh loop can't read
+    /// or publish meanwhile, and without it the vault's confirmed state
+    /// runs out after [`STALE_AFTER`] and the screen says it can't tell
+    /// whether the vault is open (and a live session shows as stale).
+    pub async fn request_access_showing(
+        &mut self,
+        on_requested: impl FnOnce(),
+        stop: impl Fn() -> bool,
+        show: impl Fn(Snapshot),
+    ) -> Result<(), RequestFailed> {
+        let r = self.request_and_wait(on_requested, stop, show).await;
         self.note_refused().await;
         if self.unlinked() {
             return Err(RequestFailed::Unlinked);
@@ -1232,7 +1253,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         r
     }
 
-    async fn request_and_wait(&mut self, on_requested: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), RequestFailed> {
+    async fn request_and_wait(&mut self, on_requested: impl FnOnce(), stop: impl Fn() -> bool, show: impl Fn(Snapshot)) -> Result<(), RequestFailed> {
         if stop() {
             return Err(RequestFailed::Stopped);
         }
@@ -1336,6 +1357,16 @@ impl<T: Transport, C: Clock> Link<T, C> {
                         if let Some(f) = self.stopped_since(answered_at) {
                             return Err(f);
                         }
+                    }
+                    // #17615 item 3: the refresh loop's read, at its pace,
+                    // while this request holds the link.
+                    let now = Utc::now();
+                    if self.vault_checked.is_none_or(|c| now - c >= self.status_while_waiting) {
+                        let _ = self.status_once().await;
+                        if let Some(f) = self.stopped_since(answered_at) {
+                            return Err(f);
+                        }
+                        show(self.snapshot(Utc::now()));
                     }
                 }
                 Err(SessionError::Refused) => return Err(RequestFailed::Access(AccessError::Session(SessionError::Refused))),
@@ -2234,6 +2265,46 @@ mod tests {
         assert!(waited >= window - TimeDelta::milliseconds(2), "stopped after {waited}, before exp");
         assert_eq!(request_notice(&r.unwrap_err(), None), REQUEST_LAPSED_NOTICE);
         assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
+    }
+
+    /// #17615 item 3: while a request waits for the phone, the vault's
+    /// state is read at the refresh pace and shown, so the screen doesn't
+    /// fall back to "can't tell whether your vault is open" (the refresh
+    /// loop can't run: the request holds the link).
+    #[tokio::test]
+    async fn a_waiting_request_keeps_the_vault_state_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        link.read_status().await.unwrap();
+        link.status_while_waiting = TimeDelta::seconds(1);
+        vault.request_window(TimeDelta::milliseconds(3500));
+        let before = vault.deposited_ids("vault.status").len();
+        let shown = std::sync::Mutex::new(Vec::<VaultShown>::new());
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            link.request_access_showing(|| {}, || false, |snap| shown.lock().unwrap().push(snap.vault_at(Utc::now()).state)),
+        )
+        .await
+        .expect("lapsed");
+        assert_eq!(r, Err(RequestFailed::Lapsed));
+        let reads = vault.deposited_ids("vault.status").len() - before;
+        let shown = shown.into_inner().unwrap();
+        assert!(reads >= 2, "{reads} status reads while waiting 3.5 s at a 1 s pace");
+        assert!(!shown.is_empty() && shown.iter().all(|v| *v == VaultShown::Open), "{shown:?}");
+    }
+
+    /// The pace is the refresh loop's: a wait shorter than it reads nothing
+    /// more.
+    #[tokio::test]
+    async fn a_short_wait_reads_no_extra_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        link.read_status().await.unwrap();
+        vault.request_window(TimeDelta::seconds(2));
+        let before = vault.deposited_ids("vault.status").len();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(12), link.request_access(|| {}, || false)).await.expect("lapsed");
+        assert_eq!(r, Err(RequestFailed::Lapsed));
+        assert_eq!(vault.deposited_ids("vault.status").len(), before, "a read within REFRESH_EVERY of the last");
     }
 
     /// Item 3: a renewal declined while a session is live doesn't say "no

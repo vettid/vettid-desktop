@@ -473,3 +473,38 @@ fn publish_if_doesnt_overwrite_a_newer_snapshot() {
     assert!(!shared.read().active_at(t));
     assert_eq!(shared.read().seq, 4);
 }
+
+/// #17615 (R33 DT4): a lock is shown within one collect of the vault's
+/// `vault.locking`, not at the next refresh (60 s): the collect loop's
+/// round applies the notice and hands on a snapshot that shows the vault
+/// locked and the session not live, which [`gate`] publishes.
+#[tokio::test(start_paused = true)]
+async fn a_lock_notice_is_shown_within_one_collect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = live(dir.path()).await;
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(std::time::Duration, VaultShown, bool)>::new()));
+    let start = tokio::time::Instant::now();
+    let task = {
+        let (slot, seen) = (slot.clone(), seen.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |_, snap| {
+                let now = Utc::now();
+                seen.lock().unwrap().push((start.elapsed(), snap.vault_at(now).state, snap.active_at(now)));
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(COLLECT_EVERY + std::time::Duration::from_millis(10)).await;
+    assert!(seen.lock().unwrap().iter().all(|(_, v, live)| *v == VaultShown::Open && *live), "open before the lock");
+    let locked_at = start.elapsed();
+    vault.lock_vault(None);
+    tokio::time::sleep(COLLECT_EVERY + std::time::Duration::from_millis(10)).await;
+    let first_locked = seen.lock().unwrap().iter().find(|(_, v, _)| *v == VaultShown::Locked).copied();
+    let (at, _, live) = first_locked.expect("no round showed the lock");
+    assert!(!live, "the session still shown live while locked");
+    assert!(at - locked_at <= COLLECT_EVERY + std::time::Duration::from_millis(10), "shown {:?} after the lock", at - locked_at);
+    *slot.lock().await = None;
+    tokio::time::sleep(COLLECT_EVERY * 2).await;
+    assert!(task.is_finished());
+}
