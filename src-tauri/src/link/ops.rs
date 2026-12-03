@@ -126,6 +126,10 @@ pub enum OpError {
     /// A change the vault answered `ok`, whose answer doesn't check out:
     /// it was done. The view reads again; nothing is retried.
     AnswerUnreadable,
+    /// A step-up request the vault holds for the phone's approval (§6.8):
+    /// its outcome comes later ([`Link::step_ups`], by the request id the
+    /// operation answers, [`Ran::pending`]). Neither done nor not done.
+    Waiting,
 }
 
 impl OpError {
@@ -149,6 +153,7 @@ impl OpError {
             },
             OpError::UnconfirmedExpired => OP_UNCONFIRMED_EXPIRED_NOTICE.into(),
             OpError::AnswerUnreadable => OP_ANSWER_UNREADABLE_NOTICE.into(),
+            OpError::Waiting => super::stepup::STEP_UP_WAITING_NOTICE.into(),
             OpError::Refused => REFUSED_NOTICE.into(),
             OpError::Vault(c) if c == "forbidden" => OP_FORBIDDEN_NOTICE.into(),
             OpError::Vault(c) if c == "not_found" => OP_NOT_FOUND_NOTICE.into(),
@@ -175,6 +180,7 @@ impl OpError {
             OpError::Unconfirmed | OpError::UnconfirmedFor(_) => "unconfirmed",
             OpError::UnconfirmedExpired => "unconfirmed_expired",
             OpError::AnswerUnreadable => "answer_unreadable",
+            OpError::Waiting => "waiting",
             OpError::Clock(_) => "clock",
             OpError::NotSaved => "not_saved",
             OpError::NotSent => "not_sent",
@@ -280,13 +286,42 @@ impl<T: Transport, C: Clock> Link<T, C> {
         if change {
             self.sending = Some(pending(id.clone().unwrap_or_default()));
         }
-        let r = self.session.request_at(&mut self.store, id.as_deref(), kind, &body, OP_TIMEOUT, exp).await;
+        // A step-up type may be held for the phone (§6.8): its wait also
+        // ends on the vault's `approval.waiting` for it.
+        let step_up = change && super::stepup::is_step_up(kind);
+        let r = if step_up {
+            self.session.request_held_at(&mut self.store, id.as_deref(), kind, &body, OP_TIMEOUT, exp).await
+        } else {
+            self.session.request_at(&mut self.store, id.as_deref(), kind, &body, OP_TIMEOUT, exp).await
+        };
         self.sending = None;
         let stored = self.session.last_request_id().map(str::to_string);
         // A sleep during the wait: found before the answer counts.
         self.check_gap(Utc::now());
         self.drain_held();
         let out = match r {
+            // Held for the phone: followed from here (stepup.rs); not kept
+            // as unconfirmed, since the vault has it.
+            Ok(m) if step_up && m.response.is_none() => {
+                self.reachable = true;
+                self.vault_answered();
+                match super::stepup::parse_waiting(&m) {
+                    Some(Ok(w)) => {
+                        // A retry of the kept step-up: the vault has it now.
+                        if self.unconfirmed.as_ref().is_some_and(|p| p.id == w.request_id) {
+                            self.unconfirmed = None;
+                        }
+                        Err(self.follow_held(kind, connection_id.clone(), &w))
+                    }
+                    _ => {
+                        log::warn!("link: {} is held, with an approval.waiting that doesn't check out", kind);
+                        if let Some(id) = stored {
+                            self.keep(pending(id));
+                        }
+                        Err(OpError::Unconfirmed)
+                    }
+                }
+            }
             Ok(m) => {
                 self.reachable = true;
                 self.vault_answered();
@@ -466,14 +501,14 @@ pub const MAX_RETRIES: u32 = 2;
 /// leaves the body out (message plaintext).
 #[derive(Clone)]
 pub struct Pending {
-    kind: String,
+    pub(super) kind: String,
     body: Option<Zeroizing<String>>,
-    id: String,
+    pub(super) id: String,
     exp: DateTime<Utc>,
     /// The retries under `id` so far.
     retries: u32,
     /// The body's `connection_id`, kept apart so it outlives the body.
-    connection_id: Option<String>,
+    pub(super) connection_id: Option<String>,
 }
 
 impl Pending {
@@ -706,7 +741,13 @@ pub async fn link_run_with<T: Transport, C: Clock>(
         }
     };
     let earlier = l.earlier.take();
-    let pending = l.kept_now.take().and_then(|id| l.unconfirmed.as_ref().filter(|p| p.id == id).map(|p| (p.id.clone(), p.expires_at())));
+    let pending = l.kept_now.take().and_then(|id| {
+        l.unconfirmed
+            .as_ref()
+            .filter(|p| p.id == id)
+            .map(|p| (p.id.clone(), p.expires_at()))
+            .or_else(|| l.step_ups.iter().find(|s| s.request_id == id && s.outcome == super::stepup::Outcome::Waiting).map(|s| (s.request_id.clone(), s.until)))
+    });
     if overtaken() {
         let result = match r {
             Ok(v) if change => Ok(v),
