@@ -12,6 +12,13 @@
     import { connectionTitle, secondaryNames, relayHeldText } from '../../connectionView.js';
     import { ikFingerprint } from '../../ikFingerprint.js';
     import Avatar from '../../components/Avatar.svelte';
+    import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+    import { stepUpsStore, refreshStepUps, dismissStepUp } from '../../stores/stepUps';
+    import {
+        BLOCK_LABEL, REMOVE_LABEL, OK_LABEL, ON_YOUR_PHONE, NOTE_LABEL, NOTE_MAX_BYTES,
+        confirmTitle, confirmBody, doneText, latestFor, actionsOpen, stepUpLine, noteToSend,
+        type StepUpKind,
+    } from '../../stepUpView.js';
 
     interface Props {
         connection: Connection;
@@ -82,6 +89,49 @@
         );
     });
 
+    // Blocking or removing (VAULT-MESSAGING 0.96.0 §6.8): held by the vault
+    // for the phone. What is shown comes from the backend's held requests;
+    // "done" only on the vault's `ok`.
+    let confirming = $state<StepUpKind | null>(null);
+    let confirmOpen = $state(false);
+    let note = $state('');
+    let sending = $state(false);
+    /** A send's own answer when it isn't a held request (refused, unconfirmed, done at once). */
+    let sendLine = $state<{ text: string; tone: string } | null>(null);
+    let held = $derived(latestFor($stepUpsStore, connection.id));
+    let line = $derived(held ? stepUpLine(held, connectionTitle(detail ?? connection)) : null);
+    let canAct = $derived(!sending && actionsOpen($stepUpsStore, connection.id));
+    let noteOk = $derived(noteToSend(note) !== false);
+
+    function ask(kind: StepUpKind) {
+        sendLine = null;
+        confirming = kind;
+        confirmOpen = true;
+    }
+
+    async function send() {
+        const kind = confirming;
+        if (!kind || sending) return;
+        const n = noteToSend(note);
+        if (kind === 'block.add' && n === false) return;
+        sending = true;
+        sendLine = null;
+        const title = connectionTitle(detail ?? connection);
+        try {
+            const resp: VaultOpResponse<unknown> =
+                kind === 'block.add'
+                    ? await invoke('block_connection', { connectionId: connection.id, note: n || null })
+                    : await invoke('remove_connection', { connectionId: connection.id });
+            if (resp.success) sendLine = { text: doneText(kind, title), tone: 'done' };
+            else if (resp.error_code !== 'waiting') sendLine = { text: resp.error ?? '', tone: 'not_done' };
+            if (resp.error_code === 'waiting') note = '';
+        } catch (e) {
+            sendLine = { text: String(e), tone: 'not_done' };
+        }
+        sending = false;
+        await refreshStepUps();
+    }
+
     function when(iso: string | undefined): string {
         if (!iso) return '';
         const t = new Date(iso);
@@ -95,6 +145,18 @@
             <button class="back" onclick={handleBack} aria-label="Back">←</button>
             <h3><bdi>{connectionTitle(detail ?? connection)}</bdi></h3>
         </header>
+    {/if}
+
+    {#if line && held}
+        <div class="stepup {line.tone}" role="status">
+            {#if line.busy}<span class="spinner" aria-hidden="true"></span>{/if}
+            <span class="text">{line.text}</span>
+            {#if !line.busy}
+                <button class="ok" onclick={() => dismissStepUp(held.request_id)}>{OK_LABEL}</button>
+            {/if}
+        </div>
+    {:else if sendLine}
+        <div class="stepup {sendLine.tone}" role="status"><span class="text">{sendLine.text}</span></div>
     {/if}
 
     {#if loading && !detail}
@@ -146,11 +208,72 @@
                     {/if}
                 </dl>
             </section>
+
+            <section class="card manage">
+                <label class="note">
+                    <span>{NOTE_LABEL}</span>
+                    <input type="text" bind:value={note} disabled={!canAct} />
+                </label>
+                {#if !noteOk}<div class="hint error">At most {NOTE_MAX_BYTES} bytes.</div>{/if}
+                <div class="actions">
+                    <button class="danger" disabled={!canAct || !noteOk} onclick={() => ask('block.add')}>{BLOCK_LABEL}</button>
+                    <button class="danger" disabled={!canAct} onclick={() => ask('connection.remove')}>{REMOVE_LABEL}</button>
+                </div>
+                <div class="hint">{ON_YOUR_PHONE}</div>
+            </section>
         </div>
     {/if}
 </div>
 
+<ConfirmDialog
+    bind:open={confirmOpen}
+    title={confirming ? confirmTitle(confirming, connectionTitle(detail ?? connection)) : ''}
+    message={confirming ? confirmBody(confirming, connectionTitle(detail ?? connection)) : ''}
+    confirmLabel={confirming === 'block.add' ? BLOCK_LABEL : REMOVE_LABEL}
+    tone="danger"
+    onConfirm={() => void send()}
+/>
+
 <style>
+    .stepup {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        border-radius: 8px;
+        padding: 10px 14px;
+        margin: 12px 0;
+        font-size: 0.9em;
+        border: 1px solid var(--border);
+    }
+    .stepup .text { flex: 1; }
+    .stepup.waiting { background: rgba(255, 152, 0, 0.1); border-color: rgba(255, 152, 0, 0.3); }
+    .stepup.done { background: rgba(76, 175, 80, 0.1); border-color: rgba(76, 175, 80, 0.3); }
+    .stepup.not_done, .stepup.unknown { background: rgba(230, 81, 0, 0.12); border-color: rgba(230, 81, 0, 0.35); }
+    .stepup .ok, .manage button {
+        background: none;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 4px 12px;
+        cursor: pointer;
+        color: inherit;
+    }
+    .manage button.danger { color: var(--danger); border-color: var(--danger); }
+    .manage button:disabled { opacity: 0.5; cursor: default; }
+    .manage .actions { display: flex; gap: 10px; margin: 10px 0 6px; }
+    .manage .note { display: flex; flex-direction: column; gap: 4px; font-size: 0.85em; color: var(--text-secondary); }
+    .manage .note input { padding: 6px 8px; border: 1px solid var(--border); border-radius: 4px; background: transparent; color: inherit; }
+    .hint { font-size: 0.8em; color: var(--text-secondary); }
+    .hint.error { color: var(--danger); }
+    .spinner {
+        width: 14px;
+        height: 14px;
+        border: 2px solid rgba(255, 152, 0, 0.3);
+        border-top-color: rgba(255, 152, 0, 0.9);
+        border-radius: 50%;
+        animation: spin 1s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
     .detail { height: 100%; display: flex; flex-direction: column; }
     .bar {
         display: flex;

@@ -8,6 +8,8 @@ import { decodeEventPayload } from '../events';
 import { sessionStore } from './session';
 import { selectedConnectionStore } from './navigation';
 import { keepOnly } from './conversations.svelte.js';
+import { refreshStepUps } from './stepUps';
+import { stepUpsChanged } from '../stepUpView.js';
 
 // ---------------------------------------------------------------------------
 // Store-local types
@@ -180,6 +182,9 @@ export function initVaultListeners(): void {
     sessionStore.subscribe((s) => {
         const prev = lastSession;
         lastSession = s.state;
+        // Held requests settle with the session's or the vault's changes
+        // (an end, a hold): read them again on any.
+        if (prev !== s.state) void refreshStepUps();
         if (prev === undefined || !livenessChanged(prev, s.state)) return;
         if (s.state === 'active') reloadConnectionViews();
         else clearConnectionViews();
@@ -190,6 +195,7 @@ export function initVaultListeners(): void {
     // change reads the views again.
     listen<InboundBatch>(INBOUND_EVENT, (event) => {
         const live = get(sessionStore).state === 'active';
+        if (stepUpsChanged(event.payload)) void refreshStepUps();
         if (inboundAction(event.payload, live) === 'reload') reloadConnectionViews();
     });
 
