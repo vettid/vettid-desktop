@@ -111,6 +111,9 @@ struct State {
     quiet_waiting: bool,
     /// How many requests were held (a retry under a held id isn't).
     holds: usize,
+    /// Decide each held request at once, its answer in the same collect as
+    /// its `approval.waiting`: `Ok(body)` or `Err(code)`.
+    decide_at_once: Option<Result<String, String>>,
 }
 
 /// What the fake vault does once it has answered a request for a session.
@@ -311,6 +314,7 @@ impl FakeVault {
             held_requests: Vec::new(),
             quiet_waiting: false,
             holds: 0,
+            decide_at_once: None,
         })));
         let t = fake.clone();
         let session = Session::open(&mut store, move |_| t, SystemClock).expect("open").expect("paired");
@@ -449,6 +453,11 @@ impl FakeVault {
         self.lock().hold_kinds.push(kind.to_string());
     }
 
+    /// Decide each held request at once (see `decide_at_once`).
+    pub(crate) fn decide_at_once(&self, a: Result<&str, &str>) {
+        self.lock().decide_at_once = Some(a.map(str::to_string).map_err(str::to_string));
+    }
+
     /// Hold without telling the device `approval.waiting` (a lost one).
     pub(crate) fn quiet_waiting(&self) {
         self.lock().quiet_waiting = true;
@@ -583,6 +592,9 @@ impl Transport for FakeVault {
                         .finish();
                     let waiting = s.inner("approval.waiting", None, body);
                     s.send(waiting);
+                }
+                if let Some(a) = s.decide_at_once.clone() {
+                    s.answer_held(a.as_deref().map_err(String::as_str));
                 }
             }
             return Ok(taken);

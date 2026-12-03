@@ -19,7 +19,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
-use vettid_device::access::{VaultState, OWNER_CHECK_REQUIRED};
+use vettid_device::access::{AccessError, AccessEvent, OWNER_CHECK_REQUIRED};
 use vettid_device::pairing::Clock;
 use vettid_device::session::APPROVAL_WAITING;
 use vettid_device::transport::Transport;
@@ -174,6 +174,12 @@ pub struct StepUp {
     pub outcome: Outcome,
     /// When it settled (not [`Outcome::Waiting`]).
     pub settled_at: Option<DateTime<Utc>>,
+    /// The `ts` of the vault's `approval.waiting` (the vault's clock): an
+    /// end or a hold older than it says nothing of this request.
+    pub held_at: Option<DateTime<Utc>>,
+    /// [`StepUp::until`] in monotonic time: a clock set back doesn't
+    /// stretch the wait.
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 impl Serialize for StepUp {
@@ -207,28 +213,59 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     /// Follow the request `request_id` of `kind` as held, on the vault's
-    /// `approval.waiting` `w` for it: its answer is accepted until `w`'s
-    /// `exp` plus the clock skew. Returns the error the operation answers
-    /// ([`OpError::Waiting`]).
-    pub(super) fn follow_held(&mut self, kind: &str, connection_id: Option<String>, w: &Waiting) -> OpError {
+    /// `approval.waiting` `w` for it, sent at `ts`: its answer is accepted
+    /// until `w`'s `exp` plus the clock skew. Returns the error the
+    /// operation answers ([`OpError::Waiting`]). A request already followed
+    /// keeps what it has (its answer may have come first).
+    pub(super) fn follow_held(&mut self, kind: &str, connection_id: Option<String>, w: &Waiting, ts: DateTime<Utc>) -> OpError {
+        if self.step_ups.iter().any(|s| s.request_id == w.request_id) {
+            return OpError::Waiting;
+        }
         let now = Utc::now();
         let until = w.exp.min(now + HELD_MAX + MAX_CLOCK_SKEW_FUTURE) + MAX_CLOCK_SKEW_FUTURE;
-        if let Err(e) = self.session.extend_armed(&mut self.store, &w.request_id, until) {
+        match self.session.extend_armed(&mut self.store, &w.request_id, until) {
+            Ok(true) => {}
+            // Not armed: answered already (the answer is in this batch and
+            // settles it next), or past its time.
+            Ok(false) => log::info!("link: a held request is no longer armed"),
             // Still armed as first sent (its exp plus the skew): an answer
             // after that is missed, and the request turns unknown.
-            log::warn!("link: a held request's wait couldn't be stored: {}", e);
+            Err(e) => log::warn!("link: a held request's wait couldn't be stored: {}", e),
         }
-        self.step_ups.retain(|s| s.request_id != w.request_id);
-        if self.step_ups.len() >= MAX_HELD {
-            // The oldest settled goes first; failing that, the oldest.
-            let i = self.step_ups.iter().position(|s| s.outcome != Outcome::Waiting).unwrap_or(0);
-            self.step_ups.remove(i);
-        }
+        self.make_room(now);
         log::info!("link: {} is held for the phone", kind);
-        self.step_ups.push(StepUp { request_id: w.request_id.clone(), kind: kind.to_string(), connection_id, until, outcome: Outcome::Waiting, settled_at: None });
+        let deadline = (until - now).to_std().ok().map(|d| tokio::time::Instant::now() + d);
+        self.step_ups.push(StepUp {
+            request_id: w.request_id.clone(),
+            kind: kind.to_string(),
+            connection_id,
+            until,
+            outcome: Outcome::Waiting,
+            settled_at: None,
+            held_at: Some(ts),
+            deadline: Some(deadline.unwrap_or_else(tokio::time::Instant::now)),
+        });
         self.step_ups_changed = true;
-        self.kept_now = Some(w.request_id.clone());
         OpError::Waiting
+    }
+
+    /// Keep at most [`MAX_HELD`] followed: the oldest settled goes first.
+    /// With all waiting (the vault holds no more than that, so one of them
+    /// is stale), the oldest is said unknown, not dropped, and kept until
+    /// it goes as settled ones do.
+    fn make_room(&mut self, now: DateTime<Utc>) {
+        while self.step_ups.len() >= MAX_HELD {
+            if let Some(i) = self.step_ups.iter().position(|s| s.outcome != Outcome::Waiting) {
+                self.step_ups.remove(i);
+                continue;
+            }
+            if let Some(s) = self.step_ups.first_mut() {
+                s.outcome = Outcome::Unknown;
+                s.settled_at = Some(now);
+            }
+            self.step_ups.remove(0);
+            break;
+        }
     }
 
     /// Take `m` if it concerns a held request: an `approval.waiting` for
@@ -242,7 +279,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     let kept = self.unconfirmed.as_ref().filter(|p| p.id == w.request_id && is_step_up(&p.kind)).cloned();
                     if let Some(p) = kept {
                         self.unconfirmed = None;
-                        self.follow_held(&p.kind, p.connection_id.clone(), &w);
+                        self.follow_held(&p.kind, p.connection_id.clone(), &w, m.ts);
                     } else if !self.step_ups.iter().any(|s| s.request_id == w.request_id) {
                         log::info!("link: an approval.waiting for a request this desktop doesn't follow");
                     }
@@ -268,21 +305,26 @@ impl<T: Transport, C: Clock> Link<T, C> {
             let now = Utc::now();
             let outcome = Outcome::of(&r.status);
             log::info!("link: a kept {} settled: {}", p.kind, outcome.code());
-            self.step_ups.push(StepUp { request_id: p.id, kind: p.kind, connection_id: p.connection_id, until: now, outcome, settled_at: Some(now) });
-            if self.step_ups.len() > MAX_HELD {
-                self.step_ups.remove(0);
-            }
+            self.make_room(now);
+            self.step_ups.push(StepUp { request_id: p.id, kind: p.kind, connection_id: p.connection_id, until: now, outcome, settled_at: Some(now), held_at: None, deadline: None });
             self.step_ups_changed = true;
             return true;
         }
         false
     }
 
-    /// Settle every waiting request as `outcome`: what the vault has
-    /// answered them by its own rule (an end it confirmed, a hold).
-    pub(super) fn settle_waiting(&mut self, outcome: Outcome) {
+    /// Settle waiting requests as `outcome`: what the vault has answered
+    /// them by its own rule (an end it confirmed, a hold). With `at` (the
+    /// `ts` of the vault message that says so), only those held at or
+    /// before it: messages arrive in no order (§8.4), and an older end or
+    /// hold says nothing of a request held since.
+    pub(super) fn settle_waiting(&mut self, outcome: Outcome, at: Option<DateTime<Utc>>) {
         let now = Utc::now();
-        for s in self.step_ups.iter_mut().filter(|s| s.outcome == Outcome::Waiting) {
+        let applies = |s: &StepUp| match (at, s.held_at) {
+            (Some(t), Some(h)) => t >= h,
+            _ => true,
+        };
+        for s in self.step_ups.iter_mut().filter(|s| s.outcome == Outcome::Waiting && applies(s)) {
             log::info!("link: a held {} settled: {}", s.kind, outcome.code());
             s.outcome = outcome.clone();
             s.settled_at = Some(now);
@@ -290,21 +332,30 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
     }
 
-    /// On every link tick: a request still waiting past its time is
-    /// unknown; one held while the vault is held (§3.6.3) was answered
-    /// `owner_check_required`; a refused or removed device's were ended
-    /// with it (§7.4); settled ones go after [`SETTLED_KEEP`].
+    /// What a vault message's session event says of held requests: an
+    /// app ended the session (`denied`, §6.8), or a hold began
+    /// (`owner_check_required`, §3.6.3); for those held before it.
+    pub(super) fn settle_on_event(&mut self, e: &Result<Option<AccessEvent>, AccessError>, m: &Inner) {
+        match e {
+            Ok(Some(AccessEvent::Ended)) => self.settle_waiting(Outcome::Ended, Some(m.ts)),
+            Ok(Some(AccessEvent::Held)) => self.settle_waiting(Outcome::Held, Some(m.ts)),
+            _ => {}
+        }
+    }
+
+    /// On every link tick: a request still waiting past its time (by the
+    /// wall clock or the monotonic one) is unknown; a refused or removed
+    /// device's were ended with it (§7.4); settled ones go after
+    /// [`SETTLED_KEEP`].
     pub(super) fn tend_step_ups(&mut self, now: DateTime<Utc>) {
         if self.step_ups.is_empty() {
             return;
         }
         if self.refused() {
-            self.settle_waiting(Outcome::Ended);
+            self.settle_waiting(Outcome::Ended, None);
         }
-        if matches!(self.access.vault(), VaultState::Held { .. }) {
-            self.settle_waiting(Outcome::Held);
-        }
-        for s in self.step_ups.iter_mut().filter(|s| s.outcome == Outcome::Waiting && now >= s.until) {
+        let mono = tokio::time::Instant::now();
+        for s in self.step_ups.iter_mut().filter(|s| s.outcome == Outcome::Waiting && (now >= s.until || s.deadline.is_some_and(|d| mono >= d))) {
             log::info!("link: a held {} got no answer in time", s.kind);
             s.outcome = Outcome::Unknown;
             s.settled_at = Some(now);

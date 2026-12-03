@@ -730,6 +730,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
                     self.noted(&e);
+                    self.note_step_up(m);
                 }
             }
             Err(e) => log::info!("link: collecting after the refusal: {}", e),
@@ -749,12 +750,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// `ops::KEPT_MARGIN`.
     fn drain_held(&mut self) {
         for m in self.session.take_held() {
-            let e = self.access.observe(&mut self.session, &mut self.store, &m);
-            self.noted(&e);
-            if !self.note_step_up(&m) {
-                self.route(&m);
-            }
+            self.take_message(&m);
         }
+    }
+
+    /// One message from the vault: its session event observed and noted,
+    /// then, if it concerns a held request (stepup.rs), taken for that,
+    /// else kept for the views ([`Link::route`]).
+    fn take_message(&mut self, m: &vettid_vms::envelope::Inner) -> Result<Option<AccessEvent>, AccessError> {
+        let e = self.access.observe(&mut self.session, &mut self.store, m);
+        self.noted(&e);
+        self.settle_on_event(&e, m);
+        if !self.note_step_up(m) {
+            self.route(m);
+        }
+        e
     }
 
     /// Whether the views may get what the vault sends now: the session is
@@ -794,11 +804,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             Ok(msgs) => {
                 self.reachable = true;
                 for m in &msgs {
-                    let e = self.access.observe(&mut self.session, &mut self.store, m);
-                    self.noted(&e);
-                    if !self.note_step_up(m) {
-                        self.route(m);
-                    }
+                    self.take_message(m);
                 }
                 Collected::Ok
             }
@@ -848,14 +854,6 @@ impl<T: Transport, C: Clock> Link<T, C> {
         if matches!(e, Ok(Some(AccessEvent::Locked | AccessEvent::Held | AccessEvent::ReadStatus))) {
             self.backoff = None;
             self.read_now = true;
-        }
-        // The vault answers a device's held requests `denied` when an app
-        // ends its session, and `owner_check_required` when a hold begins
-        // (§6.8, §3.6.3).
-        match e {
-            Ok(Some(AccessEvent::Ended)) => self.settle_waiting(stepup::Outcome::Ended),
-            Ok(Some(AccessEvent::Held)) => self.settle_waiting(stepup::Outcome::Held),
-            _ => {}
         }
         // Held, locked, a lock notice to place, or the session ended,
         // denied or replaced: nothing queued before is shown (§3.6.5; the
@@ -1152,6 +1150,12 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
         let r = match self.status_once().await {
             Ok(read) => {
+                // The vault says now that it is held: a request still
+                // waiting was held before the hold began (a held vault holds
+                // none), so it was answered `owner_check_required` (§3.6.3).
+                if matches!(self.access.vault(), VaultState::Held { .. }) {
+                    self.settle_waiting(stepup::Outcome::Held, None);
+                }
                 if read.end_pending {
                     let r = self.access.settle(&mut self.session, &mut self.store).await;
                     // #80: kept, so the UI tells a confirmed end from one
@@ -1178,11 +1182,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// checks can see.
     fn set_end_settled(&mut self, s: EndSettled) {
         match &s {
-            EndSettled::Confirmed => {
-                log::info!("link: the stored end is confirmed");
-                // The vault answered its held requests `denied` (§6.8).
-                self.settle_waiting(stepup::Outcome::Ended);
-            }
+            EndSettled::Confirmed => log::info!("link: the stored end is confirmed"),
             EndSettled::NotConfirmed(_) => log::info!("link: the stored end went without a confirmation"),
         }
         self.end_settled = Some(s);
@@ -1338,9 +1338,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     }
                     let mut granted = false;
                     for m in &msgs {
-                        let e = self.access.observe(&mut self.session, &mut self.store, m);
-                        self.noted(&e);
-                        self.route(m);
+                        let e = self.take_message(m);
                         match e {
                             Ok(Some(AccessEvent::Granted(_))) => granted = true,
                             // A denial from before this request's answer is
@@ -1407,8 +1405,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.vault_answered();
         }
         if matches!(r, Ok(EndOutcome::Ended)) {
-            // The vault answered this device's held requests `denied` (§6.8).
-            self.settle_waiting(stepup::Outcome::Ended);
+            // An end naming no session ends all of this device's access, and
+            // the vault answers its held requests `denied` (§6.8).
+            self.settle_waiting(stepup::Outcome::Ended, None);
         }
         // #80: this end's own outcome; a stored end still pending has none yet.
         self.end_settled = match &r {

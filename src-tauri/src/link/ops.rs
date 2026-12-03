@@ -296,23 +296,33 @@ impl<T: Transport, C: Clock> Link<T, C> {
         };
         self.sending = None;
         let stored = self.session.last_request_id().map(str::to_string);
+        // Held for the phone: followed before what came with it is handed
+        // on, since the answer may be in the same batch (stepup.rs).
+        let held = match &r {
+            Ok(m) if step_up && m.response.is_none() => Some(match super::stepup::parse_waiting(m) {
+                Some(Ok(w)) => {
+                    // A retry of the kept step-up: the vault has it now.
+                    if self.unconfirmed.as_ref().is_some_and(|p| p.id == w.request_id) {
+                        self.unconfirmed = None;
+                    }
+                    self.kept_now = Some(w.request_id.clone());
+                    Ok(self.follow_held(kind, connection_id.clone(), &w, m.ts))
+                }
+                _ => Err(()),
+            }),
+            _ => None,
+        };
         // A sleep during the wait: found before the answer counts.
         self.check_gap(Utc::now());
         self.drain_held();
         let out = match r {
             // Held for the phone: followed from here (stepup.rs); not kept
             // as unconfirmed, since the vault has it.
-            Ok(m) if step_up && m.response.is_none() => {
+            Ok(_) if held.is_some() => {
                 self.reachable = true;
                 self.vault_answered();
-                match super::stepup::parse_waiting(&m) {
-                    Some(Ok(w)) => {
-                        // A retry of the kept step-up: the vault has it now.
-                        if self.unconfirmed.as_ref().is_some_and(|p| p.id == w.request_id) {
-                            self.unconfirmed = None;
-                        }
-                        Err(self.follow_held(kind, connection_id.clone(), &w))
-                    }
+                match held {
+                    Some(Ok(e)) => Err(e),
                     _ => {
                         log::warn!("link: {} is held, with an approval.waiting that doesn't check out", kind);
                         if let Some(id) = stored {
@@ -746,7 +756,7 @@ pub async fn link_run_with<T: Transport, C: Clock>(
             .as_ref()
             .filter(|p| p.id == id)
             .map(|p| (p.id.clone(), p.expires_at()))
-            .or_else(|| l.step_ups.iter().find(|s| s.request_id == id && s.outcome == super::stepup::Outcome::Waiting).map(|s| (s.request_id.clone(), s.until)))
+            .or_else(|| l.step_ups.iter().find(|s| s.request_id == id).map(|s| (s.request_id.clone(), s.until)))
     });
     if overtaken() {
         let result = match r {

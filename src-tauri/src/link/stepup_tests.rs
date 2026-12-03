@@ -261,7 +261,9 @@ async fn the_command_gets_the_held_requests_id() {
     let (held, _) = vault.held();
     let (id, until) = ran.pending.expect("the held request's id");
     assert_eq!(id, held[0]);
-    assert!(until > Utc::now() + TimeDelta::minutes(4), "followed to the approval's exp");
+    // The approval's exp (5 min) plus the clock skew (5 min); not the cap
+    // the exp is checked against (10 min, plus the skew).
+    assert!(until > Utc::now() + TimeDelta::minutes(9) && until < Utc::now() + TimeDelta::minutes(11), "{until}");
     // The link is free while it waits.
     assert!(s.try_lock().is_ok());
 }
@@ -275,4 +277,108 @@ async fn the_answer_is_armed_to_the_approvals_exp() {
     let id = held_block(&vault, &mut link).await;
     let until = link.session.armed_until(&id).expect("armed");
     assert!(until >= only(&link).until, "{until} < {}", only(&link).until);
+}
+
+/// The member decided at once: the answer comes in the same collect as the
+/// `approval.waiting`, and settles the request there and then.
+#[tokio::test]
+async fn an_answer_with_its_approval_waiting_settles_it() {
+    for (a, want) in [(Ok(r#"{"block_id":"b-1"}"#), Outcome::Done), (Err("denied"), Outcome::Denied)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = live(dir.path()).await;
+        vault.decide_at_once(a);
+        let s = Arc::new(Mutex::new(Some(link)));
+        let ran = link_run_with(&s, || true, || false, |_| {}, std::future::pending(), "block.add", block(), any, How::Change).await;
+        assert_eq!(ran.result, Err(OpError::Waiting));
+        let mut g = s.lock().await;
+        link = g.take().unwrap();
+        assert_eq!(only(&link).outcome, want, "{a:?}");
+        assert_eq!(ran.pending.map(|p| p.0), Some(only(&link).request_id), "the view can still match it");
+    }
+}
+
+/// A late `approval.waiting` for a kept block, collected while another
+/// operation waits: followed, and that operation's answer doesn't carry
+/// the block's id.
+#[tokio::test]
+async fn a_late_approval_waiting_doesnt_attach_to_another_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    vault.quiet_waiting();
+    assert_eq!(link.op("block.add", &block(), any, true).await, Err(OpError::Unconfirmed));
+    let (held, _) = vault.held();
+    let body = Builder::new().string("approval_id", "ap-x").string("request_id", &held[0]).string("exp", &format_ts(Utc::now() + TimeDelta::minutes(5))).finish();
+    vault.event_now("approval.waiting", &body, None);
+    vault.answer("connection.get", Ok(r#"{"id":"c-2"}"#));
+    let s = Arc::new(Mutex::new(Some(link)));
+    let ran = link_run_with(&s, || true, || false, |_| {}, std::future::pending(), "connection.get", serde_json::json!({"connection_id": "c-2"}), any, How::Read).await;
+    assert!(ran.result.is_ok());
+    assert_eq!(ran.pending, None);
+    let g = s.lock().await;
+    assert_eq!(only(g.as_ref().unwrap()).outcome, Outcome::Waiting, "followed all the same");
+}
+
+/// An end or a hold older than the request's hold (messages arrive in no
+/// order, §8.4) says nothing of it: it waits on.
+#[tokio::test]
+async fn an_older_end_or_hold_doesnt_settle_a_newer_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    held_block(&vault, &mut link).await;
+    let before = only(&link).held_at.unwrap() - TimeDelta::seconds(30);
+    vault.event("device.session.ended", r#"{"reason":"ended"}"#, before);
+    link.collect().await;
+    assert_eq!(only(&link).outcome, Outcome::Waiting, "an older end");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    held_block(&vault, &mut link).await;
+    let before = only(&link).held_at.unwrap() - TimeDelta::seconds(30);
+    let deadline = format_ts(Utc::now() - TimeDelta::hours(1));
+    vault.event("vault.held", &format!(r#"{{"deadline":"{deadline}","waiting":{{"messages":0,"requests":0,"calls":0,"other":0}}}}"#), before);
+    link.collect().await;
+    assert_eq!(only(&link).outcome, Outcome::Waiting, "an older hold");
+}
+
+/// A newer `vault.held` settles it (the vault answered it
+/// `owner_check_required` when the hold began).
+#[tokio::test]
+async fn a_newer_hold_notice_settles_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    held_block(&vault, &mut link).await;
+    let deadline = format_ts(Utc::now() - TimeDelta::hours(1));
+    vault.event_now("vault.held", &format!(r#"{{"deadline":"{deadline}","waiting":{{"messages":0,"requests":0,"calls":0,"other":0}}}}"#), None);
+    link.collect().await;
+    assert_eq!(only(&link).outcome, Outcome::Held);
+}
+
+/// A clock set back doesn't keep it waiting past its monotonic deadline.
+#[tokio::test]
+async fn the_monotonic_deadline_ends_the_wait_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    held_block(&vault, &mut link).await;
+    // The wall clock says hours are left; the monotonic deadline has passed.
+    link.step_ups[0].until = Utc::now() + TimeDelta::hours(1);
+    link.step_ups[0].deadline = Some(tokio::time::Instant::now());
+    link.collect().await;
+    assert_eq!(only(&link).outcome, Outcome::Unknown);
+}
+
+/// A ninth held request: the oldest of eight waiting is said unknown and
+/// dropped, never silently lost as waiting.
+#[tokio::test]
+async fn a_ninth_held_request_makes_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    for i in 0..9 {
+        let body = serde_json::json!({"connection_id": format!("c-{i}")});
+        assert_eq!(link.op("block.add", &body, any, true).await, Err(OpError::Waiting), "{i}");
+    }
+    let all = link.step_ups();
+    assert_eq!(all.len(), super::stepup::MAX_HELD);
+    assert!(all.iter().all(|s| s.outcome == Outcome::Waiting));
+    assert_eq!(all[0].connection_id.as_deref(), Some("c-1"), "c-0 made room");
+    let _ = vault;
 }
