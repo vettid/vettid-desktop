@@ -68,7 +68,7 @@ The frontend calls Tauri commands via `@tauri-apps/api`. Commands in `src-tauri/
 |------|---------|
 | `src/lib/views/` | Page-level Svelte components (Pairing, Session, Settings, Vault) |
 | `src/lib/stores/` | Svelte stores for session and vault state |
-| `src/lib/components/` | Reusable UI (PendingApproval, SessionTimer, StatusBar) |
+| `src/lib/components/` | Reusable UI (SessionTimer, StatusBar) |
 
 ## Security Patterns
 

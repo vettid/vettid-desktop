@@ -66,7 +66,6 @@ src/
 ├── main.ts                 # Svelte mount
 └── lib/
     ├── components/
-    │   ├── PendingApproval.svelte
     │   ├── SessionTimer.svelte
     │   └── StatusBar.svelte
     ├── stores/

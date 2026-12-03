@@ -172,7 +172,10 @@ pub fn run() {
             vault::request_payment,
             vault::update_profile,
             vault::update_personal_data,
-            vault::revoke_connection,
+            vault::block_connection,
+            vault::remove_connection,
+            vault::step_ups,
+            vault::dismiss_step_up,
             vault::mark_message_read,
             // Session commands
             session_cmd::get_session_status,

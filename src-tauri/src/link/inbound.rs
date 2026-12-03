@@ -148,6 +148,11 @@ pub enum Inbound {
     MessageNew(MessageNew),
     #[serde(rename = "sync.event")]
     Sync(SyncEvent),
+    /// Not the vault's: this desktop's requests held for the phone changed
+    /// (stepup.rs); the views read them again (`step_ups`). At most one per
+    /// batch. A resync reads them again too.
+    #[serde(rename = "step_ups")]
+    StepUps,
 }
 
 /// What one delivery carries: the messages in arrival order, and whether
@@ -300,6 +305,18 @@ impl Queue {
                 self.resync = true;
             }
         }
+    }
+
+    /// Say that the held requests changed ([`Inbound::StepUps`]), once.
+    pub fn step_ups_changed(&mut self) {
+        if self.q.contains(&Inbound::StepUps) {
+            return;
+        }
+        if self.q.len() == MAX_QUEUED {
+            self.q.pop_front();
+            self.resync = true;
+        }
+        self.q.push_back(Inbound::StepUps);
     }
 
     /// Everything queued, and whether to resync; the queue is then empty.
