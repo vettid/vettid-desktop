@@ -366,6 +366,26 @@ pub fn check_time(claims: &Claims, now: DateTime<Utc>) -> Result<(), TokenError>
 
 #[cfg(test)]
 mod tests {
+    /// RFC 8032 §7.1 TEST 1 through the key type this crate signs with:
+    /// the key, the signature, and the keypair bytes a token is signed
+    /// from (secret ‖ public).
+    #[test]
+    fn signing_key_matches_rfc_8032() {
+        use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+        let seed: [u8; 32] = hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap().try_into().unwrap();
+        let public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let key = SigningKey::from_bytes(&seed);
+        assert_eq!(hex::encode(key.verifying_key().as_bytes()), public);
+        let sig = key.sign(b"");
+        assert_eq!(
+            hex::encode(sig.to_bytes()),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        let vk = VerifyingKey::from_bytes(&hex::decode(public).unwrap().try_into().unwrap()).unwrap();
+        assert!(vk.verify_strict(b"", &sig).is_ok());
+        assert_eq!(hex::encode(key.to_keypair_bytes()), format!("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60{public}"));
+    }
+
     use super::*;
     use crate::auth::tests::{recipient, sender};
 

@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 vettid-relay = { path = "../vettid-relay" }
 vettid-vms = { path = "../vettid-vms" }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 zeroize = "1"
 rand = "0.8"
