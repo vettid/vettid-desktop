@@ -16,7 +16,7 @@ ignore = [
     # x25519-dalek 3, on 5.1.0. The serial backend is forced in
     # .cargo/config.toml (both versions take it before any SIMD branch), so
     # the affected code is never built. Renewed from 2026-12-13 for 90 days
-    # (the owner's decision): the ignore goes once `dtls` moves to dalek 5,
-    # or is renewed again with the serial cfg kept.
+    # (the owner's decision, Ground Control #21529): the ignore goes once
+    # `dtls` moves to dalek 5, or is renewed again with the serial cfg kept.
     "RUSTSEC-2026-0620",
 ]
