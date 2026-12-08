@@ -14,8 +14,8 @@ ignore = [
     # none and stays, under ed25519-dalek 2 and x25519-dalek 2.0.1. The
     # serial backend is forced in .cargo/config.toml (both versions take it
     # before any SIMD branch), so the affected code is never built. Renewed
-    # from 2026-12-13 for 90 days: the ignore goes once ed25519-dalek and
-    # x25519-dalek move to dalek 5, or is renewed again with the serial cfg
-    # kept.
+    # from 2026-12-13 for 90 days (the owner's decision, Ground Control
+    # #21529): the ignore goes once ed25519-dalek and x25519-dalek move to
+    # dalek 5, or is renewed again with the serial cfg kept.
     "RUSTSEC-2026-0620",
 ]
