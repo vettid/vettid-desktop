@@ -101,6 +101,19 @@ struct State {
     /// How long after its answer a session request lapses (its `exp`):
     /// 5 minutes unless a test sets it (#49).
     request_window: Option<TimeDelta>,
+    /// Request types held for an app's approval (§6.8): taken, told
+    /// `approval.waiting` (unless `quiet_waiting`), and answered only by
+    /// [`FakeVault::decide`], an end or a hold.
+    hold_kinds: Vec<String>,
+    /// Held now: each request's inner id and type.
+    held_requests: Vec<(String, String)>,
+    /// Hold without sending `approval.waiting` (a lost one).
+    quiet_waiting: bool,
+    /// How many requests were held (a retry under a held id isn't).
+    holds: usize,
+    /// Decide each held request at once, its answer in the same collect as
+    /// its `approval.waiting`: `Ok(body)` or `Err(code)`.
+    decide_at_once: Option<Result<String, String>>,
 }
 
 /// What the fake vault does once it has answered a request for a session.
@@ -124,6 +137,19 @@ pub(crate) fn owner_check(state: &str, hold: bool, extra: &str) -> String {
 }
 
 impl State {
+    /// Answer every held request with `a` (`Ok(body)` or `Err(code)`), as
+    /// the vault does once an app decides, or an end or a hold comes.
+    fn answer_held(&mut self, a: Result<&str, &str>) {
+        for (id, kind) in std::mem::take(&mut self.held_requests) {
+            let status = match a {
+                Ok(_) => Status::Ok,
+                Err(code) => Status::Error { code: code.into(), message: None },
+            };
+            let answer = self.inner(&kind, Some(Response { re: id, status }), a.unwrap_or("{}").into());
+            self.send(answer);
+        }
+    }
+
     /// See [`FakeVault::lock_vault`].
     fn lock_now(&mut self, reason: Option<&str>) -> DateTime<Utc> {
         let mut b = Builder::new();
@@ -284,6 +310,11 @@ impl FakeVault {
             last_ts: now - TimeDelta::minutes(1),
             after_request: None,
             request_window: None,
+            hold_kinds: Vec::new(),
+            held_requests: Vec::new(),
+            quiet_waiting: false,
+            holds: 0,
+            decide_at_once: None,
         })));
         let t = fake.clone();
         let session = Session::open(&mut store, move |_| t, SystemClock).expect("open").expect("paired");
@@ -370,6 +401,10 @@ impl FakeVault {
         let mut s = self.lock();
         s.held = on;
         s.owner_check = Some(if on { owner_check("held", true, extra) } else { owner_check("ok", false, "") });
+        if on {
+            // Held requests are answered `owner_check_required` (§3.6.3).
+            s.answer_held(Err("owner_check_required"));
+        }
     }
 
     /// Lock: send `vault.locking {unlock_id, reason?}` naming the current
@@ -411,6 +446,33 @@ impl FakeVault {
     /// Out of reach (`true`) or back (`false`).
     pub(crate) fn offline(&self, on: bool) {
         self.lock().offline = on;
+    }
+
+    /// Hold every request of `kind` for an app's approval (§6.8).
+    pub(crate) fn hold_for_phone(&self, kind: &str) {
+        self.lock().hold_kinds.push(kind.to_string());
+    }
+
+    /// Decide each held request at once (see `decide_at_once`).
+    pub(crate) fn decide_at_once(&self, a: Result<&str, &str>) {
+        self.lock().decide_at_once = Some(a.map(str::to_string).map_err(str::to_string));
+    }
+
+    /// Hold without telling the device `approval.waiting` (a lost one).
+    pub(crate) fn quiet_waiting(&self) {
+        self.lock().quiet_waiting = true;
+    }
+
+    /// An app decided (or the vault's own rule answered) every held
+    /// request: `Ok(body)` (approved and run) or `Err(code)`.
+    pub(crate) fn decide(&self, a: Result<&str, &str>) {
+        self.lock().answer_held(a);
+    }
+
+    /// The requests held now, by inner id, and how many were ever held.
+    pub(crate) fn held(&self) -> (Vec<String>, usize) {
+        let s = self.lock();
+        (s.held_requests.iter().map(|(id, _)| id.clone()).collect(), s.holds)
     }
 
     /// How many collects since [`FakeVault::revoke`].
@@ -516,6 +578,27 @@ impl Transport for FakeVault {
             s.send(answer);
             return Ok(taken);
         }
+        if inner.response.is_none() && s.hold_kinds.contains(&inner.kind) {
+            // Held for an app (§6.8); a retry under a held id is absorbed.
+            if !s.held_requests.iter().any(|(id, _)| *id == inner.id) {
+                s.held_requests.push((inner.id.clone(), inner.kind.clone()));
+                s.holds += 1;
+                if !s.quiet_waiting {
+                    let exp = s.now() + TimeDelta::minutes(5);
+                    let body = Builder::new()
+                        .string("approval_id", &format!("ap-{}", s.holds))
+                        .string("request_id", &inner.id)
+                        .string("exp", &format_ts(exp))
+                        .finish();
+                    let waiting = s.inner("approval.waiting", None, body);
+                    s.send(waiting);
+                }
+                if let Some(a) = s.decide_at_once.clone() {
+                    s.answer_held(a.as_deref().map_err(String::as_str));
+                }
+            }
+            return Ok(taken);
+        }
         if inner.response.is_none() {
             if let Some(a) = s.answers.get(&inner.kind).cloned() {
                 s.asked_ids.push((inner.id.clone(), inner.exp));
@@ -538,6 +621,8 @@ impl Transport for FakeVault {
                     let answer = s.inner("device.session.end", ok(&inner), "{}".into());
                     s.send(answer);
                     s.session = None;
+                    // Its held requests are answered `denied` (§6.8).
+                    s.answer_held(Err("denied"));
                 }
                 EndMode::Silent => {}
                 EndMode::Replace(id, exp) => {

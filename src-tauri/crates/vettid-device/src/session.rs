@@ -140,6 +140,9 @@ pub const REFRESH_BELOW: TimeDelta = TimeDelta::days(3);
 const REFRESH_EVERY: TimeDelta = TimeDelta::hours(1);
 /// An interactive request's default timeout (§8.1).
 pub const REQUEST_TIMEOUT: TimeDelta = TimeDelta::seconds(30);
+/// What the vault tells a desktop whose request it holds for an app's
+/// approval (§6.8 "Approvals"): `{approval_id, request_id, exp}`.
+pub const APPROVAL_WAITING: &str = "approval.waiting";
 /// The longest long-poll wait per collect.
 const POLL_WAIT_SECS: i64 = 25;
 const POLL_MAX: u32 = 32;
@@ -151,6 +154,15 @@ const OUTBOX_MAX_BACKOFF: TimeDelta = TimeDelta::minutes(5);
 /// reach isn't asked several times a second.
 const COLLECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const COLLECT_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `m` is the vault's `approval.waiting` for the request `id`
+/// (§6.8): no `response`, and a body whose `request_id` is `id`. What
+/// else the body holds is the caller's to check.
+pub fn names_held(m: &Inner, id: &str) -> bool {
+    m.response.is_none()
+        && m.kind == APPROVAL_WAITING
+        && strict_json::parse_object(m.body.as_bytes()).ok().and_then(|o| o.string("request_id").ok()).is_some_and(|r| r == id)
+}
 
 /// The ephemeral types of §8.5: they need `exp`, have no age limit, and
 /// are deduped in memory only; every other type is durable.
@@ -940,7 +952,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.last_request = None;
         let id = self.send(store, kind, body, true).await?;
         self.last_request = Some(id.clone());
-        self.wait_for(store, id, timeout).await
+        self.wait_for(store, id, timeout, false).await
     }
 
     /// [`Session::request`] with an `exp` `ttl` after now, by this
@@ -963,7 +975,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let inner = self.inner(None, kind, body.to_string(), None, Some(exp))?;
         let id = self.send_inner(store, inner, true).await?;
         self.last_request = Some(id.clone());
-        self.wait_for(store, id, timeout).await
+        self.wait_for(store, id, timeout, false).await
     }
 
     /// A request with `exp` (§8.5), under `id` if given (an application
@@ -982,7 +994,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let inner = self.inner(id, kind, body.to_string(), None, Some(exp))?;
         let id = self.send_inner(store, inner, true).await?;
         self.last_request = Some(id.clone());
-        self.wait_for(store, id, timeout).await
+        self.wait_for(store, id, timeout, false).await
     }
 
     /// [`Session::request`] again under the same inner `id` (an
@@ -992,11 +1004,58 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.last_request = None;
         let id = self.resend(store, id, kind, body, true).await?;
         self.last_request = Some(id.clone());
-        self.wait_for(store, id, timeout).await
+        self.wait_for(store, id, timeout, false).await
     }
 
-    /// Poll until the response to `id` arrives, up to `timeout`.
-    async fn wait_for(&mut self, store: &mut impl Persist, id: String, timeout: TimeDelta) -> Result<Inner, SessionError> {
+    /// [`Session::request_at`] for a type the vault may hold for an app's
+    /// approval (a desktop's step-up request, §6.8): the wait also ends
+    /// when an `approval.waiting` naming this request arrives, which is
+    /// then what is returned (it has no `response`; see [`names_held`]).
+    /// The request stays armed for its response, which comes later
+    /// ([`Session::extend_armed`]).
+    pub async fn request_held_at(
+        &mut self,
+        store: &mut impl Persist,
+        id: Option<&str>,
+        kind: &str,
+        body: &str,
+        timeout: TimeDelta,
+        exp: DateTime<Utc>,
+    ) -> Result<Inner, SessionError> {
+        self.last_request = None;
+        let inner = self.inner(id, kind, body.to_string(), None, Some(exp))?;
+        let id = self.send_inner(store, inner, true).await?;
+        self.last_request = Some(id.clone());
+        self.wait_for(store, id, timeout, true).await
+    }
+
+    /// Keep accepting the response to the armed request `id` until at least
+    /// `until` (a held request's answer comes when an app decides it, up
+    /// to the approval's `exp`, §6.8). Never shortens the time, never arms
+    /// an id that isn't armed, and keeps it at most [`ASKED_KEEP`] from
+    /// now. `true` if `id` is armed.
+    pub fn extend_armed(&mut self, store: &mut impl Persist, id: &str, until: DateTime<Utc>) -> Result<bool, SessionError> {
+        let until = until.min(self.clock.now() + ASKED_KEEP);
+        match self.state.asked.get_mut(id) {
+            None => Ok(false),
+            Some(t) if *t >= until => Ok(true),
+            Some(t) => {
+                *t = until;
+                self.dirty = true;
+                self.save(store)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Until when the response to `id` is accepted, if it is armed.
+    pub fn armed_until(&self, id: &str) -> Option<DateTime<Utc>> {
+        self.state.asked.get(id).copied()
+    }
+
+    /// Poll until the response to `id` arrives, up to `timeout`; with
+    /// `held`, also until an `approval.waiting` naming `id` arrives.
+    async fn wait_for(&mut self, store: &mut impl Persist, id: String, timeout: TimeDelta, held: bool) -> Result<Inner, SessionError> {
         // It ends at the earlier of this session's clock reaching `timeout`
         // and `timeout` of monotonic time (#106): a clock set back can't
         // stretch the wait, and one set forward ends it early (the safe
@@ -1009,7 +1068,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             let left = wall_left.min(mono_left).clamp(1, POLL_WAIT_SECS) as u64;
             match self.poll_batch(store, left).await {
                 Ok(mut got) => {
-                    if let Some(i) = got.iter().position(|m| m.response.as_ref().is_some_and(|r| r.re == id)) {
+                    if let Some(i) = got.iter().position(|m| m.response.as_ref().is_some_and(|r| r.re == id) || (held && names_held(m, &id))) {
                         let answer = got.remove(i);
                         self.held.extend(got);
                         return Ok(answer);

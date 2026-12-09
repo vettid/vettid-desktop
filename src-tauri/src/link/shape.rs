@@ -325,8 +325,19 @@ pub fn message_sent(v: &Value) -> R<Value> {
     Ok(Value::Object(out))
 }
 
-/// An answer whose body is `{}` (`message.read`): an object, and nothing
-/// of it is passed on.
+/// `block.add`'s answer (§10.4): `{block_id}`.
+pub fn block_added(v: &Value) -> R<Value> {
+    let o = obj(v)?;
+    let mut out = Map::new();
+    s(o, &mut out, "block_id", super::inbound::MAX_ID_LEN)?;
+    if out.get("block_id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(BadShape);
+    }
+    Ok(Value::Object(out))
+}
+
+/// An answer whose body is `{}` (`message.read`, `connection.remove`): an
+/// object, and nothing of it is passed on.
 pub fn empty(v: &Value) -> R<Value> {
     obj(v)?;
     Ok(Value::Object(Map::new()))
