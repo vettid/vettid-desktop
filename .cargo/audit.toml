@@ -19,4 +19,19 @@ ignore = [
     # (the owner's decision, Ground Control #21529): the ignore goes once
     # `dtls` moves to dalek 5, or is renewed again with the serial cfg kept.
     "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0649 expires 2026-12-22
+    # RUSTSEC-2026-0650 expires 2026-12-22
+    # RUSTSEC-2026-0659 expires 2026-12-22
+    # serde_json 1.0.149: a RawValue deserialized from a map skips JSON
+    # validation (0649); parsing a Value from untrusted input can overflow
+    # the stack, a crash, not a disclosure (0650); a bool map key can give a
+    # non-UTF-8 error message (0659). The fix, serde_json 1.0.157, was
+    # published 2026-12-07, and this repository takes a release only once
+    # it is 14 days old (2026-12-21). Ignored until then by the owner's
+    # decision (Ground Control #24570): on 2026-12-21 serde_json goes to
+    # 1.0.157 and these ignores are removed. The scan fails from 2026-12-23
+    # while they are here.
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0659",
 ]
