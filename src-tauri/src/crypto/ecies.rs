@@ -45,7 +45,7 @@ pub fn ecies_encrypt(
     domain: &str,
 ) -> Result<Vec<u8>, CryptoError> {
     // Generate ephemeral keypair
-    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_secret = crate::crypto::keys::random_static_secret();
     let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
     // Reconstruct recipient public key
