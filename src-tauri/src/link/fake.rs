@@ -110,6 +110,9 @@ pub(crate) enum AfterRequest {
     Lock,
     /// Enter the hold, with a `vault.held` of this body.
     Hold(String),
+    /// Answer nothing from then on, with no notice
+    /// ([`FakeVault::lock_silently`]).
+    Silent,
 }
 
 /// An `owner_check` member with `state`, `hold` and a deadline an hour
@@ -565,6 +568,9 @@ impl Transport for FakeVault {
             match s.after_request.take() {
                 Some(AfterRequest::Lock) => {
                     s.lock_now(None);
+                }
+                Some(AfterRequest::Silent) => {
+                    s.locked = true;
                 }
                 Some(AfterRequest::Hold(body)) => {
                     let held = s.inner("vault.held", None, body);

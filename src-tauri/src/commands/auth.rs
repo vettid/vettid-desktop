@@ -825,7 +825,15 @@ async fn extend_with(state: &AppState, requested: impl FnOnce()) -> RegisterResp
         // Nothing is opened here (#94/#76).
         return RegisterResponse::failed(unlock_failed_notice(state));
     };
-    let result = link.request_access(requested, || overtaken_by_reset(state, mark)).await;
+    // #17615 item 3: the vault's state read while the phone is asked is
+    // shown, unless a reset has taken over the screen.
+    let result = link
+        .request_access_showing(requested, || overtaken_by_reset(state, mark), |snap| {
+            if !overtaken_by_reset(state, mark) {
+                state.publish(snap);
+            }
+        })
+        .await;
     if link.unlinked() {
         let link = slot.take().expect("checked above");
         return RegisterResponse::failed(erase_unlinked(state, link).await);
