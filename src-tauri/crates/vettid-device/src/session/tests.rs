@@ -1473,3 +1473,62 @@ async fn a_send_whose_deposit_answer_was_lost_is_retried_under_its_id() {
     assert_eq!(again, id, "the same inner id: the vault acts once");
     assert_eq!(got.unwrap().response.unwrap().re, id);
 }
+
+/// A request the vault holds for an app (§6.8): the wait ends on the
+/// `approval.waiting` naming it (returned, without a response), not on
+/// one naming another request, which is kept for the next poll; the
+/// request stays armed, and its answer comes with a later poll.
+#[tokio::test]
+async fn a_held_request_ends_its_wait_on_approval_waiting() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let exp = Utc::now() + TimeDelta::minutes(2);
+    let hold = async {
+        let req = vault_receive(&mut vault).await;
+        vault_deposit(&mut vault, event(APPROVAL_WAITING, r#"{"approval_id":"a0","request_id":"other","exp":"2026-12-03T10:00:00Z"}"#), None).await;
+        let body = format!(r#"{{"approval_id":"a1","request_id":"{}","exp":"2026-12-03T10:00:00Z"}}"#, req.id);
+        vault_deposit(&mut vault, event(APPROVAL_WAITING, &body), None).await;
+        req
+    };
+    let (got, req) = tokio::join!(s.request_held_at(&mut store, None, "block.add", "{}", TimeDelta::seconds(30), exp), hold);
+    let got = got.unwrap();
+    assert!(got.response.is_none() && names_held(&got, &req.id));
+    assert!(!names_held(&got, "other"));
+    let armed = s.armed_until(&req.id).expect("still armed");
+    // Kept accepting the answer to the approval's time, never less.
+    let later = Utc::now() + TimeDelta::minutes(8);
+    assert!(s.extend_armed(&mut store, &req.id, later).unwrap());
+    assert_eq!(s.armed_until(&req.id), Some(later));
+    assert!(s.extend_armed(&mut store, &req.id, armed).unwrap());
+    assert_eq!(s.armed_until(&req.id), Some(later), "never shortened");
+    assert!(!s.extend_armed(&mut store, "not-armed", later).unwrap(), "never arms a new id");
+    assert_eq!(s.armed_until("not-armed"), None);
+    // The other request's notice is held for the caller; the answer comes
+    // with a later poll.
+    let held = s.take_held();
+    assert_eq!(held.len(), 1);
+    assert!(names_held(&held[0], "other"));
+    let mut resp = event("block.add", r#"{"block_id":"b-1"}"#);
+    resp.response = Some(Response { re: req.id.clone(), status: Status::Ok });
+    vault_deposit(&mut vault, resp, None).await;
+    let next = s.poll(&mut store).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].response.as_ref().map(|r| r.re.as_str()), Some(req.id.as_str()));
+}
+
+/// A plain request's wait isn't ended by an `approval.waiting` naming it.
+#[tokio::test]
+async fn a_plain_request_waits_past_approval_waiting() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let answer = async {
+        let req = vault_receive(&mut vault).await;
+        let body = format!(r#"{{"approval_id":"a1","request_id":"{}","exp":"2026-12-03T10:00:00Z"}}"#, req.id);
+        vault_deposit(&mut vault, event(APPROVAL_WAITING, &body), None).await;
+        let mut resp = event("test.ask", "{}");
+        resp.response = Some(Response { re: req.id.clone(), status: Status::Ok });
+        vault_deposit(&mut vault, resp, None).await;
+    };
+    let (got, ()) = tokio::join!(s.request(&mut store, "test.ask", "{}", TimeDelta::seconds(30)), answer);
+    assert!(got.unwrap().response.is_some());
+}

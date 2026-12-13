@@ -49,7 +49,12 @@ export interface SyncEvent {
   members: Record<string, unknown>;
 }
 
-export type Inbound = { type: 'message.new'; body: MessageNew } | { type: 'sync.event'; body: SyncEvent };
+export type Inbound =
+  | { type: 'message.new'; body: MessageNew }
+  | { type: 'sync.event'; body: SyncEvent }
+  /** Not the vault's: this desktop's requests held for the phone changed;
+   *  read them again (`step_ups`). A resync reads them again too. */
+  | { type: 'step_ups' };
 
 /** One delivery. With `resync`, some messages were lost or dropped (a hold,
  *  a lock, an ended session, an unreadable message): read the views again. */

@@ -429,19 +429,86 @@ pub async fn add_secret(
     Ok(VaultOpResponse::from_op(result))
 }
 
-/// Revoke a connection (phone-required — irreversible).
+/// The longest `note` a block may carry (§10.4: 256 bytes).
+pub const MAX_BLOCK_NOTE: usize = 256;
+
+/// Block a connection (`block.add{connection_id, note?}`, VAULT-MESSAGING
+/// §10.4, 0.96.0). From a desktop it is a step-up request: the vault holds
+/// it until the member approves or denies it on a phone (§6.8). A blank
+/// `note` is left out.
+///
+/// **Answers** (see [`step_up_response`]):
+/// - held for the phone: `error_code: "waiting"`, `data: {pending_id,
+///   until}`; its outcome comes as [`step_ups`] (the window is told with
+///   `step_ups` in a [`crate::link::inbound::InboundBatch`]);
+/// - done at once (`{block_id}`): `success: true`;
+/// - not held and refused (`forbidden`, `not_found`, `exists`, `limit`,
+///   `bad_request`), unconfirmed (`data: {pending_id, until}`), or not sent,
+///   as for any operation; `bad_argument`: an empty or overlong id, or a
+///   note over 256 bytes (nothing sent).
 #[tauri::command]
-pub async fn revoke_connection(
-    state: State<'_, AppState>,
-    connection_id: String,
-) -> Result<VaultOpResponse, String> {
-    let result = operations::execute_phone_required(
-        &state,
-        "connection.revoke",
-        serde_json::json!({ "connection_id": connection_id }),
-    )
-    .await;
-    Ok(VaultOpResponse::from_op(result))
+pub async fn block_connection(state: State<'_, AppState>, connection_id: String, note: Option<String>) -> Result<VaultOpResponse, String> {
+    let body = match block_body(&connection_id, note.as_deref()) {
+        Ok(b) => b,
+        Err(e) => return Ok(VaultOpResponse::from_link(Err(e))),
+    };
+    Ok(step_up_response(link_run(&state, "block.add", body, shape::block_added, How::Change).await))
+}
+
+/// Remove a connection (`connection.remove{connection_id}`, §10.4): a
+/// step-up request, answered as [`block_connection`] is (done: `{}`).
+#[tauri::command]
+pub async fn remove_connection(state: State<'_, AppState>, connection_id: String) -> Result<VaultOpResponse, String> {
+    if connection_id.is_empty() || connection_id.len() > MAX_ID_LEN {
+        return Ok(VaultOpResponse::from_link(Err(OpError::BadArgument)));
+    }
+    let body = serde_json::json!({ "connection_id": connection_id });
+    Ok(step_up_response(link_run(&state, "connection.remove", body, shape::empty, How::Change).await))
+}
+
+/// This desktop's requests held for the phone, waiting or settled
+/// ([`crate::link::stepup::StepUp`]: ids, the state, and the notice to
+/// show). Empty with no link.
+#[tauri::command]
+pub async fn step_ups(state: State<'_, AppState>) -> Result<Vec<crate::link::stepup::StepUp>, String> {
+    Ok(state.link.lock().await.as_ref().map(|l| l.step_ups()).unwrap_or_default())
+}
+
+/// Forget a settled outcome the view has shown (a waiting one stays).
+#[tauri::command]
+pub async fn dismiss_step_up(state: State<'_, AppState>, request_id: String) -> Result<(), String> {
+    if let Some(l) = state.link.lock().await.as_mut() {
+        l.dismiss_step_up(&request_id);
+    }
+    Ok(())
+}
+
+/// `block.add`'s body, once its arguments check out: a connection id, and a
+/// note of at most [`MAX_BLOCK_NOTE`] bytes (left out when blank).
+fn block_body(connection_id: &str, note: Option<&str>) -> Result<serde_json::Value, OpError> {
+    if connection_id.is_empty() || connection_id.len() > MAX_ID_LEN {
+        return Err(OpError::BadArgument);
+    }
+    let mut body = serde_json::json!({ "connection_id": connection_id });
+    match note.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if n.len() > MAX_BLOCK_NOTE => return Err(OpError::BadArgument),
+        Some(n) => body["note"] = n.into(),
+        None => {}
+    }
+    Ok(body)
+}
+
+/// A step-up operation's answer: as any, plus `data: {pending_id, until}`
+/// when the request is held for the phone (`waiting`) or kept unconfirmed,
+/// so the view can match its outcome.
+fn step_up_response(ran: Ran) -> VaultOpResponse {
+    let mut r = VaultOpResponse::from_link(ran.result);
+    if let Some((id, until)) = ran.pending {
+        let d = data(&mut r);
+        d["pending_id"] = id.into();
+        d["until"] = vettid_vms::envelope::format_ts(until).into();
+    }
+    r
 }
 
 /// Mark an incoming message read (`message.read`, §10.5): the vault sends

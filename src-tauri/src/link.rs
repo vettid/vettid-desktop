@@ -604,9 +604,16 @@ pub struct Link<T: Transport = Http, C: Clock = SystemClock> {
     /// What became of a kept change retried before a new one
     /// ([`Link::op_kept_first`]), until the caller takes it.
     earlier: Option<ops::Earlier>,
-    /// The request id the current operation kept as `unconfirmed`, for its
-    /// answer ([`ops::Ran::pending`]).
+    /// The request id the current operation kept as `unconfirmed`, or
+    /// follows as held for the phone, for its answer
+    /// ([`ops::Ran::pending`]).
     kept_now: Option<String>,
+    /// This desktop's requests the vault holds for an app, and what became
+    /// of them (stepup.rs): ids only, in memory only.
+    step_ups: Vec<stepup::StepUp>,
+    /// The held requests changed since the views were last told
+    /// ([`inbound::Inbound::StepUps`], with a collect).
+    step_ups_changed: bool,
 }
 
 /// What the refresh loop records of its own rounds, by the wall clock.
@@ -682,6 +689,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             sending: None,
             earlier: None,
             kept_now: None,
+            step_ups: Vec::new(),
+            step_ups_changed: false,
         }
     }
 
@@ -721,6 +730,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
                     self.noted(&e);
+                    self.note_step_up(m);
                 }
             }
             Err(e) => log::info!("link: collecting after the refusal: {}", e),
@@ -740,10 +750,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// `ops::KEPT_MARGIN`.
     fn drain_held(&mut self) {
         for m in self.session.take_held() {
-            let e = self.access.observe(&mut self.session, &mut self.store, &m);
-            self.noted(&e);
-            self.route(&m);
+            self.take_message(&m);
         }
+    }
+
+    /// One message from the vault: its session event observed and noted,
+    /// then, if it concerns a held request (stepup.rs), taken for that,
+    /// else kept for the views ([`Link::route`]).
+    fn take_message(&mut self, m: &vettid_vms::envelope::Inner) -> Result<Option<AccessEvent>, AccessError> {
+        let e = self.access.observe(&mut self.session, &mut self.store, m);
+        self.noted(&e);
+        self.settle_on_event(&e, m);
+        if !self.note_step_up(m) {
+            self.route(m);
+        }
+        e
     }
 
     /// Whether the views may get what the vault sends now: the session is
@@ -783,9 +804,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             Ok(msgs) => {
                 self.reachable = true;
                 for m in &msgs {
-                    let e = self.access.observe(&mut self.session, &mut self.store, m);
-                    self.noted(&e);
-                    self.route(m);
+                    self.take_message(m);
                 }
                 Collected::Ok
             }
@@ -794,6 +813,14 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 Collected::Failed { retry_after: retry_after_of(&e) }
             }
         };
+        self.tend_step_ups(Utc::now());
+        // The views read the held requests again. Not live: they read
+        // everything again once live, and the session's change is
+        // published anyway.
+        if self.step_ups_changed && self.views_live(Utc::now()) {
+            self.step_ups_changed = false;
+            self.inbound.step_ups_changed();
+        }
         self.settle_inbound();
         out
     }
@@ -929,6 +956,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
     fn check_gap(&mut self, now: DateTime<Utc>) {
         // Every tick: a kept send's text goes once it can't arrive.
         self.forget_spent(now);
+        self.tend_step_ups(now);
         let slept = self.marks().slept(now);
         if slept {
             log::info!("link: the computer slept; the vault's state is checked again");
@@ -1109,6 +1137,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        self.tend_step_ups(Utc::now());
         r
     }
 
@@ -1121,6 +1150,12 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
         let r = match self.status_once().await {
             Ok(read) => {
+                // The vault says now that it is held: a request still
+                // waiting was held before the hold began (a held vault holds
+                // none), so it was answered `owner_check_required` (§3.6.3).
+                if matches!(self.access.vault(), VaultState::Held { .. }) {
+                    self.settle_waiting(stepup::Outcome::Held, None);
+                }
                 if read.end_pending {
                     let r = self.access.settle(&mut self.session, &mut self.store).await;
                     // #80: kept, so the UI tells a confirmed end from one
@@ -1139,6 +1174,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        self.tend_step_ups(Utc::now());
         r
     }
 
@@ -1302,9 +1338,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     }
                     let mut granted = false;
                     for m in &msgs {
-                        let e = self.access.observe(&mut self.session, &mut self.store, m);
-                        self.noted(&e);
-                        self.route(m);
+                        let e = self.take_message(m);
                         match e {
                             Ok(Some(AccessEvent::Granted(_))) => granted = true,
                             // A denial from before this request's answer is
@@ -1369,6 +1403,11 @@ impl<T: Transport, C: Clock> Link<T, C> {
         if r.is_ok() {
             self.confirmed = Some(Utc::now());
             self.vault_answered();
+        }
+        if matches!(r, Ok(EndOutcome::Ended)) {
+            // An end naming no session ends all of this device's access, and
+            // the vault answers its held requests `denied` (§6.8).
+            self.settle_waiting(stepup::Outcome::Ended, None);
         }
         // #80: this end's own outcome; a stored end still pending has none yet.
         self.end_settled = match &r {
@@ -1813,12 +1852,16 @@ pub fn spawn_collect(shared: Shared) -> JoinHandle<()> {
 pub mod inbound;
 pub mod ops;
 pub mod shape;
+pub mod stepup;
 
 #[cfg(test)]
 pub(crate) mod fake;
 
 #[cfg(test)]
 mod collect_tests;
+
+#[cfg(test)]
+mod stepup_tests;
 
 #[cfg(test)]
 mod tests {

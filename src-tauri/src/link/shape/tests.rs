@@ -236,3 +236,11 @@ fn a_connection_missing_a_required_field_is_refused() {
         assert_eq!(connection(&c), Err(BadShape), "asks {k}");
     }
 }
+
+#[test]
+fn a_block_answer_is_its_id() {
+    assert_eq!(block_added(&serde_json::json!({"block_id": "b-1", "x": 1})), Ok(serde_json::json!({"block_id": "b-1"})));
+    for bad in [serde_json::json!({}), serde_json::json!({"block_id": ""}), serde_json::json!({"block_id": 1}), serde_json::json!([])] {
+        assert_eq!(block_added(&bad), Err(BadShape), "{bad}");
+    }
+}
