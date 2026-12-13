@@ -366,9 +366,14 @@ pub fn check_time(claims: &Claims, now: DateTime<Utc>) -> Result<(), TokenError>
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::auth::tests::{recipient, sender};
+
     /// RFC 8032 §7.1 TEST 1 through the key type this crate signs with:
-    /// the key, the signature, and the keypair bytes a token is signed
-    /// from (secret ‖ public).
+    /// the key, the signature, and the keypair layout (secret ‖ public)
+    /// handed to pasetors. It pins that layout, not the signing path:
+    /// `sign_token` itself is shown by `vector_9_2_deposit_token`, which
+    /// reproduces the §9.2 token byte for byte.
     #[test]
     fn signing_key_matches_rfc_8032() {
         use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -385,9 +390,6 @@ mod tests {
         assert!(vk.verify_strict(b"", &sig).is_ok());
         assert_eq!(hex::encode(key.to_keypair_bytes()), format!("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60{public}"));
     }
-
-    use super::*;
-    use crate::auth::tests::{recipient, sender};
 
     const VECTOR_CLAIMS: &str = r#"{"iss":"gr2q7gf5lh6pzfdnurnkvputhp","sub":"gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=","aud":"https://relay.example.vettid.org","iat":"2026-06-10T00:00:00Z","exp":"2026-07-10T00:00:00Z","jti":"01JXAMPLE0000000000000000","scope":"deposit"}"#;
     const VECTOR_TOKEN: &str = "v4.public.eyJpc3MiOiJncjJxN2dmNWxoNnB6ZmRudXJua3ZwdXRocCIsInN1YiI6ImdUbDNEcWg5RjE5V28xUm13MHgrek11TmlwRzA3amVpWGZZUFc0L0pzNVE9IiwiYXVkIjoiaHR0cHM6Ly9yZWxheS5leGFtcGxlLnZldHRpZC5vcmciLCJpYXQiOiIyMDI2LTA2LTEwVDAwOjAwOjAwWiIsImV4cCI6IjIwMjYtMDctMTBUMDA6MDA6MDBaIiwianRpIjoiMDFKWEFNUExFMDAwMDAwMDAwMDAwMDAwMCIsInNjb3BlIjoiZGVwb3NpdCJ9rWQjEmgif2o_c9SNTUXzHPPLWKZCPMAPUk3VPpbWkTIY0pfihNHpVZeX-YDM35FN_u1FVYPHj4BrO4sGJQj6BA";

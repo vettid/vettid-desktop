@@ -73,28 +73,54 @@ mod tests {
         }
     }
 
-    /// What `verify_strict` refuses and a plain Ed25519 check may accept.
+    /// What `verify_strict` refuses: a small-order key, a small-order R, or
+    /// both, each a vector the plain Ed25519 check accepts (so each case
+    /// fails if `verify` stops being strict); and S >= L, which both checks
+    /// refuse in ed25519-dalek 3 (kept as a guard on canonical S).
     #[test]
     fn verify_refuses_small_order_and_non_canonical_s() {
         use ed25519_dalek::Verifier;
-        // The identity point (order 1) as the key and as R, with S = 0:
-        // the cofactorless equation holds for any message, so only the
-        // small-order check refuses it.
+        fn sig64(s: &str) -> [u8; 64] {
+            hex::decode(s).expect("hex").try_into().expect("64 bytes")
+        }
+        // The identity point (order 1), encoded.
         let mut identity = [0u8; 32];
         identity[0] = 1;
         let small = VerifyingKey::from_bytes(&identity).expect("the identity point decodes");
+
+        // Both: the identity as the key and as R, with S = 0. The
+        // cofactorless equation holds for any message.
         let mut forged = [0u8; 64];
         forged[..32].copy_from_slice(&identity);
         for msg in [&b""[..], b"any message"] {
-            assert!(small.verify(msg, &Signature::from_bytes(&forged)).is_ok(), "the plain check accepts it (the vector's premise)");
+            assert!(small.verify(msg, &Signature::from_bytes(&forged)).is_ok(), "the plain check accepts a small-order key and R");
             assert!(verify(&small, "", msg, &forged).is_err(), "a small-order key and R");
         }
-        // A small-order R under an honest key.
+
+        // R only: TEST 1's key, the empty message, R = the identity and
+        // S = k*a mod L (k = H(R || A || M)), so [S]B = R + [k]A holds.
         let (seed, public, msg, _) = RFC8032[0];
         let key = identity_from_seed(&hex32(seed));
         let vk = VerifyingKey::from_bytes(&hex32(public)).unwrap();
         let msg = hex::decode(msg).unwrap();
-        assert!(verify(&vk, "", &msg, &forged).is_err(), "a small-order R");
+        let r_only = sig64(
+            "0100000000000000000000000000000000000000000000000000000000000000\
+             756cf9b1d6f0d7a979b9d2af3dc2bc1294ec7cb6daa20eaff534c024fc57920f",
+        );
+        assert!(vk.verify(&msg, &Signature::from_bytes(&r_only)).is_ok(), "the plain check accepts a small-order R");
+        assert!(verify(&vk, "", &msg, &r_only).is_err(), "a small-order R");
+
+        // A only: the identity as the key, R = the basepoint and S = 1, so
+        // [1]B = B + [k]identity holds for any message.
+        let a_only = sig64(
+            "5866666666666666666666666666666666666666666666666666666666666666\
+             0100000000000000000000000000000000000000000000000000000000000000",
+        );
+        for msg in [&b""[..], b"any message"] {
+            assert!(small.verify(msg, &Signature::from_bytes(&a_only)).is_ok(), "the plain check accepts a small-order key");
+            assert!(verify(&small, "", msg, &a_only).is_err(), "a small-order key");
+        }
+
         // S + L (the group order): the same signature, non-canonical.
         const L: [u8; 32] = [
             0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -110,6 +136,7 @@ mod tests {
         }
         assert_eq!(carry, 0);
         assert!(verify(&vk, "", &msg, &good).is_ok());
+        assert!(vk.verify(&msg, &Signature::from_bytes(&high)).is_err(), "the plain check refuses S >= L");
         assert!(verify(&vk, "", &msg, &high).is_err(), "S >= L");
     }
 
