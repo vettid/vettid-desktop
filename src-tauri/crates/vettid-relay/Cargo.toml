@@ -7,7 +7,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # PASETO v4.public (MIT). Only v4: no v2, no PASERK, no serde/time.
 pasetors = { version = "0.8", default-features = false, features = ["v4"] }
 sha2 = "0.10"
