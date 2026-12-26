@@ -19,19 +19,17 @@ ignore = [
     # (the owner's decision, Ground Control #21529): the ignore goes once
     # `dtls` moves to dalek 5, or is renewed again with the serial cfg kept.
     "RUSTSEC-2026-0620",
-    # RUSTSEC-2026-0649 expires 2026-12-22
-    # RUSTSEC-2026-0650 expires 2026-12-22
-    # RUSTSEC-2026-0659 expires 2026-12-22
-    # serde_json 1.0.149: a RawValue deserialized from a map skips JSON
-    # validation (0649); parsing a Value from untrusted input can overflow
-    # the stack, a crash, not a disclosure (0650); a bool map key can give a
-    # non-UTF-8 error message (0659). The fix, serde_json 1.0.157, was
-    # published 2026-12-07, and this repository takes a release only once
-    # it is 14 days old (2026-12-21). Ignored until then by the owner's
-    # decision (Ground Control #24570): on 2026-12-21 serde_json goes to
-    # 1.0.157 and these ignores are removed. The scan fails from 2026-12-23
-    # while they are here.
-    "RUSTSEC-2026-0649",
-    "RUSTSEC-2026-0650",
-    "RUSTSEC-2026-0659",
+    # RUSTSEC-2026-0705 expires 2027-01-05
+    # RUSTSEC-2026-0710 expires 2027-01-05
+    # orion 0.18.1, only under pasetors 0.8.1 (feature v4) of vettid-relay:
+    # variable-time X25519 conditional swap on riscv, powerpc64 and s390x
+    # (0705), and variable-time ML-DSA decompose on x86_64 (0710). Neither
+    # is reached here: pasetors calls only orion's BLAKE2b, SHA-384,
+    # XChaCha20 and Poly1305, our crates do not use orion, and no build
+    # is for those platforms. The fix, orion 0.18.2, was published
+    # 2026-12-19; this repository takes a release only once it is 14 days
+    # old (2027-01-02). Then orion goes to 0.18.2 and these ignores are
+    # removed. The scan fails from 2027-01-06 while they are here.
+    "RUSTSEC-2026-0705",
+    "RUSTSEC-2026-0710",
 ]
