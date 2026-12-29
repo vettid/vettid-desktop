@@ -606,7 +606,7 @@ impl Transport for FakeVault {
         Ok(taken)
     }
 
-    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<vettid_device::order::Stamp>), RelayError> {
         vettid_device::transport::collect_at_call(self.collect(base, wait, max)).await
     }
     async fn collect(&self, _base: &str, wait_secs: u64, _max: u32) -> Result<Vec<Message>, RelayError> {

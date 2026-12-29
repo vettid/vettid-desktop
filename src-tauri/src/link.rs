@@ -857,9 +857,12 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.inbound.clear();
             return Collected::NoSession;
         }
+        // What the task's collects already prove, first.
+        let since = self.pump.as_ref().and_then(PumpHandle::since);
+        let fresh = self.session.evidence(since);
         // The task's collects fail (the session then learns their error:
-        // a refused clock shows as such), or the session waits on the
-        // relay: a collect, as a queued round makes.
+        // a refused clock shows as such), or the session still waits on
+        // the relay: a collect, as a queued round makes.
         // Such a round's failure keeps the loop's own time (it collected
         // only because nothing else would): the task paces the relay.
         if self.pump_failing() || self.session.awaits_relay() {
@@ -868,9 +871,14 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 c => c,
             };
         }
-        let since = self.pump.as_ref().and_then(PumpHandle::since);
         let out = match self.session.tend(&mut self.store, since).await {
             Ok(events) => {
+                // Fresh evidence (a collect that got through since the last
+                // failure) shows the relay reached again, also after an
+                // operation that wasn't answered.
+                if fresh && !self.session.relay_failed() {
+                    self.reachable = true;
+                }
                 for m in &events {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
                     self.noted(&e);
@@ -1295,7 +1303,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         // shown live, until its end as known now (DD5); the next snapshot
         // (the collect loop takes one every round) moves it.
         if let Some(p) = &self.pump {
-            p.set_live_until(if refused { None } else { known.zip(cap).map(|(u, c)| u.min(c)).filter(|_| vault.state == VaultShown::Open) });
+            p.set_live_until(live_until);
         }
         Snapshot {
             link_open: true,
@@ -1854,6 +1862,10 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             };
             let Some(l) = slot.as_mut() else { return };
             pump = l.pump.clone();
+            // Looked at again once locked: a command that held the lock may
+            // have taken what was queued. An empty queue never buys a
+            // collect here.
+            let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
             let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
             failed = matches!(c, Collected::Failed { .. });
             wait = match c {

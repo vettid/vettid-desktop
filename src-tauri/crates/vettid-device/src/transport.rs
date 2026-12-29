@@ -30,7 +30,7 @@ pub trait Transport {
     /// ([`collect_at_call`]); one that answers from collects made earlier
     /// ([`crate::pump::Pumped`]) gives the number of the newest one that
     /// succeeded, which can be before the call.
-    fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<u64>), RelayError>> + Send;
+    fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError>> + Send;
     /// Ack a message of this device's mailbox at `base`.
     fn ack(&self, base: &str, msg_id: &str) -> impl Future<Output = Result<(), RelayError>> + Send;
     /// Fetch (and so spend) a claim at `base`.
@@ -42,9 +42,9 @@ pub trait Transport {
 }
 
 /// [`Transport::collect_since`] for a transport that collects at the call:
-/// the call's start, numbered (an error gives none).
-pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, RelayError>>) -> Result<(Vec<Message>, Option<u64>), RelayError> {
-    let at = crate::order::next();
+/// the call's start, stamped with the system clock (an error gives none).
+pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, RelayError>>) -> Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError> {
+    let at = crate::order::Stamp::at(chrono::Utc::now());
     collect.await.map(|m| (m, Some(at)))
 }
 
@@ -100,7 +100,7 @@ impl Transport for Http {
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.client(base)?.collect(wait_secs, max).await
     }
-    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError> {
         collect_at_call(self.collect(base, wait_secs, max)).await
     }
     async fn ack(&self, base: &str, msg_id: &str) -> Result<(), RelayError> {

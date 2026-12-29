@@ -291,7 +291,8 @@ async fn a_clock_refusal_holds_the_outbox_and_says_so() {
     assert_eq!(s.outbox_len(), 1, "held, not dropped");
     assert!(s.take_dropped().is_empty(), "not reported lost");
     let off = s.clock_refused().expect("refused").expect("offset known");
-    assert!((off - 600).abs() <= 5, "offset {off}");
+    // (This clock moves a second on every read.)
+    assert!((off - 600).abs() <= 10, "offset {off}");
     // The clock is fixed: a collect gets through, which releases the hold.
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.clock_refused(), None, "cleared by a call the relay took");
@@ -307,14 +308,14 @@ async fn a_clock_refusal_holds_the_outbox_and_says_so() {
 #[tokio::test]
 async fn a_message_held_under_a_clock_ahead_is_reported_not_sent() {
     let (relay, _vault, faults, mut store) = paired().await;
-    let clock = Ticking::new();
-    let mut s = session(&relay, &faults, &mut store, clock.clone());
-    clock.ticks.store(600, std::sync::atomic::Ordering::SeqCst);
+    let clock = Offset::default();
+    let mut s = Session::open(&mut store, mem(&relay, &faults), clock.clone()).unwrap().unwrap();
+    clock.step_to(600);
     faults.lock().unwrap().clock_deposits = 1;
     s.send(&mut store, "test.ping", "{}", false).await.unwrap();
     assert_eq!(s.outbox_len(), 1, "held");
     let tried = faults.lock().unwrap().deposits_seen;
-    clock.ticks.store(0, std::sync::atomic::Ordering::SeqCst);
+    clock.step_to(0);
     s.poll(&mut store).await.unwrap();
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.outbox_len(), 0);
@@ -1688,11 +1689,11 @@ async fn tend_takes_the_evidence_by_order() {
     }
     s.send(&mut store, "test.ping", "{}", false).await.unwrap();
     assert!(s.clock_refused().is_some());
-    s.tend(&mut store, Some(older)).await.unwrap();
+    s.tend(&mut store, Some(crate::order::Stamp { n: older, ..crate::order::Stamp::at(Utc::now()) })).await.unwrap();
     assert!(s.clock_refused().is_some(), "older evidence");
     s.tend(&mut store, None).await.unwrap();
     assert!(s.clock_refused().is_some(), "no evidence");
-    s.tend(&mut store, Some(crate::order::next())).await.unwrap();
+    s.tend(&mut store, Some(crate::order::Stamp::at(Utc::now()))).await.unwrap();
     assert_eq!(s.clock_refused(), None);
 }
 
@@ -1715,4 +1716,194 @@ async fn a_request_ends_at_its_deadline_not_at_its_collects() {
     let got = s.request(&mut store, "test.ask", "{}", TimeDelta::milliseconds(1500)).await;
     assert!(matches!(got, Err(SessionError::TimedOut)), "{got:?}");
     assert_eq!(t0.elapsed(), std::time::Duration::from_millis(1500));
+}
+
+// ---- the clock's confirmation: a stamp that must still hold ----
+
+/// A session on a steppable clock, whose collects are stamped with it.
+fn session_at(relay: &Arc<Mutex<Relay>>, faults: &Arc<Mutex<Faults>>, store: &mut impl Persist, clock: &Offset) -> Session<Mem, Offset> {
+    faults.lock().unwrap().stamp_clock = Some(clock.clone());
+    Session::open(store, mem(relay, faults), clock.clone()).unwrap().unwrap()
+}
+
+/// Codex's sequence: a queued message outlives a 503, the wall clock steps
+/// back, and the same collect's stamp comes again: it doesn't confirm the
+/// stepped clock, so the message (now ahead of it) waits, neither sent nor
+/// dropped. A collect after the step confirms it, and only then is the
+/// message given up.
+#[tokio::test(start_paused = true)]
+async fn the_same_stamp_after_a_step_doesnt_confirm_the_clock() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    let seen = crate::order::Stamp::at(clock.now());
+    faults.lock().unwrap().server_errors = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held by the 503");
+    s.tend(&mut store, Some(seen)).await.unwrap();
+    // Back 1,000 s, then 400 s on: the entry is 10 min ahead.
+    clock.step_to(-1000);
+    tokio::time::sleep(std::time::Duration::from_secs(400)).await;
+    let tried = faults.lock().unwrap().deposits_seen;
+    s.tend(&mut store, Some(seen)).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "the old stamp doesn't confirm the stepped clock");
+    assert!(s.take_dropped().is_empty());
+    assert_eq!(faults.lock().unwrap().deposits_seen, tried, "not sent ahead of the clock either");
+    s.tend(&mut store, Some(crate::order::Stamp::at(clock.now()))).await.unwrap();
+    assert_eq!(s.take_dropped(), vec!["test.ping".to_string()], "a stamp after the step confirms it");
+}
+
+/// The stamp is the collect's signing time: a step while the long-poll is
+/// out ends it, so its answer doesn't confirm the stepped clock.
+#[tokio::test(start_paused = true)]
+async fn a_step_during_the_long_poll_doesnt_confirm_the_clock() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held");
+    faults.lock().unwrap().long_poll = true;
+    let step = async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        clock.step_to(-600);
+    };
+    let (got, ()) = tokio::join!(s.poll(&mut store), step);
+    got.unwrap();
+    assert_eq!(s.outbox_len(), 1, "kept: the clock isn't confirmed");
+    assert!(s.take_dropped().is_empty());
+}
+
+/// A deposit's stamp confirms the clock only as it was then: a step
+/// between two flushes ends it.
+#[tokio::test(start_paused = true)]
+async fn a_step_between_two_flushes_ends_a_deposits_confirmation() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    s.send(&mut store, "test.first", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 0, "taken: the clock is confirmed");
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.second", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held");
+    // Back 1,000 s, then 400 s on: the entry is 10 min ahead.
+    clock.step_to(-1000);
+    tokio::time::sleep(std::time::Duration::from_secs(400)).await;
+    s.tend(&mut store, None).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "kept: the first deposit's stamp no longer holds");
+    assert!(s.take_dropped().is_empty());
+}
+
+/// With the clock confirmed, an entry is given up only when it is more
+/// than 5 min plus the confirmation's tolerance ahead; between the two it
+/// waits.
+#[tokio::test(start_paused = true)]
+async fn an_entry_is_given_up_only_past_five_minutes_and_the_tolerance() {
+    for (ahead, dropped) in [(301i64, false), (303, true)] {
+        let (relay, _vault, faults, mut store) = paired().await;
+        let clock = Offset::default();
+        let mut s = session_at(&relay, &faults, &mut store, &clock);
+        faults.lock().unwrap().temporary = 1;
+        s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+        clock.step_to(-ahead);
+        let tried = faults.lock().unwrap().deposits_seen;
+        // A collect after the step: it confirms the clock, and lifts the
+        // hold.
+        s.poll(&mut store).await.unwrap();
+        assert_eq!(s.take_dropped().len(), usize::from(dropped), "{ahead} s ahead");
+        assert_eq!(s.outbox_len(), usize::from(!dropped), "{ahead} s ahead");
+        assert_eq!(faults.lock().unwrap().deposits_seen, tried, "{ahead} s ahead: not sent");
+    }
+}
+
+/// tend hands on the stored inbox events not yet returned in this run: an
+/// `identity.rotate` stored before a restart comes again with no collect.
+#[tokio::test]
+async fn tend_hands_on_stored_inbox_events_after_a_restart() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
+    assert_eq!(s.poll(&mut store).await.unwrap().len(), 1);
+    drop(s);
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().collects = 100;
+    let got = s.tend(&mut store, None).await.unwrap();
+    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["identity.rotate"]);
+    assert!(s.tend(&mut store, None).await.unwrap().is_empty(), "once per run");
+}
+
+/// The kept messages of a new epoch stay within their bound across
+/// batches: the ones kept from before and a later batch's together.
+#[tokio::test]
+async fn kept_messages_stay_bounded_across_batches() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    let _fin = vault.finish_rekey().await;
+    for n in 0..DEFERRED_KEEP {
+        vault.send("test.early", format!(r#"{{"n":{n}}}"#)).await;
+    }
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    assert_eq!(s.deferred.len(), DEFERRED_KEEP);
+    let mb = vault.device_mailbox();
+    relay.lock().unwrap().mailboxes.get_mut(&mb).unwrap().clear();
+    for n in 0..5 {
+        vault.send("test.later", format!(r#"{{"n":{n}}}"#)).await;
+    }
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    assert_eq!(s.deferred.len(), DEFERRED_KEEP, "the bound holds over both");
+}
+
+/// A request whose collects all fail ends at its deadline: the pause after
+/// a failed collect is cut to it.
+#[tokio::test(start_paused = true)]
+async fn the_pause_after_a_failed_collect_ends_at_the_deadline() {
+    #[derive(Clone)]
+    struct Frozen(DateTime<Utc>);
+    impl Clock for Frozen {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+    for ms in [150i64, 1500] {
+        let mut most = std::time::Duration::ZERO;
+        for _ in 0..20 {
+            let (relay, _vault, faults, mut store) = paired().await;
+            let mut s = Session::open(&mut store, mem(&relay, &faults), Frozen(Utc::now())).unwrap().unwrap();
+            faults.lock().unwrap().collects = 1000;
+            let t0 = tokio::time::Instant::now();
+            let _ = s.request(&mut store, "test.ask", "{}", TimeDelta::milliseconds(ms)).await;
+            most = most.max(t0.elapsed());
+        }
+        assert!(most <= std::time::Duration::from_millis(ms as u64), "a {ms} ms request took up to {most:?}");
+    }
+}
+
+/// A refusal ends the confirmation at once: a flush before the next call
+/// the relay takes doesn't give up on an entry ahead of the clock.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_ends_the_confirmation_at_once() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held");
+    // Back 1,000 s (400 s pass below): the entry is 10 min ahead.
+    clock.step_to(-1000);
+    faults.lock().unwrap().collects = 1000;
+    // A deposit the relay takes after the step (not held by the outbox):
+    // it confirms the clock.
+    let exp = Some(clock.now() + TimeDelta::minutes(1));
+    s.send_once(&mut store, "presence.ping", "{}", exp).await.unwrap();
+    assert!(s.clock_confirmed());
+    // Then one refused for the clock.
+    faults.lock().unwrap().clock_deposits = 1;
+    assert!(s.send_once(&mut store, "presence.ping", "{}", exp).await.is_err());
+    assert!(s.clock_refused().is_some());
+    tokio::time::sleep(std::time::Duration::from_secs(400)).await;
+    s.tend(&mut store, None).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "kept: the refusal ended the confirmation");
+    assert!(s.take_dropped().is_empty());
 }

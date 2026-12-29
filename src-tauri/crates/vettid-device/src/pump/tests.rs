@@ -167,7 +167,7 @@ impl Transport for LeaseRelay {
             let _ = tokio::time::timeout_at(step, n).await;
         }
     }
-    async fn collect_since(&self, b: &str, w: u64, m: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_since(&self, b: &str, w: u64, m: u32) -> Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError> {
         crate::transport::collect_at_call(self.collect(b, w, m)).await
     }
     async fn ack(&self, _: &str, msg_id: &str) -> Result<(), RelayError> {
@@ -314,7 +314,7 @@ async fn an_unanswered_waiter_gets_a_collect_started_after_its_call() {
     let before = r.collects();
     let (got, since) = p.collect_since(BASE, 6, 32).await.unwrap();
     assert!(got.is_empty());
-    assert!(since.is_some_and(|s| s > mark), "{since:?} after {mark}");
+    assert!(since.is_some_and(|s| s.n > mark), "{since:?} after {mark}");
     assert_eq!(r.collects(), before + 1, "one probe");
     assert_eq!(r.b.lock().unwrap().starts.last().unwrap().1, 0, "a wait=0 probe");
 }
@@ -326,7 +326,7 @@ async fn with_no_session_a_waiters_own_long_poll_is_the_one_collect() {
     let (r, p, _h) = pumped();
     let mark = order::next();
     let (_, since) = p.collect_since(BASE, 6, 32).await.unwrap();
-    assert!(since.is_some_and(|s| s > mark));
+    assert!(since.is_some_and(|s| s.n > mark));
     assert_eq!(r.collects(), 1);
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert_eq!(r.collects(), 1, "nothing in the background");
@@ -345,7 +345,7 @@ async fn queued_answers_carry_the_number_of_their_collect() {
     let mark = order::next();
     let (got, since) = p.collect_since(BASE, 25, 32).await.unwrap();
     assert_eq!(got.len(), 1);
-    assert!(since.is_some_and(|s| s < mark), "{since:?} before {mark}");
+    assert!(since.is_some_and(|s| s.n < mark), "{since:?} before {mark}");
 }
 
 /// After a failure, an answer from the queue (collected before it) gives
@@ -374,7 +374,7 @@ async fn a_call_with_no_wait_always_collects() {
     for _ in 0..5 {
         let mark = order::next();
         let (_, since) = p.collect_since(BASE, 0, 32).await.unwrap();
-        assert!(since.is_some_and(|s| s > mark));
+        assert!(since.is_some_and(|s| s.n > mark));
     }
     assert_eq!(r.collects(), before + 5);
 }
@@ -761,14 +761,14 @@ async fn the_ack_queue_is_bounded_and_ends_with_the_pump() {
 }
 
 /// A waiter that is dropped (its caller cancelled) leaves no demand:
-/// here one that waits out a hold, so its demand is still unstarted.
+/// here one dropped in the instant it asked, before the task started its
+/// long-poll.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_waiter_leaves_no_demand() {
     let (r, p, _h) = pumped();
-    r.b.lock().unwrap().faults.push_back(Some(retry_429(30)));
-    let _ = p.collect_since(BASE, 0, 32).await;
     let n = r.collects();
-    let _ = tokio::time::timeout(Duration::from_secs(2), p.collect_since(BASE, 25, 32)).await;
+    // Polled once, then dropped.
+    let _ = tokio::time::timeout(Duration::ZERO, p.collect_since(BASE, 25, 32)).await;
     assert!(p.p.lock().demand.is_none(), "left behind");
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert_eq!(r.collects(), n, "collected for nobody");
@@ -975,4 +975,95 @@ async fn a_waiter_asks_again_when_a_hold_ends() {
     let (got, _) = p.collect_since(BASE, 25, 32).await.unwrap();
     assert_eq!(got.len(), 1);
     assert!(Instant::now() - t0 <= Duration::from_secs(4), "{:?}", Instant::now() - t0);
+}
+
+// ---- the stamp, the probe with a live window, short waits ----
+
+/// After a step of the wall clock, the pump hands on no evidence signed
+/// before it: none, or a stamp that holds (a collect signed after it).
+#[tokio::test(start_paused = true)]
+async fn after_a_step_no_stamp_from_before_it_is_handed_on() {
+    for step in [-600i64, -30, 600] {
+        let r = LeaseRelay::default();
+        let shift = Shift::default();
+        let p = Pumped::with_wall(r.clone(), shift.wall());
+        let h = p.handle();
+        live(&p, &h).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        shift.step(step);
+        r.deposit_now("after the step");
+        let (_, since) = p.collect_since(BASE, 10, 32).await.unwrap();
+        assert!(since.is_none_or(|s| s.holds((shift.wall())())), "step {step}: {since:?}");
+        assert!(h.since().is_none_or(|s| s.holds((shift.wall())())), "step {step}");
+    }
+}
+
+/// With a live session, a waiter's probe isn't given up for the parked
+/// collect issued again after the call: that one may not end in time.
+#[tokio::test(start_paused = true)]
+async fn the_live_collect_issued_again_late_doesnt_cancel_the_probe() {
+    for (lat, at) in [(0u64, 23u64), (700, 23)] {
+        let (r, p, h) = pumped();
+        r.b.lock().unwrap().lease_delay = Duration::from_millis(lat);
+        live(&p, &h).await;
+        tokio::time::sleep(Duration::from_secs(at)).await;
+        let dep = crate::order::next();
+        let (_, since) = p.collect_since(BASE, 5, 32).await.unwrap();
+        assert!(since.is_some_and(|s| s.n > dep), "latency {lat} at {at}: no evidence from after the call");
+    }
+}
+
+/// A `wait=1` long-poll answered at once is early, and paced.
+#[tokio::test(start_paused = true)]
+async fn a_short_long_poll_answered_at_once_is_paced() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().instant_empty = 3000;
+    let n = r.collects();
+    let _ = p.collect_since(BASE, 3, 32).await;
+    let used = r.collects() - n;
+    assert!(used <= 6, "{used} collects in a 3 s wait");
+}
+
+/// A hold that outlasts the wait (a 429's `retry_after` past it): the
+/// waiter gets its error at once, not at its wait's end.
+#[tokio::test(start_paused = true)]
+async fn a_hold_past_the_wait_is_returned_at_once() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(retry_429(60)));
+    let t0 = Instant::now();
+    let e = p.collect_since(BASE, 10, 32).await;
+    assert!(e.is_err(), "{e:?}");
+    assert!(Instant::now() - t0 < Duration::from_secs(2), "{:?}", Instant::now() - t0);
+}
+
+/// Past the ack queue's bound, acks are left to the lease: no more than
+/// the queue holds go out.
+#[tokio::test(start_paused = true)]
+async fn acks_past_the_queue_are_left_to_the_lease() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().ack_takes = Duration::from_millis(100);
+    for i in 0..(ACK_QUEUE + 50) {
+        p.ack(BASE, &format!("id{i}")).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let sent = r.b.lock().unwrap().acks.len();
+    assert!((ACK_QUEUE..=ACK_QUEUE + 1).contains(&sent), "{sent}");
+}
+
+/// The pump stamps a collect as it signs it: a step of the wall clock
+/// while it is out, too small for a wake but past the tolerance, shows in
+/// its answer's stamp.
+#[tokio::test(start_paused = true)]
+async fn a_small_step_during_the_long_poll_shows_in_its_stamp() {
+    let r = LeaseRelay::default();
+    let shift = Shift::default();
+    let p = Pumped::with_wall(r.clone(), shift.wall());
+    let h = p.handle();
+    live(&p, &h).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    shift.step(-5);
+    r.deposit_now("after the step");
+    let (_, since) = p.collect_since(BASE, 10, 32).await.unwrap();
+    let s = since.expect("no wake: the evidence stands");
+    assert!(!s.holds((shift.wall())()), "signed before the step");
 }

@@ -98,7 +98,7 @@ use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, R
 use vettid_relay::token::Token;
 use zeroize::Zeroizing;
 
-use crate::order;
+use crate::order::{self, Stamp};
 use crate::transport::Transport;
 
 /// The parked long-poll's wait (RELAY-PROTOCOL §6.3, the cap).
@@ -163,7 +163,7 @@ struct St {
     /// wait (cleared when it starts or the waiter leaves).
     demand: Option<(u64, u64)>,
     /// The newest collect that got through since the last wake.
-    ok_n: Option<u64>,
+    ok: Option<Stamp>,
     /// The last failure, numbered when it ended, and its error.
     fail_n: Option<u64>,
     last_err: Option<RelayError>,
@@ -187,8 +187,8 @@ struct St {
 
 impl St {
     /// The evidence given with an answer (see the module doc).
-    fn since(&self) -> Option<u64> {
-        self.ok_n.filter(|o| self.fail_n.is_none_or(|f| *o > f))
+    fn since(&self) -> Option<Stamp> {
+        self.ok.filter(|o| self.fail_n.is_none_or(|f| o.n > f))
     }
     /// The last collect that ended failed (no good one started after it).
     fn failing(&self) -> bool {
@@ -201,7 +201,7 @@ impl St {
         self.live_until.is_some_and(|u| wall <= u)
     }
     /// Up to `max` queued messages, with the evidence.
-    fn take(&mut self, max: u32) -> Option<(Vec<Message>, Option<u64>)> {
+    fn take(&mut self, max: u32) -> Option<(Vec<Message>, Option<Stamp>)> {
         if self.queue.is_empty() {
             return None;
         }
@@ -247,7 +247,7 @@ trait Control {
     fn requests(&self) -> u64;
     fn restarts(&self) -> u64;
     fn failing(&self) -> bool;
-    fn since(&self) -> Option<u64>;
+    fn since(&self) -> Option<Stamp>;
 }
 
 impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
@@ -282,7 +282,7 @@ impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
     fn failing(&self) -> bool {
         self.lock().failing()
     }
-    fn since(&self) -> Option<u64> {
+    fn since(&self) -> Option<Stamp> {
         self.lock().since()
     }
 }
@@ -316,7 +316,7 @@ impl PumpHandle {
     /// The order number of the last collect that got through since the
     /// last failure and the last wake (`crate::order`), or none: what the
     /// collects prove now, for [`crate::session::Session::tend`].
-    pub fn since(&self) -> Option<u64> {
+    pub fn since(&self) -> Option<Stamp> {
         self.st.since()
     }
     /// Wait until something is queued while the live window is on (see
@@ -483,7 +483,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         for f in [st.parked.take(), st.probe.take()].into_iter().flatten() {
             f.task.abort();
         }
-        st.ok_n = None;
+        st.ok = None;
         st.level = 0;
         // What the relay asked for holds on, with its error: by the wall
         // clock (time asleep counts), never longer than its timer had left
@@ -540,7 +540,9 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
     }
 
     fn start(self: &Arc<Self>, st: &mut St, base: &str, kind: Kind, wait: u64) {
-        let n = order::next();
+        // Stamped as the call is signed (the time the relay checks).
+        let stamp = Stamp::at((self.wall)());
+        let n = stamp.n;
         st.requests += 1;
         let started = Instant::now();
         let (me, inner, base) = (self.clone(), self.inner.clone(), base.to_string());
@@ -553,7 +555,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 Err(e) if e.is_panic() => Err(RelayError::Transport),
                 Err(_) => return,
             };
-            me.ended(n, kind, started, wait, r);
+            me.ended(stamp, kind, started, wait, r);
         });
         let f = Fetch { n, task: task.abort_handle() };
         match kind {
@@ -564,7 +566,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
 
     /// A collect ended: queue what it brought, pace the next, or hold
     /// after its failure.
-    fn ended(&self, n: u64, kind: Kind, started: Instant, wait: u64, r: Result<Vec<Message>, RelayError>) {
+    fn ended(&self, stamp: Stamp, kind: Kind, started: Instant, wait: u64, r: Result<Vec<Message>, RelayError>) {
+        let n = stamp.n;
         let mut st = self.lock();
         let slot = match kind {
             Kind::Parked => &mut st.parked,
@@ -582,7 +585,9 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 // A collect from before the last failure proves nothing
                 // about it.
                 let after_failure = st.fail_n.is_none_or(|f| n > f);
-                let early = kind == Kind::Parked && msgs.is_empty() && wait > 0 && (now - started) + EARLY < Duration::from_secs(wait);
+                // (For a 1 s wait, half of it: one answered at once is early.)
+                let wait_d = Duration::from_secs(wait);
+                let early = kind == Kind::Parked && msgs.is_empty() && wait > 0 && (now - started) + EARLY.min(wait_d / 2) < wait_d;
                 if after_failure {
                     st.last_err = None;
                     st.relay_hold_wall = None;
@@ -599,8 +604,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                         st.hold_until = None;
                     }
                 }
-                if st.ok_n.is_none_or(|o| n > o) && st.restart_n.is_none_or(|r| n > r) {
-                    st.ok_n = Some(n);
+                if st.ok.is_none_or(|o| n > o.n) && st.restart_n.is_none_or(|r| n > r) {
+                    st.ok = Some(stamp);
                 }
                 for m in msgs {
                     if st.queued.insert(m.msg_id.clone()) {
@@ -647,7 +652,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
     }
 
     /// A collect for the engine (see the module doc).
-    async fn collect_since(self: &Arc<Self>, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_since(self: &Arc<Self>, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<Stamp>), RelayError> {
         self.ensure(base);
         let entry_n = order::next();
         let entry = Instant::now();
@@ -689,14 +694,17 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 // again whenever none is parked (one cut, or ended early),
                 // as the hold allows, while a second or more is left.
                 let left = deadline.saturating_duration_since(now).saturating_sub(EARLY).as_secs();
-                if left > 0 && !st.live((self.wall)()) && st.parked.is_none() && st.demand.is_none() && !st.held(now) {
+                let live = st.live((self.wall)());
+                if left > 0 && !live && st.parked.is_none() && st.demand.is_none() && !st.held(now) {
                     st.demand = Some((entry_n, left));
                     kick = true;
                 }
                 // The probe: only if no collect started after this call
-                // is out or has got through.
-                let parked_after = st.parked.as_ref().is_some_and(|f| f.n > entry_n);
-                if now >= probe_at && !parked_after && !st.held(now) && st.probe.is_none() && st.ok_n.is_none_or(|o| o < entry_n) {
+                // has got through, nor (with no live session) is out: then
+                // it is this waiter's own long-poll, which ends in time.
+                // The live one, issued again late, may not.
+                let parked_after = !live && st.parked.as_ref().is_some_and(|f| f.n > entry_n);
+                if now >= probe_at && !parked_after && !st.held(now) && st.probe.is_none() && st.ok.is_none_or(|o| o.n < entry_n) {
                     self.start(&mut st, base, Kind::Probe, 0);
                 }
                 hold_end = st.hold_until.filter(|h| *h > now);
@@ -720,7 +728,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
 
     /// A collect with no wait: a probe started after the call, or the
     /// queue; during a hold, its error after at most [`HOLD_PAUSE`].
-    async fn collect_now(self: &Arc<Self>, base: &str, entry_n: u64, entry: Instant, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_now(self: &Arc<Self>, base: &str, entry_n: u64, entry: Instant, max: u32) -> Result<(Vec<Message>, Option<Stamp>), RelayError> {
         let pause_end = entry + HOLD_PAUSE;
         let guard_end = entry + PROBE_GUARD;
         loop {
@@ -818,7 +826,7 @@ impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.p.collect_since(base, wait_secs, max).await.map(|(m, _)| m)
     }
-    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<Stamp>), RelayError> {
         self.p.collect_since(base, wait_secs, max).await
     }
     /// To the worker, and `Ok` at once: the engine acks only after it

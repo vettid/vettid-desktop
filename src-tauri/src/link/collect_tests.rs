@@ -891,3 +891,152 @@ async fn a_failed_round_pauses_the_loop() {
     task.abort();
     let _ = std::fs::remove_file(dir.path());
 }
+
+/// After an operation the vault didn't answer, with the relay fine, the
+/// loop shows the relay reached again on its next rounds, from the task's
+/// fresh evidence: not a minute of "unreachable".
+#[tokio::test(start_paused = true)]
+async fn reachable_comes_back_after_an_unanswered_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_vault, link) = pumped_live(dir.path()).await;
+    let slot: PumpedSlot = Arc::new(Mutex::new(Some(link)));
+    let snaps = Arc::new(std::sync::Mutex::new(Vec::<(tokio::time::Instant, bool)>::new()));
+    let task = {
+        let (slot, snaps) = (slot.clone(), snaps.clone());
+        tokio::spawn(async move { collect_loop(&slot, COLLECT_EVERY, |_, s| snaps.lock().unwrap().push((tokio::time::Instant::now(), s.reachable))).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    let r = slot.lock().await.as_mut().unwrap().op("test.unknown", &serde_json::json!({}), |v| Ok(v.clone()), false).await;
+    assert!(r.is_err(), "unanswered: {r:?}");
+    assert!(!slot.lock().await.as_ref().unwrap().reachable, "lowered by the unanswered operation");
+    let t0 = tokio::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+    let back = snaps.lock().unwrap().iter().find(|x| x.0 >= t0 && x.1).map(|x| x.0 - t0);
+    assert!(back.is_some_and(|d| d <= std::time::Duration::from_secs(12)), "reachable again after {back:?}");
+    task.abort();
+}
+
+/// With no evidence from the task (just after a wake: nothing known yet),
+/// a round that tends doesn't raise "reachable".
+#[tokio::test(start_paused = true)]
+async fn a_tend_without_fresh_evidence_doesnt_raise_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    link.reachable = false;
+    let pump = link.pump.clone().unwrap();
+    pump.restart();
+    assert!(pump.since().is_none());
+    assert_eq!(link.tend().await, Collected::Ok);
+    assert!(!link.reachable);
+}
+
+/// The loop looks at the queue again once it holds the lock: a command that
+/// held the lock took what was queued, and the loop doesn't start a wait
+/// under the lock for it.
+#[tokio::test(start_paused = true)]
+async fn a_queue_taken_while_the_loop_waited_for_the_lock_buys_no_collect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    let slot: PumpedSlot = Arc::new(Mutex::new(Some(link)));
+    let (task, _got) = spawn_loop(&slot);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let pump = slot.lock().await.as_ref().unwrap().pump.clone().unwrap();
+    let before;
+    {
+        let mut g = slot.lock().await;
+        vault.event("message.new", MSG, Utc::now());
+        // The loop is woken, and waits for the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(g.as_mut().unwrap().collect().await, Collected::Ok);
+        assert!(!pump.has_queued());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        before = pump.requests();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(pump.requests(), before, "a collect bought by an empty queue");
+    let free = tokio::time::timeout(std::time::Duration::from_millis(500), slot.lock()).await;
+    assert!(free.is_ok(), "the loop holds the lock in a wait");
+    task.abort();
+}
+
+/// In recovery, a round reads the task's finished evidence first: a collect
+/// that got through after the session's failed one clears the probe, and
+/// the round makes no collect of its own.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_round_takes_the_finished_evidence_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    vault.offline(true);
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    assert!(matches!(link.collect().await, Collected::Failed { .. }));
+    assert!(link.session.awaits_relay());
+    vault.offline(false);
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let pump = link.pump.clone().unwrap();
+    assert!(!pump.failing());
+    let before = pump.requests();
+    assert_eq!(link.tend().await, Collected::Ok);
+    assert!(!link.session.awaits_relay(), "the task's evidence answered it");
+    assert_eq!(pump.requests(), before, "no collect of the round's own");
+}
+
+/// The live window follows the vault's state, not only the session's end:
+/// once the vault is known locked, what the still-parked collect brings
+/// isn't offered to the loop.
+#[tokio::test(start_paused = true)]
+async fn the_live_window_ends_when_the_vault_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    vault.lock_vault(None);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let _ = link.collect().await;
+    assert!(!link.snapshot(Utc::now()).active_at(Utc::now()), "known locked");
+    let pump = link.pump.clone().unwrap();
+    vault.event("message.new", MSG, Utc::now());
+    assert!(!pump.wait_queued(std::time::Duration::from_secs(1)).await, "offered with the vault locked");
+}
+
+/// A round collects while the session still waits on the relay and the
+/// task has no evidence from after it: here a deposit cut while the parked
+/// collect was out. That collect lifts the hold, and the entry goes now,
+/// not at the hold's end.
+#[tokio::test(start_paused = true)]
+async fn a_round_collects_when_the_task_has_no_evidence_from_after_the_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    vault.offline(true);
+    {
+        let Link { session, store, .. } = &mut link;
+        session.send(store, "test.ping", "{}", false).await.unwrap();
+    }
+    vault.offline(false);
+    assert_eq!(link.session.outbox_len(), 1, "held");
+    assert!(link.session.awaits_relay());
+    assert!(!link.pump.as_ref().unwrap().failing(), "the parked collect is still out");
+    let tried = vault.deposited().len();
+    assert_eq!(link.tend().await, Collected::Ok);
+    assert_eq!(link.session.outbox_len(), 0, "sent now");
+    assert!(vault.deposited().len() > tried);
+}
+
+/// Held by the vault (its owner check): the session stays, but the vault
+/// isn't Open, so the live window is off and what the parked collect
+/// brings isn't offered to the loop.
+#[tokio::test(start_paused = true)]
+async fn the_live_window_is_off_while_the_vault_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    vault.hold(true, "");
+    let _ = link.read_status().await;
+    assert!(link.access.current().is_some(), "the session stays");
+    assert!(!link.snapshot(Utc::now()).active_at(Utc::now()), "held: not live");
+    let pump = link.pump.clone().unwrap();
+    vault.event("message.new", MSG, Utc::now());
+    assert!(!pump.wait_queued(std::time::Duration::from_secs(1)).await, "offered while held");
+}
