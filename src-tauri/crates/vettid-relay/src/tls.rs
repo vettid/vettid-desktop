@@ -23,6 +23,12 @@
 //! safe default protocol versions (TLS 1.2 and 1.3), ALPN `http/1.1` (this
 //! crate's reqwest has no HTTP/2), SNI on. No certificate or CRL settings
 //! of our own.
+//!
+//! **No session resumption:** every new connection makes a full
+//! handshake and checks the relay's certificate. A client is kept with
+//! its connections (the device's `Http`), and a resumed connection would
+//! rest on an earlier connection's check; reusing an open connection
+//! (keep-alive) makes no new handshake at all.
 
 use std::sync::Arc;
 
@@ -57,6 +63,7 @@ fn config(roots: RootCertStore) -> Result<ClientConfig, RelayError> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    c.resumption = rustls::client::Resumption::disabled();
     Ok(c)
 }
 
@@ -145,6 +152,47 @@ mod tests {
             }
         }
         panic!("the handshake didn't finish");
+    }
+
+    /// One handshake of a client with `client_cfg` against `server_cfg`,
+    /// in memory, and the server's tickets after it: its kind.
+    fn handshake_kind(client_cfg: &Arc<ClientConfig>, server_cfg: &Arc<ServerConfig>) -> rustls::HandshakeKind {
+        let mut client = ClientConnection::new(client_cfg.clone(), ServerName::try_from("relay.test").unwrap()).unwrap();
+        let mut server = ServerConnection::new(server_cfg.clone()).unwrap();
+        for _ in 0..20 {
+            let mut buf = Vec::new();
+            client.write_tls(&mut buf).unwrap();
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut buf = Vec::new();
+            server.write_tls(&mut buf).unwrap();
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            if !client.is_handshaking() && !server.is_handshaking() && !server.wants_write() {
+                return client.handshake_kind().expect("a kind");
+            }
+        }
+        panic!("the handshake didn't finish");
+    }
+
+    /// A second connection with the same configuration (a kept client's
+    /// next connection) makes a full handshake, with its certificate
+    /// check: no resumption, though the server offers it.
+    #[test]
+    fn a_second_connection_makes_a_full_handshake() {
+        let (ca, server_cfg) = test_pki(None);
+        let mut roots = RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let client_cfg = Arc::new(config(roots).unwrap());
+        let server_cfg = Arc::new(server_cfg);
+        assert_eq!(handshake_kind(&client_cfg, &server_cfg), rustls::HandshakeKind::Full);
+        assert_eq!(handshake_kind(&client_cfg, &server_cfg), rustls::HandshakeKind::Full, "not resumed");
     }
 
     #[test]

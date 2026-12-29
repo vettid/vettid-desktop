@@ -400,6 +400,12 @@ struct Request<'a> {
     deadline: Duration,
 }
 
+/// How long an idle connection is kept for the next call (reqwest's
+/// default is 90 s). Short: one idle longer may be gone without a word
+/// (a network change, a load balancer's idle timeout), and a call on it
+/// waits for its timeout. The long-poll keeps its own busy.
+pub const POOL_IDLE: Duration = Duration::from_secs(20);
+
 /// A client for one relay key (the desktop's mailbox).
 pub struct RelayClient {
     base_url: String,
@@ -428,6 +434,7 @@ impl RelayClient {
             .user_agent(USER_AGENT)
             .https_only(!http_allowed())
             .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(POOL_IDLE)
             .build()
             .map_err(|_| RelayError::Invalid)?;
         Ok(Self { base_url, key, http, max_attempts: 3, max_payload_bytes: DEFAULT_MAX_PAYLOAD })
@@ -443,7 +450,7 @@ impl RelayClient {
         if base_url != crate::dev::DEV_RELAY_URL {
             return Err(RelayError::Invalid);
         }
-        let http = dev.builder()?.user_agent(USER_AGENT).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| RelayError::Invalid)?;
+        let http = dev.builder()?.user_agent(USER_AGENT).redirect(reqwest::redirect::Policy::none()).pool_idle_timeout(POOL_IDLE).build().map_err(|_| RelayError::Invalid)?;
         Ok(Self { base_url, key, http, max_attempts: 3, max_payload_bytes: DEFAULT_MAX_PAYLOAD })
     }
 
