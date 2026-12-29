@@ -496,7 +496,11 @@ impl<T: Transport, C: Clock> Session<T, C> {
     ///
     /// An `hs.resp` that may have been stored is treated as taken: the
     /// vault may be finishing that rekey, so its `hs.init` counts as
-    /// handled and the rekey keeps waiting for its `hs.fin`.
+    /// handled and the rekey keeps waiting for its `hs.fin`. That includes
+    /// one never sent that was the stored head after a restart (see
+    /// `open`). If the vault never got it, it starts a new rekey: a new
+    /// `hs.init` (a new id) is answered, and establishing it ends this one
+    /// (as does the cap of [`MAX_AWAITING`]).
     fn lost(&mut self, e: OutboxEntry) {
         if e.maybe_stored {
             if let Some(init) = e.re {
@@ -528,6 +532,19 @@ impl<T: Transport, C: Clock> Session<T, C> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The outbox waits a backoff (at least `wait`), doubled for the next
+    /// time; `releasable`: lifted early once a collect gets through.
+    fn hold_outbox(&mut self, wait: Option<TimeDelta>, releasable: bool) {
+        // The backoff part with jitter (half fixed, half random), so
+        // desktops that failed together don't retry together (§7.2).
+        let own = TimeDelta::from_std(equal_jitter(self.outbox_backoff.to_std().unwrap_or_default())).unwrap_or(self.outbox_backoff);
+        let hold = wait.map_or(own, |w| w.max(own)).to_std().unwrap_or_default();
+        self.hold_until = Some(tokio::time::Instant::now() + hold);
+        self.hold_releasable = releasable;
+        self.hold_n = Some(crate::order::next());
+        self.outbox_backoff = (self.outbox_backoff * 2).min(OUTBOX_MAX_BACKOFF);
     }
 
     /// The outbox's head leaves unsent without a deposit (expired, or
@@ -1188,6 +1205,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if self.state.outbox.is_empty() || self.hold_until.is_some_and(|h| tokio::time::Instant::now() < h) {
             return Ok(());
         }
+        // What isn't stored yet (a failed save, a mark left by a cancelled
+        // deposit) is stored first: after a kill, the stored queue's head
+        // must be the entry that was in flight.
+        if self.dirty {
+            self.save(store)?;
+        }
         let to = self.state.vault.relay.clone();
         let token = Token::from_received(self.state.vault_token.to_string());
         let mut changed = false;
@@ -1227,10 +1250,11 @@ impl<T: Transport, C: Clock> Session<T, C> {
             // is cancelled meanwhile, the entry keeps the mark, and the
             // next save stores it. Taken back only on a certain "not
             // stored" below.
-            let was = e.maybe_stored;
+            let (was, was_dirty) = (e.maybe_stored, self.dirty);
             if let Some(f) = self.state.outbox.first_mut() {
                 f.maybe_stored = true;
             }
+            self.dirty = true;
             let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &e.payload).await;
             self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
             let taken = match sent {
@@ -1252,6 +1276,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     }
                     if mark != was {
                         changed = true;
+                    } else {
+                        self.dirty = was_dirty;
                     }
                     match &d.error {
                         RelayError::Relay { code, .. } if code == "token_revoked" => {
@@ -1302,6 +1328,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
             // maybe stored if it was deposited (nothing reported twice).
             if let Err(err) = self.save(store) {
                 self.rollback(cp);
+                // Deposited, but not recorded: it goes again, so not at
+                // once (a full disk would otherwise send a copy each
+                // round). Not lifted by a collect: the store, not the relay.
+                self.hold_outbox(None, false);
                 return Err(err.into());
             }
             changed = false;
@@ -1311,14 +1341,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         match temporary {
             Some((err, wait, unreachable)) => {
-                // The backoff part with jitter (half fixed, half random), so
-                // desktops that failed together don't retry together (§7.2).
-                let own = TimeDelta::from_std(equal_jitter(self.outbox_backoff.to_std().unwrap_or_default())).unwrap_or(self.outbox_backoff);
-                let hold = wait.map_or(own, |w| w.max(own)).to_std().unwrap_or_default();
-                self.hold_until = Some(tokio::time::Instant::now() + hold);
-                self.hold_releasable = unreachable;
-                self.hold_n = Some(crate::order::next());
-                self.outbox_backoff = (self.outbox_backoff * 2).min(OUTBOX_MAX_BACKOFF);
+                self.hold_outbox(wait, unreachable);
                 Err(SessionError::Relay(err))
             }
             None => {

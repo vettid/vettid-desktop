@@ -2190,8 +2190,8 @@ async fn a_cancelled_deposit_stays_uncertain() {
         let mut f = faults.lock().unwrap();
         f.hang_at = Some(f.deposits_seen + 1);
     }
-    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), s.tend(&mut store, None)).await;
-    assert!(cancelled.is_err(), "still in flight");
+    let canceled = tokio::time::timeout(std::time::Duration::from_secs(5), s.tend(&mut store, None)).await;
+    assert!(canceled.is_err(), "still in flight");
     assert_eq!(s.outbox_len(), 3, "test.a was taken");
     faults.lock().unwrap().hang_at = None;
     faults.lock().unwrap().revoked = true;
@@ -2213,6 +2213,8 @@ async fn a_failed_save_after_a_taken_entry_never_reports_it_not_sent() {
         assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))), "killed {killed}");
         assert_eq!(s.outbox_len(), 4, "the flush stopped at test.a, rolled back");
         store.fail = false;
+        // Past the outbox's pause after the failed save.
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         if killed {
             drop(s);
             s = session(&relay, &faults, &mut store, Ticking::new());
@@ -2251,6 +2253,19 @@ async fn a_resp_that_may_have_been_stored_keeps_its_rekey() {
     assert!(s.take_dropped().is_empty());
     assert_eq!(s.awaiting.len(), 1, "still waiting for its hs.fin");
     assert!(s.state.seen_inner.contains_key(&init_id), "its hs.init handled");
+    // If the vault never took it, it starts a new rekey (a new hs.init):
+    // that one is answered, and establishing it ends the old one.
+    faults.lock().unwrap().deposit = None;
+    assert_eq!(vault.waiting(), 0, "it never reached the vault");
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!((vault.waiting(), s.awaiting.len()), (1, 2), "the new one answered");
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.awaiting.is_empty(), "the old one ended with it");
+    s.send(&mut store, "test.after", "{}", false).await.unwrap();
+    assert_eq!(vault_receive(&mut vault).await.kind, "test.after");
 }
 
 /// A save that fails never makes a report come twice: withdrawn, refused
@@ -2368,4 +2383,46 @@ impl Persist for FailSecond<'_> {
     fn clear(&mut self) -> Result<(), StoreError> {
         self.inner.clear()
     }
+}
+
+/// A store that keeps failing after deposits: the entry the relay took
+/// goes again only after the outbox's pause, not every round.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_keeps_failing_doesnt_send_a_copy_each_round() {
+    let (_relay, faults, mut store, mut s) = four_queued().await;
+    let before = faults.lock().unwrap().deposits_seen;
+    store.fail = true;
+    for _ in 0..30 {
+        let _ = s.tend(&mut store, None).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let copies = faults.lock().unwrap().deposits_seen - before;
+    // Held 5 s, then 10 s, then 20 s (each with jitter): at most 4 in 30 s.
+    assert!((1..=4).contains(&copies), "{copies} deposits in 30 rounds");
+    assert_eq!(s.outbox_len(), 4, "nothing recorded");
+}
+
+/// `clock_skew()` reads a clock refusal in `MaybeSent` too.
+#[test]
+fn clock_skew_reads_maybe_sent() {
+    let skew = RelayError::ClockSkew { server_date: Some(1_700_000_000) };
+    assert_eq!(SessionError::MaybeSent(skew.clone()).clock_skew(), Some(Some(1_700_000_000)));
+    assert_eq!(SessionError::Relay(skew).clock_skew(), Some(Some(1_700_000_000)));
+    assert_eq!(SessionError::MaybeSent(RelayError::Transport).clock_skew(), None);
+}
+
+/// What isn't stored yet is stored before anything is deposited: if that
+/// fails, nothing goes (after a kill, the stored queue's head must be the
+/// entry that was in flight).
+#[tokio::test(start_paused = true)]
+async fn nothing_is_deposited_before_the_state_is_stored() {
+    let (_relay, faults, mut store, mut s) = four_queued().await;
+    let before = faults.lock().unwrap().deposits_seen;
+    s.dirty = true;
+    store.fail = true;
+    assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))));
+    assert_eq!(faults.lock().unwrap().deposits_seen, before, "nothing deposited");
+    store.fail = false;
+    let _ = s.tend(&mut store, None).await;
+    assert_eq!(s.outbox_len(), 0, "all sent once it stores");
 }
