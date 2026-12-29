@@ -65,7 +65,11 @@ func devFront(ctlAddr string) error {
 	}
 	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})
 
-	p, err := newProxy(strings.TrimPrefix(*relayURL, "http://"), *delay)
+	inner := *delay
+	if *edge {
+		inner = 0
+	}
+	p, err := newProxy(strings.TrimPrefix(*relayURL, "http://"), inner)
 	if err != nil {
 		return err
 	}
@@ -95,14 +99,24 @@ func devFront(ctlAddr string) error {
 		}
 	}()
 
+	front := ln.Addr().String()
+	if *edge {
+		// The delay before TLS: what a client reaches is a delay proxy in
+		// front of the TLS listener, so a handshake pays its round trips.
+		e, err := newProxy(front, *delay)
+		if err != nil {
+			return err
+		}
+		front = e.addr()
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/dev/info", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]string{"relay_tls": ln.Addr().String()})
+		json.NewEncoder(w).Encode(map[string]string{"relay_tls": front})
 	})
 	mux.HandleFunc("/dev/trust", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"tls_root_pem": string(rootPEM), "relay_url": "https://relay.vettid.test"})
 	})
-	emit(map[string]any{"devfront": "ready", "control": "http://" + ctlAddr, "front": ln.Addr().String(), "delay_ms": delay.Milliseconds()})
+	emit(map[string]any{"devfront": "ready", "control": "http://" + ctlAddr, "front": front, "delay_ms": delay.Milliseconds(), "edge": *edge})
 	fmt.Println()
 	return http.ListenAndServe(ctlAddr, mux)
 }

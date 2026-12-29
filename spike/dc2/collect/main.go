@@ -52,6 +52,7 @@ var (
 	n        = flag.Int("n", 20, "samples (rounds) per mode")
 	modes    = flag.String("modes", "", "comma-separated modes (default per scenario)")
 	ctl      = flag.String("ctl", "127.0.0.1:18182", "devfront: the control port's address (loopback)")
+	edge     = flag.Bool("edge", false, "devfront: add the delay before TLS (each new connection pays its handshake), not between TLS and the relay")
 
 	outMu sync.Mutex
 )
