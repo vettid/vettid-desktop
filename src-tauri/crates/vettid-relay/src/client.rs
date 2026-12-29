@@ -1378,6 +1378,18 @@ mod tests {
         assert!(d >= Duration::from_secs(3) && d < Duration::from_millis(3250));
     }
 
+    /// A deposit cut off after it was sent, then refused `token_revoked`
+    /// on the retry: possibly delivered (the first may have been stored).
+    #[tokio::test]
+    async fn a_refusal_after_a_cut_attempt_is_possibly_delivered() {
+        let (base, seen) = stub(vec![(0, ""), (403, r#"{"code":"token_revoked","message":"x"}"#)]);
+        let token = Token::from_received("v4.public.test".into());
+        let e = client(&base).deposit("gr2q7gf5lh6pzfdnurnkvputhp", &token, b"x").await.unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2, "retried");
+        assert!(matches!(&e.error, RelayError::Relay { status: 403, code, .. } if code == "token_revoked"));
+        assert!(e.possibly_delivered);
+    }
+
     // ---- kept connections ----
 
     fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> Option<Seen> {

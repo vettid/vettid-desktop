@@ -1145,6 +1145,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 Err(d) => match &d.error {
                     RelayError::Relay { code, .. } if code == "token_revoked" => {
                         self.state.refused = true;
+                        // This entry may have been stored by an earlier
+                        // attempt of the same call (a retry): "may have
+                        // been sent", not "not sent". The rest were never
+                        // tried.
+                        if d.possibly_delivered {
+                            self.state.outbox.remove(0);
+                            self.maybe_sent.push(e.kind.clone());
+                        }
                         let lost: Vec<String> = self.state.outbox.drain(..).map(|o| o.kind).collect();
                         self.dropped.extend(lost);
                         self.save(store)?;

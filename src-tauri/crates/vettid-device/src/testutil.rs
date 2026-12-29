@@ -67,6 +67,9 @@ pub(crate) struct Faults {
     pub(crate) temporary: usize,
     /// Answer every deposit token_revoked.
     pub(crate) revoked: bool,
+    /// ... after an earlier attempt of the same call that may have been
+    /// stored (a retry): `possibly_delivered`.
+    pub(crate) revoked_after_retry: bool,
     /// Answer this many deposits 429 quota_exceeded.
     pub(crate) quota: usize,
     /// An empty collect waits its full `wait` (tokio time), as the relay's
@@ -163,7 +166,7 @@ impl Transport for Mem {
             }
             if f.revoked {
                 let error = RelayError::Relay { status: 403, code: "token_revoked".into(), retry_after: None, quota: None };
-                return Err(DepositError { error, possibly_delivered: false });
+                return Err(DepositError { error, possibly_delivered: f.revoked_after_retry });
             }
             if f.quota > 0 {
                 f.quota -= 1;
