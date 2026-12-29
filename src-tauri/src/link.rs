@@ -33,6 +33,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use vettid_device::access::{Access, AccessError, AccessEvent, EndOutcome, LockReason, RequestOutcome, Settled, StatusRead, VaultState, Waiting, OWNER_CHECK_REQUIRED};
 use vettid_device::pairing::{Clock, SystemClock};
+use vettid_device::pump::{PumpHandle, Pumped};
 use vettid_device::session::{Session, SessionError};
 use vettid_device::store::Persist;
 use vettid_device::transport::{Http, Transport};
@@ -40,8 +41,9 @@ use vettid_device::transport::{Http, Transport};
 use crate::credential::device_store::DeviceStore;
 use crate::credential::store::CredentialError;
 
-/// The paired device's session with its vault.
-pub type DeviceSession = Session<Http, SystemClock>;
+/// The paired device's session with its vault, collecting through one
+/// task of its own ([`Pumped`], CALLS-PLAN DD5).
+pub type DeviceSession = Session<Pumped<Http>, SystemClock>;
 
 // ---------------------------------------------------------------------------
 // What the person is told. NEW TEXT: every string below needs the owner's
@@ -553,8 +555,11 @@ pub fn request_notice(f: &RequestFailed, store: Option<&CredentialError>) -> Str
 /// The paired device, open. Generic over the relay transport and the clock
 /// only so tests can run it against a fake vault; the app uses
 /// `Link<Http, SystemClock>`.
-pub struct Link<T: Transport = Http, C: Clock = SystemClock> {
+pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     pub session: Session<T, C>,
+    /// The collecting task's handle, when the session collects through
+    /// one ([`Pumped`]): `None` for a transport that collects at the call.
+    pump: Option<PumpHandle>,
     pub store: DeviceStore,
     pub access: Access,
     /// The last exchange with the vault got an answer.
@@ -645,9 +650,34 @@ impl Link {
     /// Open the paired device kept in `store`: `Ok(None)` if there is none
     /// (a pending pairing left by an interrupted run is removed). On `Err`
     /// the store's own failure comes with it.
-    pub fn open(mut store: DeviceStore) -> Result<Option<Link>, (SessionError, Option<CredentialError>)> {
-        match Session::open(&mut store, Http::new, SystemClock) {
-            Ok(Some(session)) => Ok(Some(Link::new(session, store))),
+    pub fn open(store: DeviceStore) -> Result<Option<Link>, (SessionError, Option<CredentialError>)> {
+        Link::open_with(store, Http::new)
+    }
+}
+
+impl<T: Transport + Send + Sync + 'static> Link<Pumped<T>, SystemClock> {
+    /// [`Link::open`] over the transport `make` gives for the device's
+    /// relay key, collected through one task ([`Pumped`], DD5).
+    pub(crate) fn open_with(
+        mut store: DeviceStore,
+        make: impl FnOnce(vettid_device::transport::SigningKey) -> T,
+    ) -> Result<Option<Self>, (SessionError, Option<CredentialError>)> {
+        let mut handle = None;
+        let made = Session::open(
+            &mut store,
+            |key| {
+                let p = Pumped::new(make(key));
+                handle = Some(p.handle());
+                p
+            },
+            SystemClock,
+        );
+        match made {
+            Ok(Some(session)) => {
+                let mut link = Link::new(session, store);
+                link.pump = handle;
+                Ok(Some(link))
+            }
             Ok(None) => Ok(None),
             Err(e) => Err((e, store.take_failure())),
         }
@@ -663,6 +693,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         let end_seen = session.access_end().is_some() || session.access_end_unreadable();
         Link {
             session,
+            pump: None,
             store,
             access: Access::new(),
             reachable: false,
@@ -775,13 +806,18 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// collect for.
     pub async fn collect(&mut self) -> Collected {
         self.check_gap(Utc::now());
-        if !self.views_live(Utc::now()) {
+        // (views_live reads the snapshot, which sets the pump's window.)
+        let live = self.views_live(Utc::now());
+        if !live {
             self.inbound.clear();
             return Collected::NoSession;
         }
         let out = match self.session.poll_now(&mut self.store).await {
             Ok(msgs) => {
-                self.reachable = true;
+                // An answer from the pump's queue alone proves nothing
+                // about the relay now: what the session knows decides, and
+                // a pump whose collects fail since says no.
+                self.reachable = !self.session.relay_failed() && !self.pump_failing();
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
                     self.noted(&e);
@@ -791,6 +827,67 @@ impl<T: Transport, C: Clock> Link<T, C> {
             }
             Err(e) => {
                 log::info!("link: collecting: {}", e);
+                self.reachable = !self.session.relay_failed() && !self.pump_failing();
+                Collected::Failed { retry_after: retry_after_of(&e) }
+            }
+        };
+        self.settle_inbound();
+        out
+    }
+
+    /// Whether the collecting task's collects have failed since its last
+    /// that got through ([`PumpHandle::failing`]); `false` with none.
+    fn pump_failing(&self) -> bool {
+        self.pump.as_ref().is_some_and(PumpHandle::failing)
+    }
+
+    /// A round of [`collect_loop`] with nothing queued, with a collecting
+    /// task: the engine's own work of a poll without a collect
+    /// ([`Session::tend`]: the outbox as it comes due, the tokens'
+    /// refresh), the gap check, the pump's window (from the snapshot), and
+    /// the inbound queue settled, and the events a request held or the
+    /// inbox kept handed on. The task's evidence is taken by order
+    /// ([`PumpHandle::since`]). The relay isn't asked, except when the
+    /// task's collects fail or the session waits on it
+    /// ([`Session::awaits_relay`]): then this round is a collect (during a
+    /// hold, its error, within a second).
+    pub async fn tend(&mut self) -> Collected {
+        self.check_gap(Utc::now());
+        if !self.views_live(Utc::now()) {
+            self.inbound.clear();
+            return Collected::NoSession;
+        }
+        // What the task's collects already prove, first.
+        let since = self.pump.as_ref().and_then(PumpHandle::since);
+        let fresh = self.session.evidence(since);
+        // The task's collects fail (the session then learns their error:
+        // a refused clock shows as such), or the session still waits on
+        // the relay: a collect, as a queued round makes.
+        // Such a round's failure keeps the loop's own time (it collected
+        // only because nothing else would): the task paces the relay.
+        if self.pump_failing() || self.session.awaits_relay() {
+            return match self.collect().await {
+                Collected::Failed { .. } => Collected::Ok,
+                c => c,
+            };
+        }
+        let out = match self.session.tend(&mut self.store, since).await {
+            Ok(events) => {
+                // Fresh evidence (a collect that got through since the last
+                // failure) shows the relay reached again, also after an
+                // operation that wasn't answered.
+                if fresh && !self.session.relay_failed() {
+                    self.reachable = true;
+                }
+                for m in &events {
+                    let e = self.access.observe(&mut self.session, &mut self.store, m);
+                    self.noted(&e);
+                    self.route(m);
+                }
+                Collected::Ok
+            }
+            Err(e) => {
+                log::info!("link: tending: {}", e);
                 Collected::Failed { retry_after: retry_after_of(&e) }
             }
         };
@@ -1030,6 +1127,11 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// status still doesn't). The app then reads `vault.status`.
     pub fn resumed(&mut self) {
         self.resumes += 1;
+        // The parked collect's connection is gone after a sleep: drop it
+        // and collect again at once (DD5).
+        if let Some(p) = &self.pump {
+            p.restart();
+        }
         self.backoff = None;
         self.read_now = true;
         self.access.vault_unconfirmed();
@@ -1197,6 +1299,12 @@ impl<T: Transport, C: Clock> Link<T, C> {
         let held_session = self.access.current().is_some_and(|c| c.expires_at > now);
         let stale = !refused && vault.state == VaultShown::Unknown && held_session && live_until.is_none();
         let current = live_until.and(self.access.current());
+        // The collecting task parks its long-poll while this session is
+        // shown live, until its end as known now (DD5); the next snapshot
+        // (the collect loop takes one every round) moves it.
+        if let Some(p) = &self.pump {
+            p.set_live_until(live_until);
+        }
         Snapshot {
             link_open: true,
             device_id: self.session.device_id().map(str::to_string),
@@ -1707,24 +1815,59 @@ pub fn next_collect_wait(last: std::time::Duration, c: Collected) -> std::time::
 
 /// Collect the mailbox while an access session runs, and hand what came
 /// for the views to `deliver`, with the link's snapshot as the collect
-/// left it (Phase 5, 5.1). A round that finds the link busy (a command
-/// holds it) is skipped: that command's own polls fill the queue, which the
-/// next round delivers. Ends when the link is gone. Polls stop on their own
-/// while there is no session (held, locked, ended), and start again with
-/// the next. `deliver` gets every round's batch, empty or not, so it can
-/// publish a session that this round found ended.
+/// left it (Phase 5, 5.1). Ends when the link is gone. Polls stop on their
+/// own while there is no session (held, locked, ended), and start again
+/// with the next. `deliver` gets every round's batch, empty or not, so it
+/// can publish a session that this round found ended.
+///
+/// With a collecting task ([`Pumped`], DD5) the one long-poll runs there,
+/// without the link's lock, and a round starts as soon as it queued
+/// something: then the round waits for the lock, since what is queued is
+/// stored and acked only under it. Every `every` otherwise, a round with
+/// nothing queued does the rest of a poll's work without a collect
+/// ([`Link::tend`]); one that finds the link busy (a command holds it) is
+/// skipped: that command's own polls do the same. After a failed round
+/// the next waits at least [`ROUND_PAUSE`] (a batch that can't be stored
+/// can't make the loop spin), and then starts as soon as something is
+/// queued, or after its backoff. With no collecting task every round
+/// collects.
 pub async fn collect_loop<T: Transport, C: Clock>(
     link: &Mutex<Option<Link<T, C>>>,
     every: std::time::Duration,
     deliver: impl Fn(inbound::InboundBatch, Snapshot),
 ) {
     let mut wait = every;
+    let mut failed = false;
+    // Listened to from the start (only while a session is live: see
+    // `PumpHandle::wait_queued`).
+    let mut pump: Option<PumpHandle> = link.lock().await.as_ref().and_then(|l| l.pump.clone());
     loop {
-        tokio::time::sleep(wait).await;
+        if failed {
+            tokio::time::sleep(ROUND_PAUSE).await;
+        }
+        let left = if failed { wait.saturating_sub(ROUND_PAUSE) } else { wait };
+        let queued = match &pump {
+            Some(p) => p.wait_queued(left).await,
+            None => {
+                tokio::time::sleep(left).await;
+                false
+            }
+        };
         let (batch, snap) = {
-            let Ok(mut slot) = link.try_lock() else { continue };
+            let mut slot = if queued {
+                link.lock().await
+            } else {
+                let Ok(slot) = link.try_lock() else { continue };
+                slot
+            };
             let Some(l) = slot.as_mut() else { return };
-            let c = l.collect().await;
+            pump = l.pump.clone();
+            // Looked at again once locked: a command that held the lock may
+            // have taken what was queued. An empty queue never buys a
+            // collect here.
+            let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
+            let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
+            failed = matches!(c, Collected::Failed { .. });
             wait = match c {
                 Collected::Ok | Collected::NoSession => every,
                 Collected::Failed { .. } => next_collect_wait(wait, c),
@@ -1734,6 +1877,9 @@ pub async fn collect_loop<T: Transport, C: Clock>(
         deliver(batch, snap);
     }
 }
+
+/// The least wait after a failed round of [`collect_loop`].
+pub const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What a round of [`spawn_collect`] does with its batch, given whether the
 /// published snapshot (what the screen shows) and the link's own are live:

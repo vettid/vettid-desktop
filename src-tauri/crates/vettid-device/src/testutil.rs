@@ -88,6 +88,18 @@ pub(crate) struct Faults {
     /// Answer the pair-code salt list, or the redeem, with this error.
     pub(crate) salts_error: Option<RelayError>,
     pub(crate) redeem_error: Option<RelayError>,
+    /// Answer every collect as made from a collect numbered this
+    /// (`collect_since`, [`crate::order`]), as a pump answering from its
+    /// queue does.
+    pub(crate) collect_started: Option<u64>,
+    /// Answer every collect with no `since` (a pump's queue after a
+    /// failure or a wake: nothing known about the relay now).
+    pub(crate) no_since: bool,
+    /// Stamp collects with this clock, not the system's (as the session's
+    /// own clock: the app's are one clock).
+    pub(crate) stamp_clock: Option<Offset>,
+    /// Each deposit takes this long (tokio time) before it is answered.
+    pub(crate) deposit_takes: Option<std::time::Duration>,
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
@@ -120,6 +132,10 @@ impl Transport for Mem {
         Ok(Registration { mailbox_id: self.mailbox(), limits: Limits { pair_codes, ..Limits::default() }, created: true })
     }
     async fn deposit(&self, _base: &str, mailbox: &str, _token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+        let takes = self.faults.lock().unwrap().deposit_takes;
+        if let Some(d) = takes {
+            tokio::time::sleep(d).await;
+        }
         {
             let mut f = self.faults.lock().unwrap();
             let n = f.deposits_seen;
@@ -176,6 +192,16 @@ impl Transport for Mem {
     /// relay there is no lease, so an unacked message comes back on the
     /// next collect (and `max` or more unacked messages would hide the
     /// rest).
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError> {
+        let (started, no_since, clock) = {
+            let f = self.faults.lock().unwrap();
+            (f.collect_started, f.no_since, f.stamp_clock.clone())
+        };
+        // Stamped as the call is signed, as `collect_at_call` does.
+        let at = crate::order::Stamp::at(clock.map_or_else(Utc::now, |c| c.now()));
+        let r = self.collect(base, wait, max).await;
+        r.map(|m| (m, if no_since { None } else { Some(crate::order::Stamp { n: started.unwrap_or(at.n), ..at }) }))
+    }
     async fn collect(&self, _base: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         let long_poll = {
             let mut f = self.faults.lock().unwrap();
@@ -285,6 +311,35 @@ impl Ticking {
 impl Clock for Ticking {
     fn now(&self) -> DateTime<Utc> {
         self.start + TimeDelta::seconds(self.ticks.fetch_add(1, Ordering::SeqCst))
+    }
+}
+
+/// A wall clock that runs with tokio's clock (paused or not), plus an
+/// offset a test can step: a step, unlike [`Ticking`]'s own ticks, is the
+/// only way it moves apart from the monotonic clock. Give it to
+/// [`Faults::stamp_clock`] too, so collects are stamped with it.
+#[derive(Clone)]
+pub(crate) struct Offset {
+    start: (DateTime<Utc>, tokio::time::Instant),
+    secs: Arc<AtomicI64>,
+}
+
+impl Default for Offset {
+    fn default() -> Self {
+        Offset { start: (Utc::now(), tokio::time::Instant::now()), secs: Arc::default() }
+    }
+}
+
+impl Offset {
+    pub(crate) fn step_to(&self, secs: i64) {
+        self.secs.store(secs, Ordering::SeqCst);
+    }
+}
+
+impl Clock for Offset {
+    fn now(&self) -> DateTime<Utc> {
+        let ran = TimeDelta::from_std(self.start.1.elapsed()).unwrap_or_default();
+        self.start.0 + ran + TimeDelta::seconds(self.secs.load(Ordering::SeqCst))
     }
 }
 
