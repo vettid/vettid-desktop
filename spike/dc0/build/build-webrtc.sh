@@ -59,7 +59,7 @@ t cmd.exe //c "gn.bat gen src\\out-x64-release --root=src"
 # ninja pinned by the source's DEPS, not fetched as "latest".
 t src/third_party/ninja/ninja.exe -C src/out-x64-release :default
 ls -la src/out-x64-release/obj/webrtc.lib
-du -sh "$W" 2>/dev/null | tail -1
+du -sh src/out-x64-release 2>/dev/null | tail -1
 # The dynamic C runtime (/MD) has no gn argument for a static build: DC0 tried
 # it by changing `configs = [ ":static_crt" ]` to ":dynamic_crt" under
 # "Desktop Windows" in src/build/config/win/BUILD.gn, in a second out dir
