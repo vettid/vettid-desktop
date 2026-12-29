@@ -32,6 +32,14 @@ struct Box_ {
     faults: VecDeque<Option<RelayError>>,
     /// The next collect never answers (a connection gone during a sleep).
     hang_next: bool,
+    /// Collects refused as the relay does past four parked per mailbox
+    /// (`429`, retry_after 1).
+    refused: u64,
+    /// A deposit goes to the oldest parked collect only (the newest wins
+    /// otherwise, as notify order happens to give).
+    oldest_wins: bool,
+    /// Parked collects in the order they parked (their ids).
+    parked: Vec<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -70,10 +78,12 @@ impl LeaseRelay {
     }
 }
 
-struct InFlight(Arc<Mutex<Box_>>);
+struct InFlight(Arc<Mutex<Box_>>, u64);
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.lock().unwrap().now_in -= 1;
+        let mut b = self.0.lock().unwrap();
+        b.now_in -= 1;
+        b.parked.retain(|id| *id != self.1);
     }
 }
 
@@ -85,16 +95,22 @@ impl Transport for LeaseRelay {
         unimplemented!()
     }
     async fn collect(&self, _: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
-        let (fault, hang) = {
+        let (fault, hang, me) = {
             let mut b = self.b.lock().unwrap();
             b.collects += 1;
+            if b.now_in >= 4 {
+                b.refused += 1;
+                return Err(RelayError::Relay { status: 429, code: "rate_limited".into(), retry_after: Some(1), quota: None });
+            }
             b.now_in += 1;
             b.most_in = b.most_in.max(b.now_in);
             b.starts.push(Instant::now());
             let hang = std::mem::take(&mut b.hang_next);
-            (b.faults.pop_front().flatten(), hang)
+            let me = b.collects;
+            b.parked.push(me);
+            (b.faults.pop_front().flatten(), hang, me)
         };
-        let _g = InFlight(self.b.clone());
+        let _g = InFlight(self.b.clone(), me);
         if hang {
             std::future::pending::<()>().await;
         }
@@ -106,7 +122,11 @@ impl Transport for LeaseRelay {
             let n = self.woke.notified();
             tokio::pin!(n);
             n.as_mut().enable();
-            let got = self.lease(max);
+            let first = {
+                let b = self.b.lock().unwrap();
+                !b.oldest_wins || b.parked.first() == Some(&me)
+            };
+            let got = if first { self.lease(max) } else { Vec::new() };
             if !got.is_empty() {
                 return Ok(got);
             }
@@ -158,7 +178,8 @@ fn retry_429(s: u64) -> RelayError {
 
 /// One collector: with the background long-poll parked, a request waiting
 /// for its answer is woken by the answer that long-poll takes, within the
-/// same instant; at most two collects are ever parked.
+/// same instant (the many-requests case:
+/// `requests_in_a_row_park_one_demand_at_most`).
 #[tokio::test(start_paused = true)]
 async fn a_waiting_request_is_woken_by_the_background_collect() {
     let (r, p, h) = pumped();
@@ -220,8 +241,127 @@ async fn queued_answers_carry_the_start_of_their_collect() {
 #[tokio::test(start_paused = true)]
 async fn no_since_before_a_collect_got_through() {
     let (r, p, _h) = pumped();
-    r.b.lock().unwrap().faults.extend([Some(RelayError::Transport), Some(RelayError::Transport)]);
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Transport));
     assert_eq!(p.collect_since(BASE, 5, 32).await.unwrap_err(), RelayError::Transport);
+    // A wait=0 call after it starts its own collect, and only that one's
+    // success gives a since.
+    let (_, since) = p.collect_since(BASE, 0, 32).await.unwrap();
+    assert!(since.is_some());
+}
+
+/// After a failure, an answer from the queue (collected before it) gives
+/// no since: the engine takes nothing about the relay from it.
+#[tokio::test(start_paused = true)]
+async fn a_queued_answer_after_a_failure_gives_no_since() {
+    let (r, p, h) = pumped();
+    h.set_background(true);
+    assert!(p.collect_since(BASE, 0, 32).await.unwrap().1.is_some());
+    settle().await;
+    // The background collect brings a message; the next one fails, and
+    // the one after hangs.
+    {
+        let mut b = r.b.lock().unwrap();
+        b.faults.push_back(Some(RelayError::Transport));
+    }
+    r.deposit_now("m");
+    settle().await;
+    r.b.lock().unwrap().hang_next = true;
+    settle().await;
+    let (got, since) = p.collect_since(BASE, 0, 32).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(since, None, "a failure came after the collect that brought it");
+}
+
+/// A wake drops the evidence from before it: no since, and no wait=0
+/// shortcut, until a collect after the wake got through.
+#[tokio::test(start_paused = true)]
+async fn a_restart_drops_the_evidence_from_before() {
+    let (r, p, h) = pumped();
+    h.set_background(true);
+    assert!(p.collect_since(BASE, 0, 32).await.unwrap().1.is_some());
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    r.b.lock().unwrap().hang_next = true;
+    h.restart();
+    let t = Instant::now();
+    settle().await;
+    let before = r.b.lock().unwrap().collects;
+    // The background collect after the wake hangs: a wait=0 call doesn't
+    // take the shortcut, it asks for its own collect.
+    let (_, since) = p.collect_since(BASE, 0, 32).await.unwrap();
+    assert!(r.b.lock().unwrap().collects > before, "a collect of its own");
+    assert!(since.is_some_and(|s| s >= t), "{since:?}");
+}
+
+/// A second restart right after the task's own (the link's resume after
+/// the same wake) keeps the fresh collect.
+#[tokio::test(start_paused = true)]
+async fn a_second_restart_after_the_same_wake_does_nothing() {
+    let (r, p, h) = pumped();
+    h.set_background(true);
+    let _ = p.collect_since(BASE, 0, 32).await;
+    settle().await;
+    h.restart();
+    settle().await;
+    let n = r.b.lock().unwrap().collects;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    h.restart();
+    settle().await;
+    assert_eq!(h.restarts(), 1);
+    assert_eq!(r.b.lock().unwrap().collects, n, "the fresh collect stays parked");
+}
+
+/// Requests in a row (each gives up or is answered, then the next) park
+/// one demand at most: never more than two collects at the relay, none
+/// refused, also when the relay hands a deposit to the oldest parked one.
+#[tokio::test(start_paused = true)]
+async fn requests_in_a_row_park_one_demand_at_most() {
+    let (r, p, h) = pumped();
+    r.b.lock().unwrap().oldest_wins = true;
+    h.set_background(true);
+    let _ = p.collect_since(BASE, 0, 32).await;
+    settle().await;
+    let mut answered = 0;
+    for i in 0..24 {
+        if i % 3 == 0 {
+            let r2 = r.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                r2.deposit_now("answer");
+            });
+        }
+        // A request's wait, cut short as a command's timeout cuts it.
+        if let Ok(Ok((got, _))) = tokio::time::timeout(Duration::from_millis(300), p.collect_since(BASE, 25, 32)).await {
+            answered += got.len();
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    while let Ok((got, _)) = p.collect_since(BASE, 0, 32).await {
+        if got.is_empty() {
+            break;
+        }
+        answered += got.len();
+    }
+    let b = r.b.lock().unwrap();
+    assert!(b.most_in <= 2, "{} parked at once", b.most_in);
+    assert_eq!(b.refused, 0);
+    assert_eq!(answered, 8, "every answer reached a waiter or the queue");
+}
+
+/// A waiter that joins a longer demand and whose wait ends first gets an
+/// empty answer, not a made-up failure.
+#[tokio::test(start_paused = true)]
+async fn a_short_waiter_behind_a_longer_demand_gets_an_empty_answer() {
+    let (_r, p, _h) = pumped();
+    let p = Arc::new(p);
+    let p2 = p.clone();
+    tokio::spawn(async move {
+        let _ = p2.collect_since(BASE, 25, 32).await;
+    });
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (got, _) = p.collect_since(BASE, 2, 32).await.unwrap();
+    assert!(got.is_empty());
 }
 
 /// Dropping the pump (the app closes, an unlink, a log-out) drops what it
@@ -254,25 +394,31 @@ async fn a_batch_waiting_past_its_lease_is_queued_once() {
     tokio::time::sleep(LEASE * 3).await;
     settle().await;
     let (got, _) = p.collect_since(BASE, 0, 32).await.unwrap();
-    assert!(got.len() <= 1, "one copy at most: {}", got.len());
+    let (again, _) = p.collect_since(BASE, 0, 32).await.unwrap();
+    assert_eq!(got.len() + again.len(), 1, "exactly one copy queued");
     assert!(r.b.lock().unwrap().collects >= 3, "the lease ended and it came again");
 }
 
 /// Errors: the first retry after a failure is at once; the next waits a
 /// backoff; a 429 waits its retry_after, and a waiter meanwhile gets it.
+/// With the background collect and a demand parked together, one cut
+/// fails both: that is one failure, and the retry is at once.
 #[tokio::test(start_paused = true)]
 async fn retries_are_at_once_then_backed_off_and_a_429_waits_its_retry_after() {
     let (r, p, h) = pumped();
-    r.b.lock().unwrap().faults.extend([Some(RelayError::Transport), Some(RelayError::Transport), Some(retry_429(5))]);
+    // The first two collects (background and demand, started together)
+    // fail from one cut; then the retry fails, then a 429.
+    r.b.lock().unwrap().faults.extend([Some(RelayError::Transport), Some(RelayError::Transport), Some(RelayError::Transport), Some(retry_429(5))]);
     h.set_background(true);
     let _ = p.collect_since(BASE, 0, 32).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     let s = r.b.lock().unwrap().starts.clone();
-    assert!(s.len() >= 4, "{s:?}");
-    assert_eq!(s[1] - s[0], Duration::ZERO, "the first retry at once");
-    let second = s[2] - s[1];
-    assert!(second >= Duration::from_millis(500) && second <= Duration::from_secs(1), "{second:?}");
-    assert!(s[3] - s[2] >= Duration::from_secs(5), "the 429's retry_after");
+    assert!(s.len() >= 5, "{s:?}");
+    assert_eq!(s[1], s[0], "background and demand together");
+    assert_eq!(s[2] - s[1], Duration::ZERO, "the first retry at once, though two failed");
+    let second = s[3] - s[2];
+    assert!(second >= Duration::from_millis(500) && second <= Duration::from_secs(1), "the backoff: {second:?}");
+    assert!(s[4] - s[3] >= Duration::from_secs(5), "the 429's retry_after");
 }
 
 #[tokio::test(start_paused = true)]

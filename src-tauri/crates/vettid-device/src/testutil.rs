@@ -91,6 +91,9 @@ pub(crate) struct Faults {
     /// Answer every collect as made from a collect that started at this
     /// instant (`collect_since`), as a pump answering from its queue does.
     pub(crate) collect_started: Option<tokio::time::Instant>,
+    /// Answer every collect with no `since` (a pump's queue after a
+    /// failure or a wake: nothing known about the relay now).
+    pub(crate) no_since: bool,
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
@@ -180,9 +183,12 @@ impl Transport for Mem {
     /// next collect (and `max` or more unacked messages would hide the
     /// rest).
     async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
-        let started = self.faults.lock().unwrap().collect_started;
+        let (started, no_since) = {
+            let f = self.faults.lock().unwrap();
+            (f.collect_started, f.no_since)
+        };
         let r = crate::transport::collect_at_call(self.collect(base, wait, max)).await;
-        r.map(|(m, at)| (m, started.or(at)))
+        r.map(|(m, at)| (m, if no_since { None } else { started.or(at) }))
     }
     async fn collect(&self, _base: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         let long_poll = {

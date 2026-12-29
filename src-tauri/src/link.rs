@@ -807,7 +807,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
         let out = match self.session.poll_now(&mut self.store).await {
             Ok(msgs) => {
-                self.reachable = true;
+                // An answer from the pump's queue alone proves nothing
+                // about the relay now: what the session knows decides.
+                self.reachable = !self.session.relay_failed();
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
                     self.noted(&e);

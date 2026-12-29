@@ -158,6 +158,33 @@ async fn only_a_collect_started_after_the_deposit_confirms_a_request_reached() {
     assert!(s.last_request_reached());
 }
 
+/// An answer with no `since` (from a queue, nothing known about the relay
+/// now) neither clears a relay failure nor a refused clock (#107 M2).
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_no_since_proves_nothing_about_the_relay() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().collects = 1;
+    assert!(s.poll_now(&mut store).await.is_err());
+    assert!(s.relay_failed());
+    faults.lock().unwrap().no_since = true;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(s.relay_failed(), "still failed: no collect known to have got through");
+    faults.lock().unwrap().no_since = false;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(!s.relay_failed());
+    // A refused clock stays refused through such an answer.
+    faults.lock().unwrap().clock_collects = 1;
+    let _ = s.poll_now(&mut store).await;
+    assert!(s.clock_refused().is_some());
+    faults.lock().unwrap().no_since = true;
+    let _ = s.poll_now(&mut store).await;
+    assert!(s.clock_refused().is_some(), "not confirmed by an answer with no since");
+    faults.lock().unwrap().no_since = false;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(s.clock_refused().is_none());
+}
+
 /// Both dedupe layers (§8.2), and §8.1's rule for unrequested responses.
 #[tokio::test]
 async fn duplicates_and_strays_are_dropped() {

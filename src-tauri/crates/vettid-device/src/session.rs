@@ -1194,7 +1194,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let started = tokio::time::Instant::now();
         let wait = if self.probe_next { 0 } else { wait_secs };
         let collected = self.transport.collect_since(&self.state.relay_url, wait, POLL_MAX).await;
-        self.note_clock(collected.as_ref().err());
+        // An answer with no `since` came from no collect that is known to
+        // have got through since the last failure or wake (the queue of a
+        // `Pumped` transport): it says nothing about the relay or this
+        // clock now, so the clock isn't confirmed by it, and neither the
+        // probe nor the outbox hold below are lifted.
+        let fresh = collected.as_ref().is_ok_and(|(_, since)| since.is_some());
+        if fresh || collected.is_err() {
+            self.note_clock(collected.as_ref().err());
+        }
         let (msgs, since) = match collected {
             Ok(m) => m,
             Err(e) => {
@@ -1228,10 +1236,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // the relay asked for (`retry_after`) stays.
         // Reset only after a good long-poll: a relay that answers the probe
         // but fails again keeps backing off (review L1).
-        if wait > 0 {
+        if wait > 0 && fresh {
             self.collect_backoff = COLLECT_BACKOFF;
         }
-        self.probe_next = false;
+        if fresh {
+            self.probe_next = false;
+        }
         // What the relay took before the collect behind this answer
         // started is now known to have reached it, with a collect after
         // (`last_request_reached`). Not what it took later: an answer
@@ -1242,7 +1252,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 t.collected_after = true;
             }
         }
-        if self.hold_releasable {
+        if self.hold_releasable && fresh {
             self.hold_until = None;
             self.outbox_backoff = OUTBOX_BACKOFF;
             self.hold_releasable = false;

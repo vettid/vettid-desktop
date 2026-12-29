@@ -15,12 +15,15 @@
 //! that starts no earlier than its call (a *demand*); the task makes one
 //! unless one in flight already does, and every answer goes to the same
 //! queue, so an answer the background long-poll took wakes the waiting
-//! request as soon as it lands. A waiter that gives up (its wait ends)
+//! request as soon as it lands. A demand already in flight serves every
+//! later waiter whose wait it fits (it may have started before them: the
+//! evidence below doesn't need a collect per call), so there is at most
+//! one. A waiter that gives up (its wait ends)
 //! leaves the collect running: what it brings stays queued for the next
 //! collect, and nothing is cancelled. Cancelling a parked long-poll could
 //! strand what the relay leased to it until the lease ends (RELAY-PROTOCOL
 //! §6.3); only a wake from sleep does that, when the connection is gone
-//! anyway. At most two of the task's collects are parked at once (the
+//! anyway. So at most two of the task's collects are parked at once (the
 //! background one and one demand), against the relay's four per mailbox.
 //!
 //! **Nothing is acked here.** The queue is memory only and unacked: the
@@ -49,14 +52,23 @@
 //! by a collect only when such a start is after the request's deposit
 //! (`Session::last_request_reached`, VAULT-LOCK-PLAN §3.1): an answer from
 //! the queue never confirms what was sent after it was collected.
+//! That start is given only for a collect after the last wake (or step of
+//! the wall clock) with no failure since: otherwise `None`, and the
+//! engine takes nothing from the answer about the relay or its clock
+//! (#107 M2; `Session::relay_failed` stays as it was).
 //!
 //! **Errors** (each collect's): the first retry after a failure is at
-//! once (a cut connection); after that a backoff with full jitter, 1 s
+//! once (a cut connection; collects that were parked with it and fail
+//! from the same cut count once); after that a backoff with full jitter, 1 s
 //! doubling to 30 s; a `429` waits its `retry_after` (at most
 //! [`RETRY_AFTER_MAX`]). Waiters during a hold get the error that caused
 //! it, as the engine got it before. A wake from sleep (the wall clock ran
-//! on while the task's timer didn't, or [`PumpHandle::restart`]) drops
-//! the collects in flight and collects again at once.
+//! on while the task's timer didn't, it was stepped, or
+//! [`PumpHandle::restart`]) drops the collects in flight and collects
+//! again at once; a restart within [`SLEEP_GAP`] of the last one, with
+//! every collect in flight started after it, does nothing. A waiter whose
+//! wait ends with its own collect overdue gets `Transport`, and that
+//! counts as the last error.
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -87,8 +99,11 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The longest `retry_after` waited out (a longer one is cut to it).
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(15 * 60);
 /// How long past its wait a waiter waits for its collect before it takes
-/// the collect as failed (the relay client's own timeout is shorter).
-pub const WAIT_GUARD: Duration = Duration::from_secs(15);
+/// the collect as failed: longer than the relay client's own margin
+/// (15 s), so the client's error comes first.
+pub const WAIT_GUARD: Duration = Duration::from_secs(20);
+/// The relay client's margin past a long-poll's wait.
+const CLIENT_MARGIN: Duration = Duration::from_secs(15);
 /// The task's tick, and how far the wall clock may run ahead of it before
 /// that counts as a sleep.
 const TICK: Duration = Duration::from_secs(2);
@@ -112,19 +127,22 @@ struct St {
     queued: HashSet<String>,
     /// The start of the newest collect that got through.
     ok_since: Option<Instant>,
+    /// The id of the collect behind `ok_since`.
+    ok_id: u64,
     /// Of the collects that ended, the one that started last: its start
     /// and its outcome.
-    newest_ended: Option<(Instant, Result<(), RelayError>)>,
+    newest_ended: Option<(Instant, u64, Result<(), RelayError>)>,
     in_flight: Vec<Fetch>,
     next_id: u64,
     background: bool,
-    /// A waiter's collect: one that starts no earlier than `.0` and waits
-    /// at most `.1` seconds.
-    demand: Option<(Instant, u64)>,
+    /// A waiter's collect: asked at `.0`, waiting at most `.1` seconds,
+    /// served by a collect whose id is at least `.2`.
+    demand: Option<(Instant, u64, u64)>,
     hold_until: Option<Instant>,
-    /// When the failure that set the hold (and the count) ended: only a
-    /// collect started after it lifts them.
-    failed_at: Option<Instant>,
+    /// The last failure, as the first collect id started after it (ids
+    /// order the collects by start, also within one instant): only a
+    /// collect from it on lifts the hold and the count, or counts again.
+    fail_epoch: Option<u64>,
     failures: u32,
     last_err: Option<RelayError>,
     running: Option<JoinHandle<()>>,
@@ -133,6 +151,18 @@ struct St {
     requests: u64,
     /// Wakes from sleep that dropped the collects in flight.
     restarts: u64,
+    restarted_at: Option<Instant>,
+}
+
+impl St {
+    /// The evidence given with an answer: the newest good collect's start,
+    /// if nothing failed after it (see the module doc).
+    fn since(&self) -> Option<Instant> {
+        self.ok_since.filter(|_| self.fail_epoch.is_none_or(|e| self.ok_id >= e))
+    }
+    fn is_demand(&self, f: &Fetch) -> bool {
+        !f.background
+    }
 }
 
 struct Pump<T> {
@@ -177,6 +207,14 @@ impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
         }
     }
     fn restart(&self) {
+        {
+            let st = self.lock();
+            let now = Instant::now();
+            if st.restarted_at.is_some_and(|r| now - r < SLEEP_GAP && st.in_flight.iter().all(|f| f.started >= r)) {
+                // The task saw the same wake: its fresh collect stays.
+                return;
+            }
+        }
         self.drop_in_flight();
     }
     fn has_queued(&self) -> bool {
@@ -290,7 +328,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 st.hold_until = None;
                 st.failures = 0;
                 st.last_err = None;
-                st.failed_at = None;
+                st.fail_epoch = None;
             }
             st.base = Some(base.to_string());
         }
@@ -303,12 +341,16 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
     /// The task: start what is due, then wait for a kick, a tick or the
     /// end of a hold; and look for a sleep on every turn.
     async fn run(self: Arc<Self>) {
-        let mut last_wall = chrono::Utc::now();
+        let mut last = (chrono::Utc::now(), Instant::now());
         loop {
-            let wall = chrono::Utc::now();
-            let ran = (wall - last_wall).to_std().unwrap_or_default();
-            last_wall = wall;
-            if ran > TICK + SLEEP_GAP {
+            let now = (chrono::Utc::now(), Instant::now());
+            let wall_ms = (now.0 - last.0).num_milliseconds();
+            let mono_ms = (now.1 - last.1).as_millis() as i64;
+            last = now;
+            // Ahead: a sleep the timer didn't count. Behind or far ahead
+            // while awake: the clock was stepped, and the evidence from
+            // before (the relay took that clock) is dropped with it.
+            if (wall_ms - mono_ms).abs() > SLEEP_GAP.as_millis() as i64 {
                 self.drop_in_flight();
             }
             let wake = self.start_due();
@@ -334,9 +376,12 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         }
         st.hold_until = None;
         st.failures = 0;
-        st.failed_at = None;
+        st.fail_epoch = None;
         st.last_err = None;
+        st.ok_since = None;
+        st.newest_ended = None;
         st.restarts += 1;
+        st.restarted_at = Some(Instant::now());
         drop(st);
         self.kick.notify_one();
         self.changed.notify_waiters();
@@ -360,12 +405,14 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         if st.background && st.queue.len() < QUEUE_CAP && !st.in_flight.iter().any(|f| f.background) {
             self.start(&mut st, &base, LONG_POLL_SECS, true);
         }
-        if let Some((after, wait)) = st.demand {
+        if let Some((after, wait, floor)) = st.demand {
             let wait = wait.min(LONG_POLL_SECS);
             let limit = after + Duration::from_secs(wait) + Duration::from_secs(1);
-            let covered = st.in_flight.iter().any(|f| f.started >= after && f.ends <= limit)
-                || st.newest_ended.as_ref().is_some_and(|(s, _)| *s >= after);
-            if !covered && st.queue.is_empty() {
+            let covered = st.in_flight.iter().any(|f| f.id >= floor && f.ends <= limit)
+                || st.newest_ended.as_ref().is_some_and(|(_, id, _)| *id >= floor);
+            // One demand at most: one in flight serves the later waiters.
+            let demand_in_flight = st.in_flight.iter().any(|f| st.is_demand(f));
+            if !covered && !demand_in_flight && st.queue.is_empty() {
                 self.start(&mut st, &base, wait, false);
             }
         }
@@ -402,13 +449,16 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
             Ok(msgs) => {
                 // A collect that started before the last failure (another
                 // one, parked meanwhile) proves nothing about it.
-                if st.failed_at.is_none_or(|f| started > f) {
+                if st.fail_epoch.is_none_or(|e| id >= e) {
                     st.failures = 0;
                     st.hold_until = None;
                     st.last_err = None;
-                    st.failed_at = None;
+                    st.fail_epoch = None;
                 }
-                st.ok_since = st.ok_since.max(Some(started));
+                if st.ok_since.is_none_or(|s| started >= s) {
+                    st.ok_since = Some(started);
+                    st.ok_id = id;
+                }
                 for m in msgs {
                     if st.queued.insert(m.msg_id.clone()) {
                         st.queue.push_back(m);
@@ -417,16 +467,26 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 Ok(())
             }
             Err(e) => {
-                st.failures += 1;
-                let hold = hold_after(&e, st.failures);
-                st.hold_until = (!hold.is_zero()).then(|| Instant::now() + hold);
-                st.failed_at = Some(Instant::now());
+                // Collects parked before the last failure fail from the
+                // same cut: one failure, so the first retry stays at once.
+                // A 429 sets its hold whatever its start.
+                let new = st.fail_epoch.is_none_or(|e| id >= e);
+                let is_429 = matches!(e, RelayError::Relay { status: 429, .. });
+                if new || is_429 {
+                    if new {
+                        st.failures += 1;
+                    }
+                    let hold = hold_after(&e, st.failures);
+                    let until = (!hold.is_zero()).then(|| Instant::now() + hold);
+                    st.hold_until = st.hold_until.max(until);
+                    st.fail_epoch = Some(st.next_id);
+                }
                 st.last_err = Some(e.clone());
                 Err(e)
             }
         };
-        if st.newest_ended.as_ref().is_none_or(|(s, _)| started >= *s) {
-            st.newest_ended = Some((started, outcome));
+        if st.newest_ended.as_ref().is_none_or(|(_, n, _)| id >= *n) {
+            st.newest_ended = Some((started, id, outcome));
         }
         drop(st);
         self.changed.notify_waiters();
@@ -437,7 +497,12 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
     async fn collect_since(self: &Arc<Self>, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<Instant>), RelayError> {
         self.ensure(base);
         let entry = Instant::now();
-        let deadline = entry + Duration::from_secs(wait.min(LONG_POLL_SECS)) + WAIT_GUARD;
+        let wait = wait.min(LONG_POLL_SECS);
+        let deadline = entry + Duration::from_secs(wait) + WAIT_GUARD;
+        // The first collect that answers this waiter: one started after
+        // the call (ids order the collects by start), or the demand it
+        // joined, if that began before.
+        let mut floor = self.lock().next_id;
         loop {
             let n = self.changed.notified();
             tokio::pin!(n);
@@ -453,21 +518,21 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                     for m in &msgs {
                         st.queued.remove(&m.msg_id);
                     }
-                    if st.demand.is_some_and(|(a, _)| a == entry) {
+                    if st.demand.is_some_and(|(a, _, _)| a == entry) {
                         st.demand = None;
                     }
-                    let since = st.ok_since;
+                    let since = st.since();
                     drop(st);
                     self.kick.notify_one();
                     return Ok((msgs, since));
                 }
-                if let Some((s, outcome)) = &st.newest_ended {
-                    if *s >= entry {
+                if let Some((_, id, outcome)) = &st.newest_ended {
+                    if *id >= floor {
                         let r = match outcome {
-                            Ok(()) => Ok((Vec::new(), st.ok_since)),
+                            Ok(()) => Ok((Vec::new(), st.since())),
                             Err(e) => Err(e.clone()),
                         };
-                        if st.demand.is_some_and(|(a, _)| a == entry) {
+                        if st.demand.is_some_and(|(a, _, _)| a == entry) {
                             st.demand = None;
                         }
                         return r;
@@ -476,8 +541,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 // No wait asked for, and the background long-poll is on
                 // with the last collect good: it is parked, or starts
                 // again at once, and what is deposited now reaches it.
-                if wait == 0 && st.background && st.last_err.is_none() && st.ok_since.is_some() {
-                    return Ok((Vec::new(), st.ok_since));
+                if wait == 0 && st.background && st.last_err.is_none() && st.since().is_some() {
+                    return Ok((Vec::new(), st.since()));
                 }
                 // Held after a failure: the waiter gets that failure.
                 if st.hold_until.is_some_and(|h| h > Instant::now()) {
@@ -485,16 +550,38 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                         return Err(e.clone());
                     }
                 }
-                st.demand = Some((entry, wait));
+                // A demand in flight that ends within this wait serves it
+                // (one demand at most). One that waits longer: a call with
+                // no wait gets an empty answer (it is parked, and what is
+                // deposited reaches it), a longer wait waits for it.
+                let limit = entry + Duration::from_secs(wait) + Duration::from_secs(1);
+                let joined = st.in_flight.iter().filter(|f| st.is_demand(f)).map(|f| (f.id, f.ends)).min();
+                if let Some((id, ends)) = joined {
+                    if ends <= limit {
+                        floor = floor.min(id);
+                    } else if wait == 0 {
+                        return Ok((Vec::new(), st.since()));
+                    }
+                }
+                st.demand = Some((entry, wait, floor));
             }
             self.kick.notify_one();
             if tokio::time::timeout_at(deadline, n).await.is_err() {
                 let mut st = self.lock();
-                if st.demand.is_some_and(|(a, _)| a == entry) {
+                if st.demand.is_some_and(|(a, _, _)| a == entry) {
                     st.demand = None;
                 }
+                // A demand still within its time (a longer one this waiter
+                // joined): nothing came, as from an empty long-poll.
+                let now = Instant::now();
+                if st.in_flight.iter().any(|f| st.is_demand(f) && now < f.ends + CLIENT_MARGIN) {
+                    return Ok((Vec::new(), st.since()));
+                }
                 // No collect got through in time: the network is gone or
-                // hangs.
+                // hangs. That is the last error (no answer reads as
+                // reachable until a collect after it gets through).
+                st.last_err = Some(RelayError::Transport);
+                st.fail_epoch = Some(st.next_id);
                 return Err(RelayError::Transport);
             }
         }
