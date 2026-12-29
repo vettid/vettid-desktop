@@ -17,7 +17,7 @@ base64 = "0.22"
 hex = "0.4"
 # Retry backoff during pairing.
 # "rt": the short code's derivations run on the blocking pool.
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 
 [features]
 # A plain-file key store for development only. It must never be in a

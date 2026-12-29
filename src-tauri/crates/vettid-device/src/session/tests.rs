@@ -136,6 +136,28 @@ async fn a_stalled_clock_doesnt_stretch_a_request() {
     assert!(waited >= std::time::Duration::from_secs(30) && waited <= std::time::Duration::from_secs(60), "{waited:?}");
 }
 
+/// DD5: a collect answered from one that started before a request's
+/// deposit (a pump's queue) is no evidence that the request was followed
+/// by a collect (`last_request_reached`, VAULT-LOCK-PLAN §3.1); one that
+/// started after it is.
+#[tokio::test(start_paused = true)]
+async fn only_a_collect_started_after_the_deposit_confirms_a_request_reached() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    faults.lock().unwrap().long_poll = true;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    // Every collect answers as if made before the request.
+    faults.lock().unwrap().collect_started = Some(tokio::time::Instant::now());
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let got = s.request(&mut store, "test.ask", "{}", TimeDelta::seconds(5)).await;
+    assert_eq!(got.unwrap_err(), SessionError::TimedOut);
+    assert!(!s.relay_failed(), "collects got through");
+    assert!(!s.last_request_reached(), "none of them started after the deposit");
+    // A collect that starts now (after the deposit) gets through.
+    faults.lock().unwrap().collect_started = None;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(s.last_request_reached());
+}
+
 /// Both dedupe layers (§8.2), and §8.1's rule for unrequested responses.
 #[tokio::test]
 async fn duplicates_and_strays_are_dropped() {

@@ -88,6 +88,9 @@ pub(crate) struct Faults {
     /// Answer the pair-code salt list, or the redeem, with this error.
     pub(crate) salts_error: Option<RelayError>,
     pub(crate) redeem_error: Option<RelayError>,
+    /// Answer every collect as made from a collect that started at this
+    /// instant (`collect_since`), as a pump answering from its queue does.
+    pub(crate) collect_started: Option<tokio::time::Instant>,
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
@@ -176,6 +179,11 @@ impl Transport for Mem {
     /// relay there is no lease, so an unacked message comes back on the
     /// next collect (and `max` or more unacked messages would hide the
     /// rest).
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+        let started = self.faults.lock().unwrap().collect_started;
+        let r = crate::transport::collect_at_call(self.collect(base, wait, max)).await;
+        r.map(|(m, at)| (m, started.or(at)))
+    }
     async fn collect(&self, _base: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         let long_poll = {
             let mut f = self.faults.lock().unwrap();

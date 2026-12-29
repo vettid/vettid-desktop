@@ -19,6 +19,16 @@ pub trait Transport {
     fn deposit(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<String, DepositError>> + Send;
     /// Long-poll this device's mailbox at `base`.
     fn collect(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<Vec<Message>, RelayError>> + Send;
+    /// [`Transport::collect`], with when the relay collect behind the
+    /// answer started: the evidence [`crate::session::Session`] uses that
+    /// a request deposited before then was followed by a collect that got
+    /// through (`Session::last_request_reached`). `None`: no collect is
+    /// known to have got through. A transport that collects at the call
+    /// itself gives the call's start ([`collect_at_call`]); one that
+    /// answers from collects made earlier ([`crate::pump::Pumped`]) gives
+    /// the start of the newest one that succeeded, which can be before
+    /// the call.
+    fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError>> + Send;
     /// Ack a message of this device's mailbox at `base`.
     fn ack(&self, base: &str, msg_id: &str) -> impl Future<Output = Result<(), RelayError>> + Send;
     /// Fetch (and so spend) a claim at `base`.
@@ -27,6 +37,13 @@ pub trait Transport {
     fn pair_code_salts(&self, base: &str) -> impl Future<Output = Result<Vec<PairCodeSalt>, RelayError>> + Send;
     /// Redeem a short code at `base` with its tags, once (§6.9.1).
     fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> impl Future<Output = Result<RedeemedClaim, RelayError>> + Send;
+}
+
+/// [`Transport::collect_since`] for a transport that collects at the call:
+/// the call's start.
+pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, RelayError>>) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+    let at = tokio::time::Instant::now();
+    collect.await.map(|m| (m, Some(at)))
 }
 
 /// The real relay, over HTTPS.
@@ -80,6 +97,9 @@ impl Transport for Http {
     }
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.client(base)?.collect(wait_secs, max).await
+    }
+    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+        collect_at_call(self.collect(base, wait_secs, max)).await
     }
     async fn ack(&self, base: &str, msg_id: &str) -> Result<(), RelayError> {
         self.client(base)?.ack(msg_id).await

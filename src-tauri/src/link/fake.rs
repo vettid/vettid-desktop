@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::SigningKey;
 use vettid_device::pairing::SystemClock;
+use vettid_device::pump::Pumped;
 use vettid_device::session::Session;
 use vettid_device::access::Access;
 use vettid_device::store::{DeviceState, PendingEnd, Phase, VaultRecord};
@@ -49,6 +50,11 @@ pub(crate) enum EndMode {
 struct State {
     /// The vault's side of the session epoch.
     epoch: Epoch,
+    /// An empty collect waits its `wait` or for the next message, as the
+    /// relay's long-poll does (off: it answers at once).
+    long_poll: bool,
+    /// Woken by every message put in the device's mailbox.
+    landed: Arc<tokio::sync::Notify>,
     vault_relay: SigningKey,
     /// What the device's mailbox holds.
     mailbox: Vec<Message>,
@@ -163,6 +169,7 @@ impl State {
             jti: None,
             payload,
         });
+        self.landed.notify_waiters();
     }
 
     /// A message stamped by the vault's clock.
@@ -257,6 +264,8 @@ impl FakeVault {
         state.save(&mut store).expect("save");
         let fake = FakeVault(Arc::new(Mutex::new(State {
             epoch: vault,
+            long_poll: false,
+            landed: Arc::default(),
             vault_relay,
             mailbox: Vec::new(),
             session: None,
@@ -289,6 +298,33 @@ impl FakeVault {
         let session = Session::open(&mut store, move |_| t, SystemClock).expect("open").expect("paired");
         let mut link = Link::new(session, store);
         // Unanswered requests (an end the vault ignores) wait 1 s, not 30.
+        link.access = Access::with_timeout(TimeDelta::seconds(1));
+        (fake, link)
+    }
+
+    /// [`FakeVault::paired`], collecting through one task ([`Pumped`],
+    /// DD5) over a vault whose collects long-poll.
+    pub(crate) fn pumped(dir: &std::path::Path) -> (FakeVault, Link<Pumped<FakeVault>, SystemClock>) {
+        let (fake, link) = Self::paired(dir);
+        fake.lock().long_poll = true;
+        let Link { store, .. } = link;
+        let mut store = store;
+        let mut handle = None;
+        let t = fake.clone();
+        let h = &mut handle;
+        let session = Session::open(
+            &mut store,
+            move |_| {
+                let p = Pumped::new(t);
+                *h = Some(p.handle());
+                p
+            },
+            SystemClock,
+        )
+        .expect("open")
+        .expect("paired");
+        let mut link = Link::new(session, store);
+        link.pump = handle;
         link.access = Access::with_timeout(TimeDelta::seconds(1));
         (fake, link)
     }
@@ -578,6 +614,9 @@ impl Transport for FakeVault {
         Ok(taken)
     }
 
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+        vettid_device::transport::collect_at_call(self.collect(base, wait, max)).await
+    }
     async fn collect(&self, _base: &str, wait_secs: u64, _max: u32) -> Result<Vec<Message>, RelayError> {
         // A relay that really stalls: the wait yields, as a network call's
         // does.
@@ -585,16 +624,27 @@ impl Transport for FakeVault {
         if let Some(d) = stall {
             tokio::time::sleep(d).await;
         }
-        let mut s = self.lock();
-        if s.clock_skew {
-            return Err(RelayError::ClockSkew { server_date: Some(0) });
+        let (long_poll, landed) = {
+            let mut s = self.lock();
+            if s.clock_skew {
+                return Err(RelayError::ClockSkew { server_date: Some(0) });
+            }
+            if s.offline {
+                return Err(RelayError::Connect);
+            }
+            s.collects += 1;
+            s.waits.push(wait_secs);
+            (s.long_poll, s.landed.clone())
+        };
+        if long_poll {
+            let n = landed.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.lock().mailbox.is_empty() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(wait_secs), n).await;
+            }
         }
-        if s.offline {
-            return Err(RelayError::Connect);
-        }
-        s.collects += 1;
-        s.waits.push(wait_secs);
-        Ok(std::mem::take(&mut s.mailbox))
+        Ok(std::mem::take(&mut self.lock().mailbox))
     }
 
     async fn ack(&self, _base: &str, _msg_id: &str) -> Result<(), RelayError> {

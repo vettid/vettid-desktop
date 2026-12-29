@@ -348,13 +348,13 @@ pub struct Session<T: Transport, C: Clock> {
 /// How many sent requests [`Session`] tracks.
 const TRACKED_KEEP: usize = 16;
 
-/// A request this session sent: whether the relay took its envelope (a
+/// A request this session sent: when the relay took its envelope (a
 /// deposit answered `ok`, not a "possibly delivered"), and whether a
-/// collect got through after that.
+/// collect that started after that got through.
 struct Tracked {
     id: String,
     payload: Vec<u8>,
-    deposited: bool,
+    deposited_at: Option<tokio::time::Instant>,
     collected_after: bool,
 }
 
@@ -624,7 +624,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     pub fn last_request_reached(&self) -> bool {
         let Some(id) = &self.last_request else { return false };
-        self.tracked.iter().any(|t| t.id == *id && t.deposited && t.collected_after)
+        self.tracked.iter().any(|t| t.id == *id && t.deposited_at.is_some() && t.collected_after)
     }
 
     fn own_pk(&self) -> VerifyingKey {
@@ -781,7 +781,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             // Queued last: its envelope is the outbox's last entry.
             if let Some(entry) = self.state.outbox.last() {
                 self.tracked.retain(|t| t.id != id);
-                self.tracked.push(Tracked { id: id.clone(), payload: entry.payload.clone(), deposited: false, collected_after: false });
+                self.tracked.push(Tracked { id: id.clone(), payload: entry.payload.clone(), deposited_at: None, collected_after: false });
                 if self.tracked.len() > TRACKED_KEEP {
                     self.tracked.remove(0);
                 }
@@ -827,7 +827,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // wait is cut off during it keeps it under its id.
         self.last_request = Some(id.clone());
         self.tracked.retain(|t| t.id != id);
-        self.tracked.push(Tracked { id: id.clone(), payload: env.clone(), deposited: false, collected_after: false });
+        self.tracked.push(Tracked { id: id.clone(), payload: env.clone(), deposited_at: None, collected_after: false });
         if self.tracked.len() > TRACKED_KEEP {
             self.tracked.remove(0);
         }
@@ -838,7 +838,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         match &sent {
             Ok(_) => {
                 if let Some(t) = self.tracked.iter_mut().find(|t| t.id == id) {
-                    t.deposited = true;
+                    t.deposited_at = Some(tokio::time::Instant::now());
                 }
             }
             // Certainly not taken: nothing to retry.
@@ -1086,7 +1086,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             let taken = match sent {
                 Ok(_) => {
                     if let Some(t) = self.tracked.iter_mut().find(|t| t.payload == e.payload) {
-                        t.deposited = true;
+                        t.deposited_at = Some(tokio::time::Instant::now());
                     }
                     true
                 }
@@ -1193,9 +1193,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         let started = tokio::time::Instant::now();
         let wait = if self.probe_next { 0 } else { wait_secs };
-        let collected = self.transport.collect(&self.state.relay_url, wait, POLL_MAX).await;
+        let collected = self.transport.collect_since(&self.state.relay_url, wait, POLL_MAX).await;
         self.note_clock(collected.as_ref().err());
-        let msgs = match collected {
+        let (msgs, since) = match collected {
             Ok(m) => m,
             Err(e) => {
                 self.probe_next = true;
@@ -1232,10 +1232,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
             self.collect_backoff = COLLECT_BACKOFF;
         }
         self.probe_next = false;
-        // What the relay took before this collect was sent is now known to
-        // have reached it, with a collect after (`last_request_reached`).
-        for t in self.tracked.iter_mut().filter(|t| t.deposited) {
-            t.collected_after = true;
+        // What the relay took before the collect behind this answer
+        // started is now known to have reached it, with a collect after
+        // (`last_request_reached`). Not what it took later: an answer
+        // made from an earlier collect (`Transport::collect_since`) proves
+        // nothing about it.
+        for t in self.tracked.iter_mut() {
+            if t.deposited_at.is_some_and(|d| since.is_some_and(|s| s >= d)) {
+                t.collected_after = true;
+            }
         }
         if self.hold_releasable {
             self.hold_until = None;

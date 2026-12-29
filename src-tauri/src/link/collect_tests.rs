@@ -473,3 +473,158 @@ fn publish_if_doesnt_overwrite_a_newer_snapshot() {
     assert!(!shared.read().active_at(t));
     assert_eq!(shared.read().seq, 4);
 }
+
+// ---------------------------------------------------------------------------
+// DD5 (DC2): collecting through one task (`Pumped`), the long-poll parked
+// without the link's lock.
+// ---------------------------------------------------------------------------
+
+async fn pumped_live(dir: &std::path::Path) -> (FakeVault, Link<Pumped<FakeVault>, SystemClock>) {
+    let (vault, mut link) = FakeVault::pumped(dir);
+    vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+    link.read_status().await.unwrap();
+    assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
+    (vault, link)
+}
+
+/// A request waiting under the lock gets its answer as soon as it lands,
+/// though the answer comes through the collecting task: not after the
+/// background long-poll's 25 s.
+#[tokio::test(start_paused = true)]
+async fn a_request_through_the_pump_is_answered_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok); // the background long-poll parked
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let t0 = tokio::time::Instant::now();
+    link.read_status().await.unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
+}
+
+/// VAULT-LOCK-PLAN §3.1 through the pump: an unanswered status (a vault
+/// locked without a notice) counts as reached only through a collect that
+/// started after its deposit: the request's own demand, since the parked
+/// background long-poll started before it.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_request_through_the_pump_is_reached_by_its_own_collect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    let pump = link.pump.clone().unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    vault.lock_silently();
+    let before = pump.requests();
+    assert!(link.read_status().await.is_err());
+    assert!(pump.requests() > before, "the request collected for itself");
+    assert!(!link.session.relay_failed());
+    assert!(link.session.last_request_reached(), "its own collect started after the deposit and got through");
+}
+
+/// The loop hands on a message as soon as the collecting task has it: not
+/// at its next 5 s round.
+#[tokio::test(start_paused = true)]
+async fn the_collect_loop_delivers_what_the_pump_queued_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let got = Arc::new(std::sync::Mutex::new(Vec::<(tokio::time::Instant, InboundBatch)>::new()));
+    let task = {
+        let (slot, got) = (slot.clone(), got.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |b, _| {
+                if !b.messages.is_empty() {
+                    got.lock().unwrap().push((tokio::time::Instant::now(), b))
+                }
+            })
+            .await
+        })
+    };
+    // Two rounds: the background long-poll is parked.
+    tokio::time::sleep(COLLECT_EVERY * 2 + std::time::Duration::from_millis(500)).await;
+    let t0 = tokio::time::Instant::now();
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let g = got.lock().unwrap();
+    assert_eq!(g.len(), 1, "not handed on within 100 ms");
+    assert!(g[0].0 - t0 < std::time::Duration::from_millis(100));
+    drop(g);
+    task.abort();
+}
+
+/// A batch the task queued while a command holds the lock waits for the
+/// lock (it is stored and acked only under it), and is delivered as soon
+/// as the command ends: no round is skipped for it.
+#[tokio::test(start_paused = true)]
+async fn a_queued_batch_waits_for_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let got = Arc::new(std::sync::Mutex::new(Vec::<tokio::time::Instant>::new()));
+    let task = {
+        let (slot, got) = (slot.clone(), got.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |b, _| {
+                if !b.messages.is_empty() {
+                    got.lock().unwrap().push(tokio::time::Instant::now())
+                }
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(COLLECT_EVERY * 2 + std::time::Duration::from_millis(500)).await;
+    let held = slot.lock().await;
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert!(got.lock().unwrap().is_empty(), "delivered without the lock");
+    let freed = tokio::time::Instant::now();
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let g = got.lock().unwrap();
+    assert_eq!(g.len(), 1, "not delivered when the lock was freed");
+    assert!(g[0] - freed < std::time::Duration::from_millis(50));
+    drop(g);
+    task.abort();
+}
+
+/// The background long-poll runs only while the session is live: at rest
+/// one collect per 25 s (today's collect: one per 5 s), none once it ended.
+#[tokio::test(start_paused = true)]
+async fn the_background_collect_follows_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let pump = link.pump.clone().unwrap();
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let task = {
+        let slot = slot.clone();
+        tokio::spawn(async move { collect_loop(&slot, COLLECT_EVERY, |_, _| {}).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let before = pump.requests();
+    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    let at_rest = pump.requests() - before;
+    assert!((11..=13).contains(&at_rest), "{at_rest} collects in 5 minutes");
+    // The session ends (the vault says so at the next status read).
+    vault.set_session(None);
+    slot.lock().await.as_mut().unwrap().read_status().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let ended = pump.requests();
+    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    assert_eq!(pump.requests(), ended, "collected without a session");
+    let _ = vault.collects();
+    task.abort();
+}
+
+/// After a sleep, the parked collect is dropped and a new one starts.
+#[tokio::test(start_paused = true)]
+async fn a_resume_restarts_the_collect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_vault, mut link) = pumped_live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    let pump = link.pump.clone().unwrap();
+    let before = (pump.restarts(), pump.requests());
+    link.resumed();
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(pump.restarts(), before.0 + 1);
+    assert!(pump.requests() > before.1, "no new collect after the resume");
+}
