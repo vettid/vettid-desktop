@@ -257,6 +257,18 @@ fn stored_state_round_trips() {
     let back = DeviceState::from_json(json.as_bytes()).unwrap();
     assert_eq!(back.to_json().as_str(), json.as_str());
     assert!(back.outbox[0].maybe_stored, "kept across a restart");
+    let mut not = state.clone();
+    not.outbox[0].maybe_stored = false;
+    let json_not = not.to_json();
+    assert!(!DeviceState::from_json(json_not.as_bytes()).unwrap().outbox[0].maybe_stored, "false is kept too");
+    // An entry stored by an earlier build, without the field: it may have
+    // been stored, since nothing says it wasn't.
+    let before = json_not.replace(r#","maybe_stored":false"#, "");
+    assert_ne!(before, json_not.as_str());
+    assert!(DeviceState::from_json(before.as_bytes()).unwrap().outbox[0].maybe_stored);
+    // Not a bool: refused as corrupt, not read as either.
+    let bad = json_not.replace(r#""maybe_stored":false"#, r#""maybe_stored":"no""#);
+    assert_eq!(DeviceState::from_json(bad.as_bytes()).unwrap_err(), StoreError::Corrupt);
     assert_eq!(Epoch::restore(back.epoch).id(), epoch.id());
     assert_eq!(DeviceState::from_json(b"{}").unwrap_err(), StoreError::Corrupt);
 }
