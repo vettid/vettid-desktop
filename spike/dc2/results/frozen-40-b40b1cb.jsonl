@@ -1,0 +1,9 @@
+{"tag":"frozen-0","frozen":{"frozen":10},"deposit_ms":184.4,"deposit":"ok","lat_ms":60203.5}
+{"tag":"frozen-1","frozen":{"frozen":19},"deposit_ms":189.1,"deposit":"ok","lat_ms":60207.4}
+{"tag":"frozen-2","frozen":{"frozen":19},"deposit_ms":187.1,"deposit":"ok","lat_ms":60215.5}
+{"tag":"frozen-3","frozen":{"frozen":19},"deposit_ms":296.3,"deposit":"ok","lat_ms":60310.0}
+{"tag":"frozen-4","frozen":{"frozen":19},"deposit_ms":187.8,"deposit":"ok","lat_ms":60200.6}
+{"tag":"frozen-5","frozen":{"frozen":19},"deposit_ms":185.3,"deposit":"ok","lat_ms":60202.5}
+{"tag":"frozen-6","frozen":{"frozen":19},"deposit_ms":186.6,"deposit":"ok","lat_ms":60201.3}
+{"tag":"frozen-7","frozen":{"frozen":19},"deposit_ms":179.4,"deposit":"ok","lat_ms":60201.2}
+{"summary":"frozen","rounds":8,"deposit_median_ms":187.1,"deposit_max_ms":296.3,"arrival_median_ms":60203.5,"arrival_max_ms":60310.0}

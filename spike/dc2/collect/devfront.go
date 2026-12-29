@@ -15,8 +15,31 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// The TLS front's open connections, for /dev/freeze.
+var open = struct {
+	sync.Mutex
+	stops []*atomic.Bool
+}{}
+
+// gated stops passing bytes once its flag is set, and never closes: a
+// connection gone dead without a word (the client's TCP stays up).
+type gated struct {
+	net.Conn
+	stop *atomic.Bool
+}
+
+func (g gated) Read(b []byte) (int, error) {
+	n, err := g.Conn.Read(b)
+	for g.stop.Load() {
+		time.Sleep(time.Hour)
+	}
+	return n, err
+}
 
 // devFront plays the part of vettid-vault's dev stack for the desktop's
 // `dev-relay` build (vettid-relay crate, dev.rs): a control port on
@@ -93,8 +116,12 @@ func devFront(ctlAddr string) error {
 					return
 				}
 				defer u.Close()
-				go io.Copy(u, c)
-				io.Copy(c, u)
+				stop := new(atomic.Bool)
+				open.Lock()
+				open.stops = append(open.stops, stop)
+				open.Unlock()
+				go io.Copy(u, gated{c, stop})
+				io.Copy(c, gated{u, stop})
 			}(c)
 		}
 	}()
@@ -115,6 +142,17 @@ func devFront(ctlAddr string) error {
 	})
 	mux.HandleFunc("/dev/trust", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"tls_root_pem": string(rootPEM), "relay_url": "https://relay.vettid.test"})
+	})
+	// Freeze every connection open now; new ones pass.
+	mux.HandleFunc("/dev/freeze", func(w http.ResponseWriter, r *http.Request) {
+		open.Lock()
+		n := len(open.stops)
+		for _, s := range open.stops {
+			s.Store(true)
+		}
+		open.stops = nil
+		open.Unlock()
+		json.NewEncoder(w).Encode(map[string]int{"frozen": n})
 	})
 	emit(map[string]any{"devfront": "ready", "control": "http://" + ctlAddr, "front": front, "delay_ms": delay.Milliseconds(), "edge": *edge})
 	fmt.Println()
