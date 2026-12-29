@@ -427,7 +427,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// ([`DeviceState::load_paired`]: a pending state is removed).
     /// `make_transport` gets this device's relay key.
     pub fn open(store: &mut impl Persist, make_transport: impl FnOnce(SigningKey) -> T, clock: C) -> Result<Option<Self>, SessionError> {
-        let Some(state) = DeviceState::load_paired(store)? else { return Ok(None) };
+        let Some(mut state) = DeviceState::load_paired(store)? else { return Ok(None) };
+        // The head of the stored queue may have been in flight when the
+        // last run ended (killed mid-deposit): it may have been stored.
+        // Only the head: a flush saves after each entry the relay took.
+        if let Some(head) = state.outbox.first_mut() {
+            head.maybe_stored = true;
+        }
         let relay_key = SigningKey::from_bytes(&state.relay_seed);
         let now = clock.now();
         let ring = fit_ring(KeyringState { current: state.epoch.clone(), retired: state.retired.clone() }, now);
@@ -1165,6 +1171,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 changed = true;
                 continue;
             }
+            // Marked in memory while its deposit is in flight: if the flush
+            // is cancelled meanwhile, the entry keeps the mark, and the
+            // next save stores it. Taken back only on a certain "not
+            // stored" below.
+            let was = e.maybe_stored;
+            if let Some(f) = self.state.outbox.first_mut() {
+                f.maybe_stored = true;
+            }
             let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &e.payload).await;
             self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
             let taken = match sent {
@@ -1177,12 +1191,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 Err(d) => {
                     // This entry may have been stored, by an attempt of this
                     // call (a retry) or of an earlier one: it keeps that,
-                    // stored with it, whatever comes next.
-                    if d.possibly_delivered && !e.maybe_stored {
-                        e.maybe_stored = true;
-                        if let Some(f) = self.state.outbox.first_mut() {
-                            f.maybe_stored = true;
-                        }
+                    // stored with it, whatever comes next. Certainly not
+                    // stored by this call: as it was before.
+                    let mark = was || d.possibly_delivered;
+                    e.maybe_stored = mark;
+                    if let Some(f) = self.state.outbox.first_mut() {
+                        f.maybe_stored = mark;
+                    }
+                    if mark != was {
                         changed = true;
                     }
                     match &d.error {
@@ -1227,7 +1243,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
             } else if let Some(init) = &e.re {
                 self.state.seen_inner.insert(init.clone(), now + SEEN_KEEP);
             }
-            changed = true;
+            // Stored after each deposited entry, so that after a kill only
+            // the head of the stored queue can have been in flight (see
+            // `open`). One save for an ordinary single message, as before;
+            // a backlog pays one per entry. If it fails, the flush stops
+            // with the store error: the entry stays taken in memory, and in
+            // the stored queue it is the head, which `open` marks.
+            self.save(store)?;
+            changed = false;
         }
         if changed {
             self.save(store)?;

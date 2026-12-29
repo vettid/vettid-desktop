@@ -2132,3 +2132,96 @@ async fn send_once_says_maybe_sent_and_refused() {
     let reopened = session(&relay, &faults, &mut store, Ticking::new());
     assert!(reopened.is_refused(), "stored");
 }
+
+/// Four entries queued while the relay is held off: the first was tried
+/// once and certainly not stored, the rest never tried.
+async fn four_queued() -> (Arc<Mutex<Relay>>, Arc<Mutex<Faults>>, Flaky, Session<Mem, Ticking>) {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().temporary = 1;
+    for k in ["test.a", "test.b", "test.c", "test.d"] {
+        s.send(&mut store, k, "{}", false).await.unwrap();
+    }
+    assert_eq!(s.outbox_len(), 4);
+    // Past the outbox's hold.
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    (relay, faults, store, s)
+}
+
+/// The stored queue's kinds, and which are marked as maybe stored.
+fn stored_queue(store: &mut Flaky) -> Vec<(String, bool)> {
+    let state = crate::store::DeviceState::load_paired(store).unwrap().unwrap();
+    state.outbox.iter().map(|e| (e.kind.clone(), e.maybe_stored)).collect()
+}
+
+/// Killed while the third of four entries is in flight: the two the relay
+/// took are gone from the stored queue (each was saved once taken), the
+/// third is its head; reopened, only that head may have been stored.
+#[tokio::test(start_paused = true)]
+async fn killed_mid_flush_only_the_head_is_uncertain() {
+    let (relay, faults, mut store, mut s) = four_queued().await;
+    {
+        let mut f = faults.lock().unwrap();
+        f.hang_at = Some(f.deposits_seen + 2);
+    }
+    let killed = tokio::time::timeout(std::time::Duration::from_secs(5), s.tend(&mut store, None)).await;
+    assert!(killed.is_err(), "still in flight");
+    // The kill: this session is gone without another save.
+    drop(s);
+    let q = stored_queue(&mut store);
+    assert_eq!(q.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["test.c", "test.d"], "the taken ones are gone");
+    assert!(!q[1].1, "an entry behind the head was never in flight");
+    faults.lock().unwrap().hang_at = None;
+    faults.lock().unwrap().revoked = true;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let _ = s.tend(&mut store, None).await;
+    assert!(s.is_refused());
+    assert_eq!(s.take_maybe_sent(), ["test.c"]);
+    assert_eq!(s.take_dropped(), ["test.d"]);
+}
+
+/// A flush cancelled while an entry's deposit is in flight (the link's
+/// op limit, a reset): the entry keeps "may have been stored" in memory,
+/// and a refusal after that reports it so.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_deposit_stays_uncertain() {
+    let (_relay, faults, mut store, mut s) = four_queued().await;
+    {
+        let mut f = faults.lock().unwrap();
+        f.hang_at = Some(f.deposits_seen + 1);
+    }
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), s.tend(&mut store, None)).await;
+    assert!(cancelled.is_err(), "still in flight");
+    assert_eq!(s.outbox_len(), 3, "test.a was taken");
+    faults.lock().unwrap().hang_at = None;
+    faults.lock().unwrap().revoked = true;
+    let _ = s.tend(&mut store, None).await;
+    assert!(s.is_refused());
+    assert_eq!(s.take_maybe_sent(), ["test.b"]);
+    assert_eq!(s.take_dropped(), ["test.c", "test.d"]);
+}
+
+/// The save after a taken entry fails: the flush stops with the store
+/// error, and the entry is never reported as not sent, whether this
+/// session goes on or the app is killed and reopened.
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_after_a_taken_entry_never_reports_it_not_sent() {
+    for killed in [false, true] {
+        let (relay, faults, mut store, mut s) = four_queued().await;
+        store.fail = true;
+        assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))), "killed {killed}");
+        assert_eq!(s.outbox_len(), 3, "test.a was taken; the flush stopped there");
+        store.fail = false;
+        if killed {
+            drop(s);
+            s = session(&relay, &faults, &mut store, Ticking::new());
+        }
+        faults.lock().unwrap().revoked = true;
+        let _ = s.tend(&mut store, None).await;
+        assert!(s.is_refused());
+        let maybe = s.take_maybe_sent();
+        let dropped = s.take_dropped();
+        assert_eq!(dropped, ["test.b", "test.c", "test.d"], "killed {killed}");
+        assert_eq!(maybe, if killed { vec!["test.a".to_string()] } else { Vec::new() }, "killed {killed}");
+    }
+}
