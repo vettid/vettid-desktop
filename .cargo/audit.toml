@@ -32,4 +32,15 @@ ignore = [
     # removed. The scan fails from 2027-01-06 while they are here.
     "RUSTSEC-2026-0705",
     "RUSTSEC-2026-0710",
+    # RUSTSEC-2026-0724 expires 2027-01-14
+    # zbus 5.14.0, Linux only, under tauri-plugin-single-instance and
+    # notify-rust: a message with an unknown header field makes the app stop
+    # reading its D-Bus connection. It takes another program that may send
+    # to the app on the same bus, and costs the second-start hand-over and
+    # notifications until a restart; no data is read or changed (5.5,
+    # availability only). The fix, zbus 5.19.1, was published 2026-12-28;
+    # this repository takes a release only once it is 14 days old
+    # (2027-01-11). Then zbus goes to 5.19.1 and this ignore is removed.
+    # The scan fails from 2027-01-15 while it is here.
+    "RUSTSEC-2026-0724",
 ]
