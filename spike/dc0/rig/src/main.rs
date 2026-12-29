@@ -36,6 +36,8 @@ use libwebrtc::{
 use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
+mod vettid;
+
 /// Made-up test key: the caller's sending direction.
 const TEST_KEY_CALLER_TO_CALLEE: [u8; 32] = [0x11; 32];
 /// Made-up test key: the callee's sending direction.
@@ -222,6 +224,12 @@ fn write_file(p: &Path, v: &Value) {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--vectors") {
+        return vettid::vectors();
+    }
+    if std::env::args().any(|a| a == "--vettid") {
+        return vettid::run().await;
+    }
     let a = args();
     let t0 = Instant::now();
     let events: Events = Arc::default();
