@@ -51,11 +51,6 @@ struct Box_ {
     ack_takes: Duration,
     /// `drop_connections` calls.
     drops: u64,
-    /// The connections epoch: up by one at each drop, and at a deposit
-    /// or an ack with `renew_on_call` (a second attempt that opened new
-    /// connections).
-    epoch: u64,
-    renew_on_call: bool,
 }
 
 #[derive(Clone, Default)]
@@ -115,20 +110,12 @@ impl Transport for LeaseRelay {
         unimplemented!()
     }
     async fn deposit(&self, _: &str, _: &str, _: &Token, _: &[u8]) -> Result<String, DepositError> {
-        let mut b = self.b.lock().unwrap();
-        if b.renew_on_call {
-            b.epoch += 1;
-        }
-        Ok("01JDEPOSITED0000000000000A".into())
+        unimplemented!()
     }
     async fn collect(&self, _: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         let (fault, hang, me, panic, instant, delay) = {
             let mut b = self.b.lock().unwrap();
             b.collects += 1;
-            // A short collect is the only kind a second attempt goes for.
-            if b.renew_on_call && wait == 0 {
-                b.epoch += 1;
-            }
             if b.now_in >= 4 {
                 b.refused += 1;
                 return Err(RelayError::Relay { status: 429, code: "rate_limited".into(), retry_after: Some(1), quota: None });
@@ -189,9 +176,6 @@ impl Transport for LeaseRelay {
         let takes = self.b.lock().unwrap().ack_takes;
         tokio::time::sleep(takes).await;
         let mut b = self.b.lock().unwrap();
-        if b.renew_on_call {
-            b.epoch += 1;
-        }
         b.acks.push(msg_id.to_string());
         b.msgs.retain(|(m, _)| m.msg_id != msg_id);
         Ok(())
@@ -206,12 +190,7 @@ impl Transport for LeaseRelay {
         unimplemented!()
     }
     fn drop_connections(&self) {
-        let mut b = self.b.lock().unwrap();
-        b.drops += 1;
-        b.epoch += 1;
-    }
-    fn connections_epoch(&self) -> u64 {
-        self.b.lock().unwrap().epoch
+        self.b.lock().unwrap().drops += 1;
     }
 }
 
@@ -1110,67 +1089,4 @@ async fn kept_connections_are_dropped_after_a_wake_or_a_cut() {
     settle().await;
     h.restart();
     assert_eq!(r.b.lock().unwrap().drops, 2, "a wake");
-}
-
-/// A deposit whose second attempt opened new connections: the parked
-/// collect, out on the old ones, is dropped and started again at once on
-/// the new ones. No wake: the evidence stays.
-#[tokio::test(start_paused = true)]
-async fn the_parked_collect_follows_new_connections_after_a_deposit() {
-    let (r, p, h) = pumped();
-    live(&p, &h).await;
-    let (before, since) = (r.collects(), h.since());
-    assert!(since.is_some());
-    assert_eq!(r.b.lock().unwrap().now_in, 1, "parked");
-    r.b.lock().unwrap().renew_on_call = true;
-    p.deposit(BASE, "m", &Token::from_received("x".into()), b"x").await.unwrap();
-    settle().await;
-    assert_eq!(r.collects(), before + 1, "started again");
-    assert_eq!(r.b.lock().unwrap().now_in, 1, "the old one dropped");
-    assert_eq!((h.renewed(), h.restarts()), (1, 0));
-    assert_eq!(h.since(), since, "the evidence stays");
-    // The new one collects.
-    r.deposit_now("hello");
-    settle().await;
-    assert!(h.has_queued());
-}
-
-/// The same after an ack (the worker's calls).
-#[tokio::test(start_paused = true)]
-async fn the_parked_collect_follows_new_connections_after_an_ack() {
-    let (r, p, h) = pumped();
-    live(&p, &h).await;
-    let before = r.collects();
-    r.b.lock().unwrap().renew_on_call = true;
-    p.ack(BASE, "01J00000000000000000000001").await.unwrap();
-    settle().await;
-    assert_eq!(r.collects(), before + 1);
-    assert_eq!(h.renewed(), 1);
-}
-
-/// A deposit on the same connections leaves the parked collect alone.
-#[tokio::test(start_paused = true)]
-async fn a_deposit_on_the_same_connections_leaves_the_parked_collect() {
-    let (r, p, h) = pumped();
-    live(&p, &h).await;
-    let before = r.collects();
-    p.deposit(BASE, "m", &Token::from_received("x".into()), b"x").await.unwrap();
-    settle().await;
-    assert_eq!(r.collects(), before);
-    assert_eq!(h.renewed(), 0);
-}
-
-/// The same after a probe (a `wait=0` collect) that opened new
-/// connections: the parked collect started on the old ones goes.
-#[tokio::test(start_paused = true)]
-async fn the_parked_collect_follows_new_connections_after_a_probe() {
-    let (r, p, h) = pumped();
-    live(&p, &h).await;
-    r.b.lock().unwrap().renew_on_call = true;
-    let before = r.collects();
-    let _ = p.collect_since(BASE, 0, 32).await;
-    settle().await;
-    assert_eq!(h.renewed(), 1);
-    assert_eq!(r.collects(), before + 2, "the probe, and the parked collect again");
-    assert_eq!(r.b.lock().unwrap().now_in, 1);
 }

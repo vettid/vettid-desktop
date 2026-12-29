@@ -45,18 +45,11 @@ pub trait Transport {
     /// transport that keeps none.
     fn drop_connections(&self) {}
     /// [`Transport::deposit`], and when the attempt the relay took was
-    /// signed (a retry, or a second attempt on a new connection, signs
-    /// again); `None` when the transport doesn't say.
+    /// signed (a retry signs again); `None` when the transport doesn't
+    /// say.
     fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<(String, Option<Signed>), DepositError>> + Send {
         let f = self.deposit(base, mailbox, token, payload);
         async move { f.await.map(|id| (id, None)) }
-    }
-    /// A number that grows whenever the connections kept for later calls
-    /// are replaced: dropped, or a second attempt opened new ones (a kept
-    /// connection looked dead). A call started under an older number may
-    /// hang on a dead one. Always 0 for a transport that keeps none.
-    fn connections_epoch(&self) -> u64 {
-        0
     }
 }
 
@@ -73,9 +66,6 @@ pub struct Http {
     /// The client for the last relay used, kept with its connections
     /// (one relay at a time: the paired one). See [`Http::client`].
     kept: std::sync::Mutex<Option<(String, std::sync::Arc<RelayClient>)>>,
-    /// The connections epochs of the clients dropped so far (see
-    /// [`Transport::connections_epoch`]).
-    dropped: std::sync::atomic::AtomicU64,
     /// The dev stack's relay instead (development builds only).
     #[cfg(feature = "dev-relay")]
     dev: Option<vettid_relay::dev::DevRelay>,
@@ -93,7 +83,6 @@ impl Http {
         Http {
             key,
             kept: std::sync::Mutex::new(None),
-            dropped: Default::default(),
             #[cfg(feature = "dev-relay")]
             dev: None,
         }
@@ -104,7 +93,7 @@ impl Http {
     /// `vettid_relay::dev`); any other base URL is refused.
     #[cfg(feature = "dev-relay")]
     pub fn dev(key: SigningKey, dev: vettid_relay::dev::DevRelay) -> Self {
-        Http { key, kept: std::sync::Mutex::new(None), dropped: Default::default(), dev: Some(dev) }
+        Http { key, kept: std::sync::Mutex::new(None), dev: Some(dev) }
     }
 
     /// The client for `base`, kept between calls so its connections are
@@ -115,24 +104,20 @@ impl Http {
     /// A certificate the relay changes meanwhile is checked on the next
     /// new connection. The kept client is forgotten by
     /// [`Transport::drop_connections`] (a wake, a failure) and when the
-    /// relay changes.
+    /// relay changes (compared by origin, not by the text of the URL).
+    /// Calls that are used once (a claim, the code's salts, a redeem) go
+    /// out on a client of their own, never on a kept connection.
     fn client(&self, base: &str) -> Result<std::sync::Arc<RelayClient>, RelayError> {
+        let origin = vettid_relay::client::origin(base).ok_or(RelayError::Invalid)?;
         let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((b, c)) = kept.as_ref() {
-            if b == base {
+        if let Some((o, c)) = kept.as_ref() {
+            if *o == origin {
                 return Ok(c.clone());
             }
         }
         let c = std::sync::Arc::new(self.new_client(base)?);
-        if let Some(old) = kept.replace((base.to_string(), c.clone())) {
-            self.forget(old);
-        }
+        *kept = Some((origin, c.clone()));
         Ok(c)
-    }
-
-    /// A kept client goes: its epochs count on.
-    fn forget(&self, (_, c): (String, std::sync::Arc<RelayClient>)) {
-        self.dropped.fetch_add(c.renewals() + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn new_client(&self, base: &str) -> Result<RelayClient, RelayError> {
@@ -162,31 +147,20 @@ impl Transport for Http {
         self.client(base)?.ack(msg_id).await
     }
     async fn get_claim(&self, base: &str, claim_id: &str) -> Result<Vec<u8>, RelayError> {
-        self.client(base)?.get_claim(claim_id).await
+        self.new_client(base)?.get_claim(claim_id).await
     }
     async fn pair_code_salts(&self, base: &str) -> Result<Vec<PairCodeSalt>, RelayError> {
-        self.client(base)?.pair_code_salts().await
+        self.new_client(base)?.pair_code_salts().await
     }
     async fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
-        self.client(base)?.pair_code_redeem(tags).await
+        self.new_client(base)?.pair_code_redeem(tags).await
     }
     fn drop_connections(&self) {
-        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        match kept.take() {
-            Some(old) => self.forget(old),
-            None => {
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
     async fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<(String, Option<Signed>), DepositError> {
         let c = self.client(base).map_err(|error| DepositError { error, possibly_delivered: false })?;
         c.deposit_signed(mailbox, token, payload).await.map(|(id, s)| (id, Some(s)))
-    }
-    fn connections_epoch(&self) -> u64 {
-        // Under the lock: a client that is being replaced counts once.
-        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        self.dropped.load(std::sync::atomic::Ordering::Relaxed) + kept.as_ref().map_or(0, |(_, c)| c.renewals())
     }
 }
 
@@ -210,23 +184,15 @@ mod kept_tests {
         assert!(!std::sync::Arc::ptr_eq(&a2, &h.client(A).unwrap()), "one kept at a time");
     }
 
-    /// The connections epoch only grows: at a drop, kept or not, and when
-    /// the kept client is replaced for another relay.
+    /// One relay by its origin, whatever the URL's text: a trailing `/`,
+    /// the scheme's own port, the host's case.
     #[test]
-    fn the_connections_epoch_grows_when_the_kept_client_goes() {
+    fn one_relay_is_one_client_whatever_its_urls_text() {
         let h = Http::new(SigningKey::from_bytes(&[7; 32]));
-        let e0 = h.connections_epoch();
-        h.client(A).unwrap();
-        assert_eq!(h.connections_epoch(), e0, "a first client changes nothing");
-        h.drop_connections();
-        let e1 = h.connections_epoch();
-        assert!(e1 > e0);
-        h.client(A).unwrap();
-        h.client(B).unwrap();
-        let e2 = h.connections_epoch();
-        assert!(e2 > e1, "another relay");
-        h.drop_connections();
-        h.drop_connections();
-        assert!(h.connections_epoch() > e2 + 1, "each drop");
+        let a = h.client(A).unwrap();
+        for same in ["https://relay.vettid.org/", "https://relay.vettid.org:443", "https://RELAY.vettid.org"] {
+            assert!(std::sync::Arc::ptr_eq(&a, &h.client(same).unwrap()), "{same}");
+        }
+        assert!(!std::sync::Arc::ptr_eq(&a, &h.client("https://relay.vettid.org:8443").unwrap()), "another port");
     }
 }

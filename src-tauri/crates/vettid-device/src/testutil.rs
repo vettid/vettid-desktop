@@ -101,12 +101,9 @@ pub(crate) struct Faults {
     /// Each deposit takes this long (tokio time) before it is answered.
     pub(crate) deposit_takes: Option<std::time::Duration>,
     /// A deposit's answered attempt is signed this long after the call
-    /// (a retry or a second attempt), on `stamp_clock` (else the system
+    /// (a retry), on `stamp_clock` (else the system
     /// clock), and `deposit_signed` says so.
     pub(crate) answer_signed_after: Option<std::time::Duration>,
-    /// `deposit_signed` stores the payload twice (both attempts of a call
-    /// landed) and answers once.
-    pub(crate) lands_twice: bool,
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
@@ -128,13 +125,10 @@ impl Mem {
 
 impl Transport for Mem {
     async fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<(String, Option<vettid_relay::client::Signed>), DepositError> {
-        let (after, clock, twice) = {
+        let (after, clock) = {
             let f = self.faults.lock().unwrap();
-            (f.answer_signed_after, f.stamp_clock.clone(), f.lands_twice)
+            (f.answer_signed_after, f.stamp_clock.clone())
         };
-        if twice {
-            self.deposit(base, mailbox, token, payload).await.map_err(|e| DepositError { possibly_delivered: true, ..e })?;
-        }
         let Some(d) = after else {
             return self.deposit(base, mailbox, token, payload).await.map(|id| (id, None));
         };

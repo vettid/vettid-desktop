@@ -24,8 +24,8 @@ pub const CLOCK_TOLERANCE: TimeDelta = TimeDelta::seconds(2);
 /// A signed relay call: its number, and this computer's wall and
 /// monotonic time when it was signed (the time the relay checks).
 ///
-/// A transport that retries within one call, or sends a second attempt
-/// on a new connection, signs each attempt again. A deposit's stamp takes
+/// A transport that retries within one call signs each attempt again.
+/// A deposit's stamp takes
 /// the time of the attempt the relay took when the transport tells it
 /// ([`Stamp::signed_at`]); otherwise it is the call's start. Then one
 /// step of the wall clock between two attempts only loses the

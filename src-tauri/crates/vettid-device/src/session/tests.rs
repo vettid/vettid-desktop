@@ -1969,8 +1969,8 @@ async fn a_flush_deposit_confirms_the_clock_for_the_next_entry() {
     assert_eq!(s.outbox_len(), 0);
 }
 
-/// A deposit whose answered attempt (a retry, or a second attempt on a
-/// new connection) was signed after a step of the clock: the confirmation
+/// A deposit whose answered attempt (a retry) was signed after a step of
+/// the clock: the confirmation
 /// takes that attempt's stamp, so it holds.
 #[tokio::test(start_paused = true)]
 async fn the_confirmation_takes_the_answered_attempts_stamp() {
@@ -1992,8 +1992,8 @@ async fn the_confirmation_takes_the_answered_attempts_stamp() {
     assert!(s.clock_confirmed(), "the answered attempt signed after the step");
 }
 
-/// A copy that lands twice (both attempts of a call, two `msg_id`s, one
-/// inner `id`, VM §8.2 layer 2) is acted on once, whether the copies come
+/// A copy that lands twice (a retry whose first attempt was stored too:
+/// two `msg_id`s, one inner `id`, VM §8.2 layer 2) is acted on once, whether the copies come
 /// in one batch with another message between them, or in two batches,
 /// before or after that message.
 #[tokio::test]
@@ -2029,23 +2029,4 @@ async fn a_copy_landing_twice_is_acted_on_once() {
         assert_eq!(kinds.iter().filter(|k| **k == "test.event").count(), 1, "order {order}: {kinds:?}");
         assert_eq!(kinds.iter().filter(|k| **k == "test.other").count(), 1, "order {order}");
     }
-}
-
-/// A deposit whose two attempts both landed: the outbox entry counts as
-/// sent once, and the vault gets two copies under two `msg_id`s with one
-/// inner `id`, its dedupe key.
-#[tokio::test]
-async fn a_deposit_that_lands_twice_is_sent_once() {
-    let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
-    faults.lock().unwrap().lands_twice = true;
-    let id = s.send(&mut store, "test.ping", "{}", false).await.unwrap();
-    assert_eq!(s.outbox_len(), 0);
-    assert!(s.take_dropped().is_empty());
-    let a = vault.next().await;
-    let b = vault.next().await;
-    assert_ne!(a.msg_id, b.msg_id);
-    let open = |v: &mut Vault, m: &vettid_relay::client::Message| v.handshake.as_mut().unwrap().1.open(&Envelope::parse(&m.payload).unwrap()).unwrap();
-    let (ia, ib) = (open(&mut vault, &a), open(&mut vault, &b));
-    assert_eq!((ia.id.as_str(), ib.id.as_str()), (id.as_str(), id.as_str()));
 }
