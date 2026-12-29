@@ -237,8 +237,8 @@ How it sounds, echo, and macOS are still open.
 
 Recommendation: confirm DD1 as LiveKit's `libwebrtc` crate over our own libwebrtc build (webrtc-sdk at a
 pinned commit, H.264 and ffmpeg off, `/MD`), with patches 0001 and 0002. Not LiveKit's prebuilt, which has
-no signature, `/MT`, and H.264 and ffmpeg in it. Offer the two binding patches upstream to LiveKit, to stop
-carrying them. Before shipping: the session with a person (sound, echo, double talk), the build on a second
+no signature, `/MT`, and H.264 and ffmpeg in it. Whether to offer the two binding patches to LiveKit
+(a public pull request in the project's name) is the owner's decision, with DD1. Before shipping: the session with a person (sound, echo, double talk), the build on a second
 machine, and macOS.
 
 ## macOS (al-vmini)
