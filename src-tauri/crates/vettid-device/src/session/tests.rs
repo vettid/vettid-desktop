@@ -2202,15 +2202,16 @@ async fn a_cancelled_deposit_stays_uncertain() {
 }
 
 /// The save after a taken entry fails: the flush stops with the store
-/// error, and the entry is never reported as not sent, whether this
-/// session goes on or the app is killed and reopened.
+/// error, the step rolls back (the entry is the head again, marked as
+/// maybe stored), and the entry is never reported as not sent, whether
+/// this session goes on or the app is killed and reopened.
 #[tokio::test(start_paused = true)]
 async fn a_failed_save_after_a_taken_entry_never_reports_it_not_sent() {
     for killed in [false, true] {
         let (relay, faults, mut store, mut s) = four_queued().await;
         store.fail = true;
         assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))), "killed {killed}");
-        assert_eq!(s.outbox_len(), 3, "test.a was taken; the flush stopped there");
+        assert_eq!(s.outbox_len(), 4, "the flush stopped at test.a, rolled back");
         store.fail = false;
         if killed {
             drop(s);
@@ -2222,6 +2223,149 @@ async fn a_failed_save_after_a_taken_entry_never_reports_it_not_sent() {
         let maybe = s.take_maybe_sent();
         let dropped = s.take_dropped();
         assert_eq!(dropped, ["test.b", "test.c", "test.d"], "killed {killed}");
-        assert_eq!(maybe, if killed { vec!["test.a".to_string()] } else { Vec::new() }, "killed {killed}");
+        assert_eq!(maybe, ["test.a"], "killed {killed}");
+    }
+}
+
+/// An hs.resp that may have been stored, then refused for good: reported
+/// as "may have been sent", and its rekey keeps waiting (the vault may be
+/// finishing it), its hs.init handled.
+#[tokio::test(start_paused = true)]
+async fn a_resp_that_may_have_been_stored_keeps_its_rekey() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    faults.lock().unwrap().cut = 1;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!((s.outbox_len(), s.awaiting.len()), (1, 1), "cut off, kept");
+    let init_id = s.state.outbox[0].re.clone().expect("tagged with its hs.init");
+    assert!(!s.state.seen_inner.contains_key(&init_id));
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    {
+        let mut f = faults.lock().unwrap();
+        f.deposit = Some(f.deposits_seen);
+    }
+    let _ = s.tend(&mut store, None).await;
+    assert_eq!(s.outbox_len(), 0);
+    assert_eq!(s.take_maybe_sent(), ["hs.resp"]);
+    assert!(s.take_dropped().is_empty());
+    assert_eq!(s.awaiting.len(), 1, "still waiting for its hs.fin");
+    assert!(s.state.seen_inner.contains_key(&init_id), "its hs.init handled");
+}
+
+/// A save that fails never makes a report come twice: withdrawn, refused
+/// in a flush, expired, unlinked in a batch. Each rolls back, reports
+/// nothing, and reports once when storing works again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_reports_nothing_twice() {
+    // Withdrawn.
+    let (_relay, faults, mut store, mut s) = four_queued().await;
+    store.fail = true;
+    assert!(matches!(s.withdraw_held(&mut store, "test.b"), Err(SessionError::Store(_))));
+    assert_eq!((s.outbox_len(), s.take_dropped().len()), (4, 0), "rolled back");
+    store.fail = false;
+    assert_eq!(s.withdraw_held(&mut store, "test.b").unwrap(), 1);
+    assert_eq!(s.take_dropped(), ["test.b"]);
+
+    // Refused in a flush.
+    faults.lock().unwrap().revoked = true;
+    store.fail = true;
+    assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))));
+    assert!(!s.is_refused(), "rolled back");
+    assert_eq!((s.outbox_len(), s.take_dropped().len(), s.take_maybe_sent().len()), (3, 0, 0));
+    store.fail = false;
+    let _ = s.tend(&mut store, None).await;
+    assert!(s.is_refused());
+    // test.a's deposit was in flight at the refusal: certainly not stored.
+    assert_eq!(s.take_dropped(), ["test.a", "test.c", "test.d"]);
+    assert!(s.take_maybe_sent().is_empty());
+
+    // Expired (older than OUTBOX_MAX_AGE).
+    let (_relay, _faults, mut store, mut s) = four_queued().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    s.clock.ticks.fetch_add(OUTBOX_MAX_AGE.num_seconds() + 60, std::sync::atomic::Ordering::SeqCst);
+    store.fail = true;
+    assert!(matches!(s.tend(&mut store, None).await, Err(SessionError::Store(_))));
+    assert_eq!((s.outbox_len(), s.take_dropped().len()), (4, 0), "rolled back");
+    store.fail = false;
+    let _ = s.tend(&mut store, None).await;
+    assert_eq!(s.take_dropped(), ["test.a", "test.b", "test.c", "test.d"]);
+
+    // Unlinked in a batch, with an entry that may have been stored.
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().cut = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(faults.lock().unwrap().cut, 0, "deposited, and cut off");
+    // From here every deposit fails before it is sent.
+    faults.lock().unwrap().temporary = 100;
+    vault_deposit(&mut vault, event("device.unlinked", "{}"), None).await;
+    store.fail = true;
+    assert!(matches!(s.poll(&mut store).await, Err(SessionError::Store(_))));
+    assert!(!s.is_refused());
+    assert!(s.take_maybe_sent().is_empty(), "rolled back");
+    store.fail = false;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.is_refused());
+    assert_eq!(s.take_maybe_sent(), ["test.ping"], "once");
+}
+
+/// A request from memory refused (`token_revoked`) while the outbox is
+/// held: the device is refused, and what waits there is reported.
+#[tokio::test(start_paused = true)]
+async fn a_refused_request_from_memory_reports_the_outbox() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held");
+    faults.lock().unwrap().revoked = true;
+    assert_eq!(s.send(&mut store, "message.send", "{}", true).await.unwrap_err(), SessionError::Refused);
+    assert!(s.is_refused());
+    assert_eq!(s.outbox_len(), 0);
+    assert_eq!(s.take_dropped(), ["test.ping"]);
+}
+
+/// `send_once` refused after a retry that may have stored it, and the
+/// refusal can't be stored: the caller still learns it may have been sent.
+#[tokio::test(start_paused = true)]
+async fn send_once_refused_unstored_is_still_maybe_sent() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    {
+        let mut f = faults.lock().unwrap();
+        f.revoked = true;
+        f.revoked_after_retry = true;
+    }
+    let exp = Some(Utc::now() + TimeDelta::minutes(1));
+    // The epoch's seq is stored first: let that save pass, fail the next.
+    let r = {
+        let mut once = FailSecond { inner: &mut store, n: 0 };
+        s.send_once(&mut once, "presence.ping", "{}", exp).await
+    };
+    assert!(matches!(r, Err(SessionError::MaybeSent(_))), "{r:?}");
+    assert!(!s.is_refused());
+    assert!(s.take_maybe_sent().is_empty(), "rolled back: the caller has it");
+}
+
+/// A store whose second save fails.
+struct FailSecond<'a> {
+    inner: &'a mut Flaky,
+    n: u32,
+}
+
+impl Persist for FailSecond<'_> {
+    fn save(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        self.n += 1;
+        if self.n == 2 {
+            return Err(StoreError::Io);
+        }
+        self.inner.save(data)
+    }
+    fn load(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        self.inner.load()
+    }
+    fn clear(&mut self) -> Result<(), StoreError> {
+        self.inner.clear()
     }
 }
