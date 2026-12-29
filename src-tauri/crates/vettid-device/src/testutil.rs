@@ -88,9 +88,10 @@ pub(crate) struct Faults {
     /// Answer the pair-code salt list, or the redeem, with this error.
     pub(crate) salts_error: Option<RelayError>,
     pub(crate) redeem_error: Option<RelayError>,
-    /// Answer every collect as made from a collect that started at this
-    /// instant (`collect_since`), as a pump answering from its queue does.
-    pub(crate) collect_started: Option<tokio::time::Instant>,
+    /// Answer every collect as made from a collect numbered this
+    /// (`collect_since`, [`crate::order`]), as a pump answering from its
+    /// queue does.
+    pub(crate) collect_started: Option<u64>,
     /// Answer every collect with no `since` (a pump's queue after a
     /// failure or a wake: nothing known about the relay now).
     pub(crate) no_since: bool,
@@ -182,7 +183,7 @@ impl Transport for Mem {
     /// relay there is no lease, so an unacked message comes back on the
     /// next collect (and `max` or more unacked messages would hide the
     /// rest).
-    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
         let (started, no_since) = {
             let f = self.faults.lock().unwrap();
             (f.collect_started, f.no_since)

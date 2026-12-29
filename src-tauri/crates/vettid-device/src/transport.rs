@@ -5,7 +5,8 @@
 
 use std::future::Future;
 
-use ed25519_dalek::SigningKey;
+/// The device's relay key, as a transport is made from it.
+pub use ed25519_dalek::SigningKey;
 use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayClient, RelayError};
 use vettid_relay::token::Token;
 use zeroize::Zeroizing;
@@ -19,16 +20,17 @@ pub trait Transport {
     fn deposit(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<String, DepositError>> + Send;
     /// Long-poll this device's mailbox at `base`.
     fn collect(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<Vec<Message>, RelayError>> + Send;
-    /// [`Transport::collect`], with when the relay collect behind the
-    /// answer started: the evidence [`crate::session::Session`] uses that
-    /// a request deposited before then was followed by a collect that got
-    /// through (`Session::last_request_reached`). `None`: no collect is
-    /// known to have got through. A transport that collects at the call
-    /// itself gives the call's start ([`collect_at_call`]); one that
-    /// answers from collects made earlier ([`crate::pump::Pumped`]) gives
-    /// the start of the newest one that succeeded, which can be before
-    /// the call.
-    fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError>> + Send;
+    /// [`Transport::collect`], with the [`crate::order`] number taken when
+    /// the relay collect behind the answer started: the evidence
+    /// [`crate::session::Session`] uses that what came before it (a
+    /// deposit, a failure, a refused clock) was followed by a collect that
+    /// got through (`Session::last_request_reached`). `None`: no collect is
+    /// known to have got through since the last failure or wake. A
+    /// transport that collects at the call itself numbers the call's start
+    /// ([`collect_at_call`]); one that answers from collects made earlier
+    /// ([`crate::pump::Pumped`]) gives the number of the newest one that
+    /// succeeded, which can be before the call.
+    fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<u64>), RelayError>> + Send;
     /// Ack a message of this device's mailbox at `base`.
     fn ack(&self, base: &str, msg_id: &str) -> impl Future<Output = Result<(), RelayError>> + Send;
     /// Fetch (and so spend) a claim at `base`.
@@ -40,9 +42,9 @@ pub trait Transport {
 }
 
 /// [`Transport::collect_since`] for a transport that collects at the call:
-/// the call's start.
-pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, RelayError>>) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
-    let at = tokio::time::Instant::now();
+/// the call's start, numbered (an error gives none).
+pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, RelayError>>) -> Result<(Vec<Message>, Option<u64>), RelayError> {
+    let at = crate::order::next();
     collect.await.map(|m| (m, Some(at)))
 }
 
@@ -98,7 +100,7 @@ impl Transport for Http {
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.client(base)?.collect(wait_secs, max).await
     }
-    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+    async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
         collect_at_call(self.collect(base, wait_secs, max)).await
     }
     async fn ack(&self, base: &str, msg_id: &str) -> Result<(), RelayError> {

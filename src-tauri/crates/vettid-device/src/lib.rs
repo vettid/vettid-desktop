@@ -33,6 +33,7 @@ compile_error!("the dev-relay feature trusts the dev stack's TEST-ONLY TLS root:
 
 pub mod access;
 pub mod display;
+pub mod order;
 pub mod pairing;
 pub mod pump;
 pub mod session;

@@ -146,7 +146,7 @@ async fn only_a_collect_started_after_the_deposit_confirms_a_request_reached() {
     faults.lock().unwrap().long_poll = true;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     // Every collect answers as if made before the request.
-    faults.lock().unwrap().collect_started = Some(tokio::time::Instant::now());
+    faults.lock().unwrap().collect_started = Some(crate::order::next());
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let got = s.request(&mut store, "test.ask", "{}", TimeDelta::seconds(5)).await;
     assert_eq!(got.unwrap_err(), SessionError::TimedOut);
@@ -754,6 +754,55 @@ async fn a_vault_rekey_and_its_early_message() {
     assert!(s.poll(&mut store).await.unwrap().is_empty());
     assert_eq!(vault.device_waiting(), 0);
     assert_eq!(s.keys.snapshot().retired.len(), 1, "no second activation");
+}
+
+/// A message of the new epoch that came before its hs.fin is kept in
+/// memory, unacked, and handled with the batch that brings hs.fin: it
+/// doesn't wait for its lease to come again (here the relay keeps it
+/// leased: it is taken out of the mailbox after the first poll). At most
+/// DEFERRED_KEEP are kept; one past that is left to its lease.
+#[tokio::test]
+async fn early_messages_of_a_new_epoch_wait_in_memory_for_its_fin() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    let fin = vault.finish_rekey().await;
+    let acked = relay.lock().unwrap().log.iter().filter(|l| *l == "desktop ack").count();
+    for n in 0..(DEFERRED_KEEP + 1) {
+        vault.send("test.early", format!(r#"{{"n":{n}}}"#)).await;
+    }
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    assert_eq!(s.deferred.len(), DEFERRED_KEEP, "one past the cap is left to its lease");
+    assert_eq!(relay.lock().unwrap().log.iter().filter(|l| *l == "desktop ack").count(), acked, "none acked");
+    assert_eq!(vault.device_waiting(), DEFERRED_KEEP + 1, "all still at the relay");
+    // Leased elsewhere: gone from the mailbox for now.
+    let mb = vault.device_mailbox();
+    relay.lock().unwrap().mailboxes.get_mut(&mb).unwrap().clear();
+    vault.deposit_raw(&fin).await;
+    let got = s.poll(&mut store).await.unwrap();
+    assert_eq!(got.iter().filter(|e| e.kind == "test.early").count(), DEFERRED_KEEP, "handled with the hs.fin");
+    assert!(s.deferred.is_empty());
+}
+
+/// tend does a poll's own work with no collect: an outbox entry that is
+/// due goes out, and a token near its end gets its refresh request, with
+/// nothing coming in.
+#[tokio::test]
+async fn tend_sends_the_due_outbox_and_the_token_refresh_without_a_collect() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().temporary = 1;
+    let id = s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "held");
+    s.hold_until = None;
+    s.tend(&mut store).await.unwrap();
+    assert_eq!(s.outbox_len(), 0, "sent by tend");
+    assert_eq!(vault_receive(&mut vault).await.id, id);
+
+    s.state.vault_token_exp = Utc::now() + TimeDelta::days(2);
+    s.tend(&mut store).await.unwrap();
+    assert_eq!(vault_receive(&mut vault).await.kind, "relay.token.refresh");
 }
 
 /// A restart between hs.resp and hs.fin: the waiting rekey is stored, and

@@ -628,3 +628,160 @@ async fn a_resume_restarts_the_collect() {
     assert_eq!(pump.restarts(), before.0 + 1);
     assert!(pump.requests() > before.1, "no new collect after the resume");
 }
+
+/// The collect loop over `slot`, handing each batch with messages on with
+/// its time.
+type PumpedSlot = Arc<Mutex<Option<Link<Pumped<FakeVault>, SystemClock>>>>;
+type Times = Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+fn spawn_loop(slot: &PumpedSlot) -> (tokio::task::JoinHandle<()>, Times) {
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (slot, g) = (slot.clone(), got.clone());
+    let task = tokio::spawn(async move {
+        collect_loop(&slot, COLLECT_EVERY, |b, _| {
+            if !b.messages.is_empty() {
+                g.lock().unwrap().push(tokio::time::Instant::now())
+            }
+        })
+        .await
+    });
+    (task, got)
+}
+
+/// A message the vault sends right after the grant is handed on at once:
+/// the long-poll parks as the session becomes live (its snapshot), not at
+/// the loop's next round.
+#[tokio::test(start_paused = true)]
+async fn a_message_right_after_the_grant_is_handed_on_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = FakeVault::pumped(dir.path());
+    link.read_status().await.unwrap();
+    assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let (task, got) = spawn_loop(&slot);
+    tokio::time::sleep(std::time::Duration::from_millis(5300)).await;
+    vault.grant_on_request(("s-2", Utc::now() + TimeDelta::hours(1)));
+    {
+        let mut l = slot.lock().await;
+        let l = l.as_mut().unwrap();
+        l.request_access(|| {}, || false).await.expect("granted");
+        assert!(l.snapshot(Utc::now()).active_at(Utc::now()));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let t0 = tokio::time::Instant::now();
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let g = got.lock().unwrap();
+    assert_eq!(g.len(), 1, "not handed on within 900 ms");
+    assert!(g[0] - t0 < std::time::Duration::from_millis(100), "{:?}", g[0] - t0);
+    drop(g);
+    task.abort();
+}
+
+/// Out of reach for a minute, then back: "reachable" goes false while the
+/// collects fail, and a message after the recovery is handed on at once,
+/// not after a backoff of the loop's.
+#[tokio::test(start_paused = true)]
+async fn after_a_recovery_a_message_is_handed_on_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let pump = link.pump.clone().unwrap();
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let snaps = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = {
+        let (slot, snaps, got) = (slot.clone(), snaps.clone(), got.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |b, s| {
+                snaps.lock().unwrap().push(s.reachable);
+                if !b.messages.is_empty() {
+                    got.lock().unwrap().push(tokio::time::Instant::now())
+                }
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert_eq!(snaps.lock().unwrap().last(), Some(&true));
+    vault.offline(true);
+    // The parked collect ends (its 25 s), and its retries fail.
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert!(pump.failing());
+    assert_eq!(snaps.lock().unwrap().last(), Some(&false), "shown unreachable");
+    vault.offline(false);
+    // The task's next retry, at most its longest backoff later.
+    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+    assert!(!pump.failing());
+    tokio::time::sleep(COLLECT_EVERY * 2).await;
+    assert_eq!(snaps.lock().unwrap().last(), Some(&true), "reachable again");
+    let t0 = tokio::time::Instant::now();
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let g = got.lock().unwrap();
+    assert_eq!(g.len(), 1, "not handed on within 900 ms");
+    assert!(g[0] - t0 < std::time::Duration::from_millis(100), "{:?}", g[0] - t0);
+    drop(g);
+    task.abort();
+}
+
+/// Acks go to the collecting task: a slow ack doesn't hold the round (or
+/// the link's lock) back.
+#[tokio::test(start_paused = true)]
+async fn a_slow_ack_doesnt_hold_the_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    vault.stall_acks(Some(std::time::Duration::from_secs(10)));
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let (task, got) = spawn_loop(&slot);
+    tokio::time::sleep(COLLECT_EVERY * 2 + std::time::Duration::from_millis(500)).await;
+    let t0 = tokio::time::Instant::now();
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert_eq!(got.lock().unwrap().len(), 1, "held back by its ack");
+    assert!(got.lock().unwrap()[0] - t0 < std::time::Duration::from_millis(100));
+    assert!(slot.try_lock().is_ok(), "the lock is free");
+    task.abort();
+}
+
+/// A deposit held while the relay was out of reach goes out from the
+/// loop's rounds once it is back, with nothing coming in and nothing
+/// queued: a round does the engine's work without a collect
+/// (`Link::tend`), and asks the relay once for the evidence that lifts the
+/// hold. One refused for now (503) goes out within a round of its hold's
+/// end (at most 5 min).
+#[tokio::test(start_paused = true)]
+async fn a_held_deposit_goes_out_with_the_relay_silent() {
+    for unreachable in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = pumped_live(dir.path()).await;
+        if unreachable {
+            vault.offline(true);
+        } else {
+            vault.fail_deposits(true);
+        }
+        let Link { session, store, .. } = &mut link;
+        session.send(store, "test.ping", "{}", false).await.unwrap();
+        // Tried again as each hold ends: the hold doubles to its longest
+        // (5 min, at least half of it fixed).
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_secs(301)).await;
+            let _ = session.tend(store).await;
+        }
+        assert_eq!(link.session.outbox_len(), 1, "held");
+        let tried = vault.deposited().len();
+        vault.offline(false);
+        vault.fail_deposits(false);
+        let slot = Arc::new(Mutex::new(Some(link)));
+        let (task, _got) = spawn_loop(&slot);
+        // Out of reach: the task's retry (its backoff, at most 30 s), then
+        // a round. Refused: its hold (at most 5 min), then a round.
+        let within = if unreachable { 36 } else { 306 };
+        if unreachable {
+            // Not by the hold's own end: that is at least 150 s away.
+            assert!(within < 150);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(within)).await;
+        assert!(vault.deposited().len() > tried, "not sent again (out of reach: {unreachable})");
+        task.abort();
+    }
+}

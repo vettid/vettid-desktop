@@ -75,6 +75,7 @@ struct State {
     stall: Option<std::time::Duration>,
     /// Each deposit first waits this long.
     deposit_stall: Option<std::time::Duration>,
+    ack_stall: Option<std::time::Duration>,
     /// Deposits are refused for this computer's clock (`timestamp_stale`).
     clock_skew: bool,
     /// Scripted answers by request type: `Ok(body)` or `Err(code)`.
@@ -278,6 +279,7 @@ impl FakeVault {
             waits: Vec::new(),
             stall: None,
             deposit_stall: None,
+            ack_stall: None,
             clock_skew: false,
             answers: std::collections::HashMap::new(),
             asked_ids: Vec::new(),
@@ -308,23 +310,8 @@ impl FakeVault {
         let (fake, link) = Self::paired(dir);
         fake.lock().long_poll = true;
         let Link { store, .. } = link;
-        let mut store = store;
-        let mut handle = None;
         let t = fake.clone();
-        let h = &mut handle;
-        let session = Session::open(
-            &mut store,
-            move |_| {
-                let p = Pumped::new(t);
-                *h = Some(p.handle());
-                p
-            },
-            SystemClock,
-        )
-        .expect("open")
-        .expect("paired");
-        let mut link = Link::new(session, store);
-        link.pump = handle;
+        let mut link = Link::open_with(store, move |_| t).map_err(|e| e.0).expect("open").expect("paired");
         link.access = Access::with_timeout(TimeDelta::seconds(1));
         (fake, link)
     }
@@ -484,6 +471,11 @@ impl FakeVault {
         self.lock().deposit_stall = d;
     }
 
+    /// Make each ack wait `d` first.
+    pub(crate) fn stall_acks(&self, d: Option<std::time::Duration>) {
+        self.lock().ack_stall = d;
+    }
+
     /// Refuse deposits for this computer's clock.
     pub(crate) fn refuse_clock(&self, on: bool) {
         self.lock().clock_skew = on;
@@ -614,7 +606,7 @@ impl Transport for FakeVault {
         Ok(taken)
     }
 
-    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<tokio::time::Instant>), RelayError> {
+    async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<u64>), RelayError> {
         vettid_device::transport::collect_at_call(self.collect(base, wait, max)).await
     }
     async fn collect(&self, _base: &str, wait_secs: u64, _max: u32) -> Result<Vec<Message>, RelayError> {
@@ -648,6 +640,10 @@ impl Transport for FakeVault {
     }
 
     async fn ack(&self, _base: &str, _msg_id: &str) -> Result<(), RelayError> {
+        let stall = self.lock().ack_stall;
+        if let Some(d) = stall {
+            tokio::time::sleep(d).await;
+        }
         Ok(())
     }
 
