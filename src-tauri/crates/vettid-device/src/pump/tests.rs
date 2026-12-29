@@ -888,10 +888,15 @@ async fn a_long_poll_failing_at_once_with_wait0_working_is_paced() {
     live(&p, &h).await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     r.b.lock().unwrap().faults.extend((0..2000).flat_map(|_| [Some(RelayError::Transport), None]));
-    // The parked collect out now ends within 25 s; the pattern starts then.
+    // The parked collect out now ends within 25 s; the pattern starts
+    // then, so it runs 60 to 85 s here. Each backoff is drawn from half its
+    // step to all of it: at the shortest draws, the failures come at 0, 0.5,
+    // 1.5, 3.5, 7.5, 15.5, 30.5, 45.5, 60.5 and 75.5 s, each with one
+    // `wait=0` that gets through: 20 collects, plus the parked one. Reset by
+    // each `wait=0`, every failure would wait at most 1 s: over 80.
     tokio::time::sleep(Duration::from_secs(85)).await;
     let used = 4000 - r.b.lock().unwrap().faults.len();
-    assert!(used <= 16, "{used} collects in 60 s");
+    assert!(used <= 22, "{used} collects in up to 85 s");
 }
 
 /// The wall clock set back a day during a 5 s hold: the hold isn't
