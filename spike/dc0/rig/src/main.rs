@@ -42,6 +42,9 @@ const TEST_KEY_CALLER_TO_CALLEE: [u8; 32] = [0x11; 32];
 const TEST_KEY_CALLEE_TO_CALLER: [u8; 32] = [0x22; 32];
 /// Made-up test key that matches neither direction.
 const TEST_KEY_WRONG: [u8; 32] = [0x33; 32];
+/// Made-up test keys a key change during the call moves to.
+const TEST_KEY_CALLER_TO_CALLEE_2: [u8; 32] = [0x44; 32];
+const TEST_KEY_CALLEE_TO_CALLER_2: [u8; 32] = [0x55; 32];
 
 /// §10.10: `ratchetSalt`, the frame-key derivation's salt.
 const RATCHET_SALT: &[u8] = b"vettid/vms/2/call-frame";
@@ -77,6 +80,14 @@ struct Args {
     rx_cryptor: bool,
     discard: bool,
     log_webrtc: Option<PathBuf>,
+    /// The send key moves to the second test key at this second.
+    rekey_tx_at: Option<u64>,
+    /// The receive key moves to the peer's second test key at this second.
+    rekey_rx_at: Option<u64>,
+    /// Edit the remote SDP before applying it: Opus maxaveragebitrate.
+    opus_max: Option<u32>,
+    /// Audio sections sent (1 or 2).
+    tracks: u32,
 }
 
 fn args() -> Args {
@@ -90,6 +101,10 @@ fn args() -> Args {
         rx_cryptor: true,
         discard: true,
         log_webrtc: None,
+        rekey_tx_at: None,
+        rekey_rx_at: None,
+        opus_max: None,
+        tracks: 1,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -103,6 +118,10 @@ fn args() -> Args {
             "--rx-key" => a.rx_key = parse_key(&val()),
             "--discard" => a.discard = val() == "true",
             "--log-webrtc" => a.log_webrtc = Some(PathBuf::from(val())),
+            "--rekey-tx-at" => a.rekey_tx_at = Some(val().parse().unwrap()),
+            "--rekey-rx-at" => a.rekey_rx_at = Some(val().parse().unwrap()),
+            "--opus-max" => a.opus_max = Some(val().parse().unwrap()),
+            "--tracks" => a.tracks = val().parse().unwrap(),
             "--no-tx-cryptor" => {
                 a.tx_cryptor = false;
                 i -= 1
@@ -159,6 +178,31 @@ fn tone_share(x: &[i16], hz: f64) -> (f64, f64) {
     (rms, share)
 }
 
+/// Item 4: the remote SDP edited before it is applied. Opus's fmtp gets a
+/// maxaveragebitrate, which caps what this side sends.
+fn edit_remote(sdp: &str, opus_max: Option<u32>) -> (String, Vec<String>) {
+    let Some(max) = opus_max else { return (sdp.to_string(), vec![]) };
+    let pts: Vec<String> = sdp
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=rtpmap:"))
+        .filter(|l| l.to_ascii_lowercase().contains(" opus/48000"))
+        .filter_map(|l| l.split(' ').next().map(str::to_string))
+        .collect();
+    let mut edited = vec![];
+    let out: Vec<String> = sdp
+        .split("\r\n")
+        .map(|l| match l.strip_prefix("a=fmtp:").and_then(|r| r.split_once(' ')) {
+            Some((pt, params)) if pts.iter().any(|p| p == pt) => {
+                let n = format!("a=fmtp:{pt} {params};maxaveragebitrate={max}");
+                edited.push(n.clone());
+                n
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    (out.join("\r\n"), edited)
+}
+
 async fn wait_file(p: &Path) -> Value {
     loop {
         if let Ok(s) = fs::read_to_string(p) {
@@ -187,10 +231,10 @@ async fn main() {
         log::set_max_level(log::LevelFilter::Trace);
     }
     fs::create_dir_all(&a.dir).unwrap();
-    let (role, mine, theirs, my_hz, their_hz) = if a.caller {
-        ("caller", TEST_KEY_CALLER_TO_CALLEE, TEST_KEY_CALLEE_TO_CALLER, 440.0, 660.0)
+    let (role, mine, theirs, mine2, theirs2, my_hz, their_hz) = if a.caller {
+        ("caller", TEST_KEY_CALLER_TO_CALLEE, TEST_KEY_CALLEE_TO_CALLER, TEST_KEY_CALLER_TO_CALLEE_2, TEST_KEY_CALLEE_TO_CALLER_2, 440.0, 660.0)
     } else {
-        ("callee", TEST_KEY_CALLEE_TO_CALLER, TEST_KEY_CALLER_TO_CALLEE, 660.0, 440.0)
+        ("callee", TEST_KEY_CALLEE_TO_CALLER, TEST_KEY_CALLER_TO_CALLEE, TEST_KEY_CALLEE_TO_CALLER_2, TEST_KEY_CALLER_TO_CALLEE_2, 660.0, 440.0)
     };
 
     let factory = PeerConnectionFactory::default();
@@ -228,15 +272,34 @@ async fn main() {
         }
     }
 
-    let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 100);
-    let track = factory.create_audio_track("audio", source.clone());
-    let sender = pc.add_track(MediaStreamTrack::Audio(track), &["s"]).unwrap();
+    // keyRingSize 1: key index 0 only, so a key change replaces index 0.
+    let index1 = kp.set_key("probe".into(), 1, TEST_KEY_WRONG.to_vec());
+    event(&events, t0, json!({"ev": "set_key_index_1", "ok": index1}));
+    for (who, at, key) in [("send", a.rekey_tx_at, mine2), ("receive", a.rekey_rx_at, theirs2)] {
+        if let Some(n) = at {
+            let (kp, ev) = (kp.clone(), events.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(n)).await;
+                let ok = kp.set_key(who.into(), 0, key.to_vec());
+                event(&ev, t0, json!({"ev": "rekey", "who": who, "ok": ok}));
+            });
+        }
+    }
+
+    let mut senders = vec![];
+    let mut sources = vec![];
+    for n in 0..a.tracks {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 100);
+        let track = factory.create_audio_track(&format!("audio{n}"), source.clone());
+        senders.push(pc.add_track(MediaStreamTrack::Audio(track), &["s"]).unwrap());
+        sources.push((source, my_hz * (n + 1) as f64));
+    }
 
     let mut cryptors: Vec<FrameCryptor> = vec![];
-    let on_state = |events: Events| -> Box<dyn FnMut(String, EncryptionState) + Send + Sync> {
+    let on_state = move |events: Events| -> Box<dyn FnMut(String, EncryptionState) + Send + Sync> {
         Box::new(move |who, st| event(&events, t0, json!({"ev": "cryptor", "who": who, "state": format!("{st:?}")})))
     };
-    if a.tx_cryptor {
+    for sender in senders.iter().filter(|_| a.tx_cryptor) {
         let fc = FrameCryptor::new_for_rtp_sender(&factory, "send".into(), EncryptionAlgorithm::AesGcm, kp.clone(), sender.clone());
         fc.on_state_change(Some(on_state(events.clone())));
         fc.set_key_index(0);
@@ -266,9 +329,8 @@ async fn main() {
         pc.on_connection_state_change(Some(Box::new(move |s| event(&ev, t0, json!({"ev": "pc", "state": format!("{s:?}")})))));
     }
 
-    // The tone, 10 ms at a time.
-    {
-        let source = source.clone();
+    // The tones, 10 ms at a time: the second section's an octave up.
+    for (source, my_hz) in sources {
         tokio::spawn(async move {
             let mut n: u64 = 0;
             let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -309,11 +371,19 @@ async fn main() {
         wait_gather(&mut gather_rx).await;
         write_file(&a.dir.join("offer.json"), &json!({"sdp": sdp, "cands": *cands.lock().unwrap()}));
         let ans = wait_file(&a.dir.join("answer.json")).await;
-        pc.set_remote_description(SessionDescription::parse(ans["sdp"].as_str().unwrap(), SdpType::Answer).unwrap()).await.unwrap();
+        let (sdp, edited) = edit_remote(ans["sdp"].as_str().unwrap(), a.opus_max);
+        if !edited.is_empty() {
+            event(&events, t0, json!({"ev": "remote_sdp_edited", "lines": edited}));
+        }
+        pc.set_remote_description(SessionDescription::parse(&sdp, SdpType::Answer).unwrap()).await.unwrap();
         add_cands(pc.clone(), ans).await;
     } else {
         let off = wait_file(&a.dir.join("offer.json")).await;
-        pc.set_remote_description(SessionDescription::parse(off["sdp"].as_str().unwrap(), SdpType::Offer).unwrap()).await.unwrap();
+        let (sdp, edited) = edit_remote(off["sdp"].as_str().unwrap(), a.opus_max);
+        if !edited.is_empty() {
+            event(&events, t0, json!({"ev": "remote_sdp_edited", "lines": edited}));
+        }
+        pc.set_remote_description(SessionDescription::parse(&sdp, SdpType::Offer).unwrap()).await.unwrap();
         add_cands(pc.clone(), off).await;
         let ans = pc.create_answer(AnswerOptions::default()).await.unwrap();
         let sdp = ans.to_string();
@@ -323,35 +393,49 @@ async fn main() {
     }
     event(&events, t0, json!({"ev": "signalled", "role": role}));
 
-    // The received track: its cryptor, then what is played.
-    let heard: Arc<Mutex<BTreeMap<&'static str, f64>>> = Arc::default();
-    let t = tokio::time::timeout(Duration::from_secs(10), track_rx.recv()).await.ok().flatten().expect("no remote track");
-    if a.rx_cryptor {
-        let fc = FrameCryptor::new_for_rtp_receiver(&factory, "receive".into(), EncryptionAlgorithm::AesGcm, kp.clone(), t.receiver.clone());
-        fc.on_state_change(Some(on_state(events.clone())));
-        fc.set_key_index(0);
-        fc.set_enabled(true);
-        cryptors.push(fc);
-    }
-    if let MediaStreamTrack::Audio(at) = t.track.clone() {
-        let heard = heard.clone();
-        let ev = events.clone();
+    // Each received track: its cryptor, then what is played, per second.
+    // Section n carries the peer's tone times n + 1.
+    let heard: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
+    let cryptors = Arc::new(Mutex::new(cryptors));
+    {
+        let (factory, kp, ev, heard, cryptors, rx_cryptor) = (factory.clone(), kp.clone(), events.clone(), heard.clone(), cryptors.clone(), a.rx_cryptor);
         tokio::spawn(async move {
-            let mut s = NativeAudioStream::new(at, RATE as i32, 1);
-            while let Some(f) = s.next().await {
-                let (rms, share) = tone_share(&f.data, their_hz);
-                let mut h = heard.lock().unwrap();
-                *h.entry("frames").or_default() += 1.0;
-                if rms > 300.0 {
-                    *h.entry("loud").or_default() += 1.0;
+            while let Some(t) = track_rx.recv().await {
+                let mid = t.transceiver.mid().unwrap_or_default();
+                if rx_cryptor {
+                    let fc = FrameCryptor::new_for_rtp_receiver(&factory, "receive".into(), EncryptionAlgorithm::AesGcm, kp.clone(), t.receiver.clone());
+                    fc.on_state_change(Some(on_state(ev.clone())));
+                    fc.set_key_index(0);
+                    fc.set_enabled(true);
+                    cryptors.lock().unwrap().push(fc);
                 }
-                if rms > 300.0 && share > 0.5 {
-                    if !h.contains_key("first_tone_s") {
-                        h.insert("first_tone_s", t0.elapsed().as_secs_f64());
-                        event(&ev, t0, json!({"ev": "tone_first"}));
+                let MediaStreamTrack::Audio(at) = t.track.clone() else { continue };
+                let hz = their_hz * (mid.parse::<u32>().unwrap_or(0) + 1) as f64;
+                let (heard, ev) = (heard.clone(), ev.clone());
+                tokio::spawn(async move {
+                    let mut s = NativeAudioStream::new(at, RATE as i32, 1);
+                    let (mut frames, mut loud, mut tone, mut first) = (0u64, 0u64, 0u64, None::<f64>);
+                    let mut by_s: Vec<u64> = vec![];
+                    while let Some(f) = s.next().await {
+                        let (rms, share) = tone_share(&f.data, hz);
+                        frames += 1;
+                        loud += (rms > 300.0) as u64;
+                        if rms > 300.0 && share > 0.5 {
+                            tone += 1;
+                            let sec = t0.elapsed().as_secs() as usize;
+                            if by_s.len() <= sec {
+                                by_s.resize(sec + 1, 0);
+                            }
+                            by_s[sec] += 1;
+                            if first.is_none() {
+                                first = Some(t0.elapsed().as_secs_f64());
+                                event(&ev, t0, json!({"ev": "tone_first", "mid": mid}));
+                            }
+                        }
+                        heard.lock().unwrap().insert(mid.clone(), json!({"frames": frames, "loud": loud, "tone": tone,
+                            "first_tone_s": first, "tone_per_s": by_s, "hz": hz}));
                     }
-                    *h.entry("tone").or_default() += 1.0;
-                }
+                });
             }
         });
     }
@@ -372,7 +456,8 @@ async fn main() {
     let summary = json!({
         "role": role, "tx_key": format!("{:?}", a.tx_key), "rx_key": format!("{:?}", a.rx_key),
         "tx_cryptor": a.tx_cryptor, "rx_cryptor": a.rx_cryptor, "discard": a.discard,
-        "heard": *heard.lock().unwrap(), "stats": stats,
+        "heard": heard.lock().unwrap().get("0").cloned().unwrap_or(json!({})),
+        "heard_by_mid": *heard.lock().unwrap(), "stats": stats,
         "states": events.lock().unwrap().iter().filter(|e| e["ev"] == "cryptor").map(|e| format!("{}:{}", e["who"].as_str().unwrap(), e["state"].as_str().unwrap())).collect::<Vec<_>>(),
     });
     println!("SUMMARY {summary}");
