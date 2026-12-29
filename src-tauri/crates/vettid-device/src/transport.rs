@@ -39,6 +39,11 @@ pub trait Transport {
     fn pair_code_salts(&self, base: &str) -> impl Future<Output = Result<Vec<PairCodeSalt>, RelayError>> + Send;
     /// Redeem a short code at `base` with its tags, once (§6.9.1).
     fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> impl Future<Output = Result<RedeemedClaim, RelayError>> + Send;
+    /// Forget the connections kept for later calls (after a wake from
+    /// sleep or a failure: they may be gone), so the next call opens a
+    /// new one. Calls in flight finish on theirs. Nothing to do for a
+    /// transport that keeps none.
+    fn drop_connections(&self) {}
 }
 
 /// [`Transport::collect_since`] for a transport that collects at the call:
@@ -51,6 +56,9 @@ pub async fn collect_at_call(collect: impl Future<Output = Result<Vec<Message>, 
 /// The real relay, over HTTPS.
 pub struct Http {
     key: SigningKey,
+    /// The client for the last relay used, kept with its connections
+    /// (one relay at a time: the paired one). See [`Http::client`].
+    kept: std::sync::Mutex<Option<(String, std::sync::Arc<RelayClient>)>>,
     /// The dev stack's relay instead (development builds only).
     #[cfg(feature = "dev-relay")]
     dev: Option<vettid_relay::dev::DevRelay>,
@@ -67,6 +75,7 @@ impl Http {
     pub fn new(key: SigningKey) -> Self {
         Http {
             key,
+            kept: std::sync::Mutex::new(None),
             #[cfg(feature = "dev-relay")]
             dev: None,
         }
@@ -77,10 +86,31 @@ impl Http {
     /// `vettid_relay::dev`); any other base URL is refused.
     #[cfg(feature = "dev-relay")]
     pub fn dev(key: SigningKey, dev: vettid_relay::dev::DevRelay) -> Self {
-        Http { key, dev: Some(dev) }
+        Http { key, kept: std::sync::Mutex::new(None), dev: Some(dev) }
     }
 
-    fn client(&self, base: &str) -> Result<RelayClient, RelayError> {
+    /// The client for `base`, kept between calls so its connections are
+    /// reused (HTTP/1.1 keep-alive: a long-poll re-issued, an ack, a
+    /// deposit don't each pay a TCP and TLS handshake). A reused
+    /// connection was verified like a new one, at its handshake, with the
+    /// same TLS configuration: the same roots, and nothing else changes.
+    /// A certificate the relay changes meanwhile is checked on the next
+    /// new connection. The kept client is forgotten by
+    /// [`Transport::drop_connections`] (a wake, a failure) and when the
+    /// relay changes.
+    fn client(&self, base: &str) -> Result<std::sync::Arc<RelayClient>, RelayError> {
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((b, c)) = kept.as_ref() {
+            if b == base {
+                return Ok(c.clone());
+            }
+        }
+        let c = std::sync::Arc::new(self.new_client(base)?);
+        *kept = Some((base.to_string(), c.clone()));
+        Ok(c)
+    }
+
+    fn new_client(&self, base: &str) -> Result<RelayClient, RelayError> {
         #[cfg(feature = "dev-relay")]
         if let Some(d) = &self.dev {
             return RelayClient::new_dev(base, self.key.clone(), d);
@@ -114,5 +144,29 @@ impl Transport for Http {
     }
     async fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         self.client(base)?.pair_code_redeem(tags).await
+    }
+    fn drop_connections(&self) {
+        *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    const A: &str = "https://relay.vettid.org";
+    const B: &str = "https://relay2.vettid.org";
+
+    #[test]
+    fn one_client_is_kept_per_relay_until_dropped() {
+        let h = Http::new(SigningKey::from_bytes(&[7; 32]));
+        let a1 = h.client(A).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a1, &h.client(A).unwrap()), "reused");
+        h.drop_connections();
+        let a2 = h.client(A).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a1, &a2), "a new one after a drop");
+        let b = h.client(B).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a2, &b), "another relay, another client");
+        assert!(!std::sync::Arc::ptr_eq(&a2, &h.client(A).unwrap()), "one kept at a time");
     }
 }
