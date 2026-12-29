@@ -1037,7 +1037,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             let wall_left = (deadline - self.clock.now()).num_seconds();
             let mono_left = i64::try_from(mono.saturating_duration_since(tokio::time::Instant::now()).as_secs()).unwrap_or(i64::MAX);
             let left = wall_left.min(mono_left).clamp(1, POLL_WAIT_SECS) as u64;
-            match self.poll_batch(store, left).await {
+            match self.poll_batch(store, left, Some(mono)).await {
                 Ok(mut got) => {
                     if let Some(i) = got.iter().position(|m| m.response.as_ref().is_some_and(|r| r.re == id)) {
                         let answer = got.remove(i);
@@ -1200,7 +1200,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if !self.held.is_empty() {
             return Ok(std::mem::take(&mut self.held));
         }
-        self.poll_batch(store, POLL_WAIT_SECS as u64).await
+        self.poll_batch(store, POLL_WAIT_SECS as u64, None).await
     }
 
     /// [`Session::poll`] without the long-poll: the relay answers at once
@@ -1210,7 +1210,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if !self.held.is_empty() {
             return Ok(std::mem::take(&mut self.held));
         }
-        self.poll_batch(store, 0).await
+        self.poll_batch(store, 0, None).await
     }
 
     /// The engine's own work of a poll, without a collect: the outbox
@@ -1218,10 +1218,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// refreshed when near its end (`maintain`), stored, and the outbox
     /// again for what that queued. For a caller whose collects come from
     /// elsewhere (the link's collect loop with a [`crate::pump::Pumped`]
-    /// transport, on a round with nothing queued). The clock isn't
-    /// confirmed by it: an entry stamped ahead of it waits.
-    pub async fn tend(&mut self, store: &mut impl Persist) -> Result<(), SessionError> {
+    /// transport, on a round with nothing queued). `since` is what that
+    /// transport's collects prove now (the order number of the last that
+    /// got through since its last failure and wake, or none), taken by the
+    /// same rules as a poll's own collect. Returns what a poll would hand
+    /// on without a batch: the events a request held, then the stored
+    /// inbox events not yet returned.
+    pub async fn tend(&mut self, store: &mut impl Persist, since: Option<u64>) -> Result<Vec<Inner>, SessionError> {
         self.clock_confirmed = false;
+        self.evidence(since);
         match self.flush(store).await {
             Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) => {}
             Err(e) => return Err(e),
@@ -1231,12 +1236,48 @@ impl<T: Transport, C: Clock> Session<T, C> {
             self.save(store)?;
         }
         match self.flush(store).await {
-            Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) => {}
+            Err(e) => return Err(e),
         }
+        let mut out = std::mem::take(&mut self.held);
+        out.append(&mut self.unreturned());
+        Ok(out)
     }
 
-    async fn poll_batch(&mut self, store: &mut impl Persist, wait_secs: u64) -> Result<Vec<Inner>, SessionError> {
+    /// What an answer made from the collect numbered `since` proves
+    /// (`crate::order`): an event counts as answered only through a
+    /// collect that started after it. With no `since`, or one from before
+    /// the last failure this session saw, nothing: the probe stays. The
+    /// clock is confirmed only by a collect after its refusal, the outbox
+    /// hold lifted only by one after the hold, and a request counts as
+    /// followed by a collect only through one after its deposit. Whether
+    /// it is fresh (after the last failure).
+    fn evidence(&mut self, since: Option<u64>) -> bool {
+        let after = |n: Option<u64>| since.is_some_and(|s| n.is_none_or(|n| s > n));
+        let fresh = after(self.fail_n);
+        if fresh && after(self.clock_n) {
+            self.note_clock(None);
+        }
+        if fresh {
+            self.probe_next = false;
+        }
+        for t in self.tracked.iter_mut() {
+            if t.deposited_at.is_some_and(|d| since.is_some_and(|s| s > d)) {
+                t.collected_after = true;
+            }
+        }
+        if self.hold_releasable && fresh && after(self.hold_n) {
+            self.hold_until = None;
+            self.outbox_backoff = OUTBOX_BACKOFF;
+            self.hold_releasable = false;
+        }
+        fresh
+    }
+
+    /// One poll: flush, collect (at most `wait_secs`, and never past
+    /// `deadline`, a waiting request's: a collect still out then is
+    /// dropped, and proves nothing), handle, store, ack, flush.
+    async fn poll_batch(&mut self, store: &mut impl Persist, wait_secs: u64, deadline: Option<tokio::time::Instant>) -> Result<Vec<Inner>, SessionError> {
         // #107 (review M2): an earlier confirmation may be stale (the clock
         // can jump back over a sleep); only this poll's own collect counts,
         // for the flush after it.
@@ -1247,21 +1288,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         let started = tokio::time::Instant::now();
         let wait = if self.probe_next { 0 } else { wait_secs };
-        let collected = self.transport.collect_since(&self.state.relay_url, wait, POLL_MAX).await;
-        // Evidence by order (`crate::order`): an answer counts for an
-        // event only through a collect that started after it. With no
-        // `since` (no collect known to have got through since the last
-        // failure or wake: the queue of a `Pumped` transport), or one from
-        // before the last failure this session saw, it says nothing about
-        // the relay now: the probe stays. Nor about this clock before a
-        // collect after its refusal: it stays refused and unconfirmed.
-        let since = collected.as_ref().ok().and_then(|(_, s)| *s);
-        let after = |n: Option<u64>| since.is_some_and(|s| n.is_none_or(|n| s > n));
-        let fresh = after(self.fail_n);
-        match &collected {
-            Ok(_) if fresh && after(self.clock_n) => self.note_clock(None),
-            Ok(_) => {}
-            Err(e) => self.note_clock(Some(e)),
+        let call = self.transport.collect_since(&self.state.relay_url, wait, POLL_MAX);
+        let collected = match deadline {
+            Some(d) => tokio::time::timeout_at(d, call).await.unwrap_or(Ok((Vec::new(), None))),
+            None => call.await,
+        };
+        if let Err(e) = &collected {
+            self.note_clock(Some(e));
         }
         let (msgs, since) = match collected {
             Ok(m) => m,
@@ -1297,37 +1330,42 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // the relay asked for (`retry_after`) stays.
         // Reset only after a good long-poll: a relay that answers the probe
         // but fails again keeps backing off (review L1).
+        let fresh = self.evidence(since);
         if wait > 0 && fresh {
             self.collect_backoff = COLLECT_BACKOFF;
         }
-        if fresh {
-            self.probe_next = false;
-        }
-        // What the relay took before the collect behind this answer
-        // started is now known to have reached it, with a collect after
-        // (`last_request_reached`). Not what it took later: an answer
-        // made from an earlier collect (`Transport::collect_since`) proves
-        // nothing about it.
-        for t in self.tracked.iter_mut() {
-            if t.deposited_at.is_some_and(|d| since.is_some_and(|s| s > d)) {
-                t.collected_after = true;
-            }
-        }
-        if self.hold_releasable && fresh && after(self.hold_n) {
-            self.hold_until = None;
-            self.outbox_backoff = OUTBOX_BACKOFF;
-            self.hold_releasable = false;
-        }
         let cp = self.checkpoint();
         let mut events = Vec::new();
-        // The batch, then what waited for an hs.fin (the batch may bring
-        // it).
-        let mut msgs = msgs;
-        msgs.append(&mut self.deferred);
-        let mut acks = Vec::with_capacity(msgs.len());
+        let mut acks: Vec<String> = Vec::with_capacity(msgs.len());
+        // The batch in order. What waited for an hs.fin (kept from
+        // earlier batches, then this one's) is handled right after the
+        // message that activates the epoch, in the order it came.
+        let mut kept = std::mem::take(&mut self.deferred);
         for m in &msgs {
+            let epoch = self.keys.current().id();
             if self.handle(m, &mut events) {
-                acks.push(&m.msg_id);
+                acks.push(m.msg_id.clone());
+            }
+            if self.keys.current().id() != epoch {
+                kept.append(&mut self.deferred);
+                for k in std::mem::take(&mut kept) {
+                    if self.handle(&k, &mut events) {
+                        acks.push(k.msg_id);
+                    }
+                }
+            }
+        }
+        // The earlier ones once more (one stamped ahead of this clock may
+        // be due now), still before this batch's.
+        let new = std::mem::take(&mut self.deferred);
+        for k in kept {
+            if self.handle(&k, &mut events) {
+                acks.push(k.msg_id);
+            }
+        }
+        for m in new {
+            if self.deferred.len() < DEFERRED_KEEP && !self.deferred.iter().any(|d| d.msg_id == m.msg_id) {
+                self.deferred.push(m);
             }
         }
         self.maintain();
@@ -1340,7 +1378,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         for id in acks {
             // Best effort: what isn't acked comes again, and is a duplicate.
-            let _ = self.transport.ack(&self.state.relay_url, id).await;
+            let _ = self.transport.ack(&self.state.relay_url, &id).await;
         }
         // Right after a collect the relay took: this clock is confirmed for
         // this flush (#107).

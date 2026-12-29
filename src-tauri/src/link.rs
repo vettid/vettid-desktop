@@ -827,6 +827,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             }
             Err(e) => {
                 log::info!("link: collecting: {}", e);
+                self.reachable = !self.session.relay_failed() && !self.pump_failing();
                 Collected::Failed { retry_after: retry_after_of(&e) }
             }
         };
@@ -844,27 +845,39 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// task: the engine's own work of a poll without a collect
     /// ([`Session::tend`]: the outbox as it comes due, the tokens'
     /// refresh), the gap check, the pump's window (from the snapshot), and
-    /// the inbound queue settled. The relay isn't asked, except when the
-    /// session waits on it ([`Session::awaits_relay`]: failing, or the
-    /// outbox held until a collect gets through) and the task's collects
-    /// get through again: a collect then gives the session its evidence
-    /// (and the person "reachable" again).
+    /// the inbound queue settled, and the events a request held or the
+    /// inbox kept handed on. The task's evidence is taken by order
+    /// ([`PumpHandle::since`]). The relay isn't asked, except when the
+    /// task's collects fail or the session waits on it
+    /// ([`Session::awaits_relay`]): then this round is a collect (during a
+    /// hold, its error, within a second).
     pub async fn tend(&mut self) -> Collected {
         self.check_gap(Utc::now());
         if !self.views_live(Utc::now()) {
             self.inbound.clear();
             return Collected::NoSession;
         }
-        if self.pump_failing() {
-            self.reachable = false;
-        } else if self.session.awaits_relay() {
-            return self.collect().await;
-        } else if self.pump.as_ref().is_some_and(PumpHandle::reached) {
-            // The task's collects get through, and the session's last did.
-            self.reachable = true;
+        // The task's collects fail (the session then learns their error:
+        // a refused clock shows as such), or the session waits on the
+        // relay: a collect, as a queued round makes.
+        // Such a round's failure keeps the loop's own time (it collected
+        // only because nothing else would): the task paces the relay.
+        if self.pump_failing() || self.session.awaits_relay() {
+            return match self.collect().await {
+                Collected::Failed { .. } => Collected::Ok,
+                c => c,
+            };
         }
-        let out = match self.session.tend(&mut self.store).await {
-            Ok(()) => Collected::Ok,
+        let since = self.pump.as_ref().and_then(PumpHandle::since);
+        let out = match self.session.tend(&mut self.store, since).await {
+            Ok(events) => {
+                for m in &events {
+                    let e = self.access.observe(&mut self.session, &mut self.store, m);
+                    self.noted(&e);
+                    self.route(m);
+                }
+                Collected::Ok
+            }
             Err(e) => {
                 log::info!("link: tending: {}", e);
                 Collected::Failed { retry_after: retry_after_of(&e) }
@@ -1817,7 +1830,9 @@ pub async fn collect_loop<T: Transport, C: Clock>(
 ) {
     let mut wait = every;
     let mut failed = false;
-    let mut pump: Option<PumpHandle> = None;
+    // Listened to from the start (only while a session is live: see
+    // `PumpHandle::wait_queued`).
+    let mut pump: Option<PumpHandle> = link.lock().await.as_ref().and_then(|l| l.pump.clone());
     loop {
         if failed {
             tokio::time::sleep(ROUND_PAUSE).await;

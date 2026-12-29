@@ -414,7 +414,7 @@ async fn the_retry_after_a_failure_answers_at_once() {
     let n = w.len();
     assert!(n >= 4, "{w:?}");
     assert_eq!(&w[n - 3..], &[25, 0, 25], "failed, then a retry with no wait, then parked: {w:?}");
-    assert!(h.reached());
+    assert!(h.since().is_some());
 }
 
 /// The parked collect and a probe that fail from one cut count as one
@@ -815,4 +815,159 @@ fn the_backoff_stays_within_its_bounds() {
         assert!(d <= BACKOFF_MAX, "{level}: {d:?}");
         assert!(d >= BACKOFF_FIRST / 2);
     }
+}
+
+// ---- no live session: the waiter's own long-poll, one deadline ----
+
+/// With no live session, a waiter's long-poll cut at once is asked again
+/// (the first retry at once): an answer 100 ms later still reaches it, not
+/// after its whole wait.
+#[tokio::test(start_paused = true)]
+async fn with_no_session_a_cut_long_poll_is_asked_again() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Transport));
+    let r2 = r.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r2.deposit_now("answer");
+    });
+    let t0 = Instant::now();
+    let (got, _) = p.collect_since(BASE, 25, 32).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(Instant::now() - t0 <= Duration::from_millis(200), "{:?}", Instant::now() - t0);
+}
+
+/// An answer near the end of the wait (22.5 s of 25) is still collected:
+/// the waiter's long-poll runs until a second before its deadline.
+#[tokio::test(start_paused = true)]
+async fn with_no_session_an_answer_near_the_end_of_the_wait_is_collected() {
+    let (r, p, _h) = pumped();
+    let r2 = r.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(22_500)).await;
+        r2.deposit_now("late answer");
+    });
+    let (got, _) = p.collect_since(BASE, 25, 32).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(r.collects(), 1, "one long-poll");
+}
+
+/// A refused clock can't be mended by waiting: the waiter gets it at once,
+/// not at the end of its wait.
+#[tokio::test(start_paused = true)]
+async fn a_refused_clock_reaches_the_waiter_at_once() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().faults.extend((0..10).map(|_| Some(RelayError::ClockSkew { server_date: None })));
+    let t0 = Instant::now();
+    let e = p.collect_since(BASE, 25, 32).await.unwrap_err();
+    assert!(matches!(e, RelayError::ClockSkew { .. }));
+    assert!(Instant::now() - t0 < Duration::from_secs(1));
+}
+
+/// A waiter never gets an error from before its call: here the relay
+/// failed before it, and the waiter's own long-poll hangs (nothing
+/// newer).
+#[tokio::test(start_paused = true)]
+async fn an_error_from_before_the_call_isnt_returned() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Transport));
+    assert!(p.collect_since(BASE, 0, 32).await.is_err());
+    r.b.lock().unwrap().hang_next = true;
+    assert!(p.p.lock().failing());
+    let got = p.collect_since(BASE, 6, 32).await;
+    assert!(got.is_ok(), "{got:?}");
+}
+
+// ---- pacing and holds ----
+
+/// A long-poll that fails at once while `wait=0` gets through, forever:
+/// paced (a `wait=0` that got through doesn't reset the level).
+#[tokio::test(start_paused = true)]
+async fn a_long_poll_failing_at_once_with_wait0_working_is_paced() {
+    let (r, p, h) = pumped();
+    live(&p, &h).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    r.b.lock().unwrap().faults.extend((0..2000).flat_map(|_| [Some(RelayError::Transport), None]));
+    // The parked collect out now ends within 25 s; the pattern starts then.
+    tokio::time::sleep(Duration::from_secs(85)).await;
+    let used = 4000 - r.b.lock().unwrap().faults.len();
+    assert!(used <= 16, "{used} collects in 60 s");
+}
+
+/// The wall clock set back a day during a 5 s hold: the hold isn't
+/// stretched (never longer than its timer had left).
+#[tokio::test(start_paused = true)]
+async fn a_clock_set_back_doesnt_stretch_a_hold() {
+    let r = LeaseRelay::default();
+    let shift = Shift::default();
+    let p = Pumped::with_wall(r.clone(), shift.wall());
+    let h = p.handle();
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Relay { status: 503, code: "internal".into(), retry_after: Some(5), quota: None }));
+    h.set_background(true);
+    let _ = p.collect_since(BASE, 0, 32).await;
+    settle().await;
+    let n = r.collects();
+    shift.step(-86_400);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(r.collects() > n, "no collect after the hold");
+}
+
+/// A wake keeps a 429's hold with its error: a call with no wait still
+/// gets the 429, not an empty success.
+#[tokio::test(start_paused = true)]
+async fn a_wake_keeps_the_429_error_with_its_hold() {
+    let (r, p, h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(retry_429(60)));
+    h.set_background(true);
+    let _ = p.collect_since(BASE, 0, 32).await;
+    settle().await;
+    h.restart();
+    assert_eq!(p.collect_since(BASE, 0, 32).await.unwrap_err(), retry_429(60));
+}
+
+/// A `retry_after` past 15 minutes is taken as 15 minutes (a choice).
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_is_capped_at_15_minutes() {
+    let (r, p, h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(retry_429(3600)));
+    h.set_background(true);
+    let _ = p.collect_since(BASE, 0, 32).await;
+    settle().await;
+    let n = r.collects();
+    tokio::time::sleep(Duration::from_secs(15 * 60 - 1)).await;
+    assert_eq!(r.collects(), n, "held");
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(r.collects() > n, "asked again after 15 min");
+}
+
+/// While the live window is off, what a parked collect still brings
+/// isn't offered to the collect loop (it would find no session).
+#[tokio::test(start_paused = true)]
+async fn the_loop_isnt_offered_a_queue_without_a_live_window() {
+    let (r, p, h) = pumped();
+    live(&p, &h).await;
+    h.set_background(false);
+    r.deposit_now("after the end");
+    settle().await;
+    assert!(h.has_queued());
+    assert!(!h.wait_queued(Duration::from_secs(5)).await);
+    h.set_background(true);
+    assert!(h.wait_queued(Duration::from_millis(1)).await, "offered again with the next session");
+}
+
+/// With no live session, a waiter whose long-poll met a short hold asks
+/// again when the hold ends, not at its probe's time.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_asks_again_when_a_hold_ends() {
+    let (r, p, _h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Relay { status: 503, code: "internal".into(), retry_after: Some(3), quota: None }));
+    let r2 = r.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        r2.deposit_now("answer");
+    });
+    let t0 = Instant::now();
+    let (got, _) = p.collect_since(BASE, 25, 32).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(Instant::now() - t0 <= Duration::from_secs(4), "{:?}", Instant::now() - t0);
 }

@@ -796,12 +796,12 @@ async fn tend_sends_the_due_outbox_and_the_token_refresh_without_a_collect() {
     let id = s.send(&mut store, "test.ping", "{}", false).await.unwrap();
     assert_eq!(s.outbox_len(), 1, "held");
     s.hold_until = None;
-    s.tend(&mut store).await.unwrap();
+    s.tend(&mut store, None).await.unwrap();
     assert_eq!(s.outbox_len(), 0, "sent by tend");
     assert_eq!(vault_receive(&mut vault).await.id, id);
 
     s.state.vault_token_exp = Utc::now() + TimeDelta::days(2);
-    s.tend(&mut store).await.unwrap();
+    s.tend(&mut store, None).await.unwrap();
     assert_eq!(vault_receive(&mut vault).await.kind, "relay.token.refresh");
 }
 
@@ -1570,4 +1570,149 @@ async fn a_send_whose_deposit_answer_was_lost_is_retried_under_its_id() {
     let (got, again) = tokio::join!(s.request_again(&mut store, &id, "message.send", body, TimeDelta::seconds(30)), answer);
     assert_eq!(again, id, "the same inner id: the vault acts once");
     assert_eq!(got.unwrap().response.unwrap().re, id);
+}
+
+// ---- evidence by order (`crate::order`) ----
+
+/// The outbox hold after the relay was out of reach lifts only through a
+/// collect started after the hold: not by an answer that proves nothing
+/// (no `since`), nor by one from an older collect.
+#[tokio::test]
+async fn the_outbox_hold_lifts_only_by_a_collect_after_it() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let older = crate::order::next();
+    faults.lock().unwrap().temporary = 1;
+    let id = s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert!(s.awaits_relay(), "held until a collect gets through");
+    faults.lock().unwrap().no_since = true;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "no evidence: still held");
+    faults.lock().unwrap().no_since = false;
+    faults.lock().unwrap().collect_started = Some(older);
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.outbox_len(), 1, "evidence from before the hold: still held");
+    faults.lock().unwrap().collect_started = Some(crate::order::next());
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.outbox_len(), 0, "a collect after the hold lifts it");
+    assert_eq!(vault_receive(&mut vault).await.id, id);
+}
+
+/// A refused clock is cleared only through a collect started after the
+/// refusal.
+#[tokio::test]
+async fn a_refused_clock_clears_only_by_a_collect_after_it() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let older = crate::order::next();
+    {
+        let mut f = faults.lock().unwrap();
+        f.clock_deposits = 1;
+        f.clock_date = Some(Utc::now().timestamp() - 600);
+    }
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert!(s.clock_refused().is_some());
+    faults.lock().unwrap().collect_started = Some(older);
+    s.poll(&mut store).await.unwrap();
+    assert!(s.clock_refused().is_some(), "a collect from before the refusal");
+    faults.lock().unwrap().collect_started = Some(crate::order::next());
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.clock_refused(), None);
+}
+
+/// An answer from a collect older than the last failure doesn't clear the
+/// failure.
+#[tokio::test]
+async fn an_older_success_doesnt_stand_over_a_newer_failure() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let older = crate::order::next();
+    faults.lock().unwrap().collects = 1;
+    assert!(s.poll_now(&mut store).await.is_err());
+    assert!(s.relay_failed());
+    faults.lock().unwrap().collect_started = Some(older);
+    s.poll_now(&mut store).await.unwrap();
+    assert!(s.relay_failed(), "an older collect proves nothing about now");
+    faults.lock().unwrap().collect_started = None;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(!s.relay_failed());
+}
+
+/// In one batch `[m1, hs.fin, m2]`, m1 (of the new epoch, before its
+/// hs.fin) is handled right after the hs.fin, before m2.
+#[tokio::test]
+async fn an_early_message_is_handled_in_order_after_its_fin() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    let fin = vault.finish_rekey().await;
+    vault.send("test.first", "{}".into()).await;
+    vault.deposit_raw(&fin).await;
+    vault.send("test.second", "{}".into()).await;
+    let got = s.poll(&mut store).await.unwrap();
+    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.first", "test.second"]);
+    assert!(s.deferred.is_empty());
+}
+
+/// tend hands on what a poll would without a batch: the events a request
+/// held.
+#[tokio::test(start_paused = true)]
+async fn tend_hands_on_the_events_a_request_held() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let answer = async {
+        let req = vault_receive(&mut vault).await;
+        vault_deposit(&mut vault, event("test.other", "{}"), None).await;
+        let mut r = event("test.ask", "{}");
+        r.response = Some(Response { re: req.id.clone(), status: Status::Ok });
+        vault_deposit(&mut vault, r, None).await;
+    };
+    let (got, ()) = tokio::join!(s.request(&mut store, "test.ask", "{}", TimeDelta::seconds(30)), answer);
+    got.unwrap();
+    let out = s.tend(&mut store, None).await.unwrap();
+    assert_eq!(out.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.other"]);
+}
+
+/// tend takes the collecting task's evidence by the same rules: a refused
+/// clock is cleared by a collect after the refusal, not by an older one.
+#[tokio::test]
+async fn tend_takes_the_evidence_by_order() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let older = crate::order::next();
+    {
+        let mut f = faults.lock().unwrap();
+        f.clock_deposits = 1;
+        f.clock_date = Some(Utc::now().timestamp() - 600);
+    }
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert!(s.clock_refused().is_some());
+    s.tend(&mut store, Some(older)).await.unwrap();
+    assert!(s.clock_refused().is_some(), "older evidence");
+    s.tend(&mut store, None).await.unwrap();
+    assert!(s.clock_refused().is_some(), "no evidence");
+    s.tend(&mut store, Some(crate::order::next())).await.unwrap();
+    assert_eq!(s.clock_refused(), None);
+}
+
+/// A request's wait ends at its deadline: a collect still out then (its
+/// wait rounded up to a whole second) is dropped, not waited for.
+#[tokio::test(start_paused = true)]
+async fn a_request_ends_at_its_deadline_not_at_its_collects() {
+    #[derive(Clone)]
+    struct Frozen(DateTime<Utc>);
+    impl Clock for Frozen {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+    let (relay, _vault, faults, mut store) = paired().await;
+    // A frozen wall clock: the monotonic deadline ends it.
+    let mut s = Session::open(&mut store, mem(&relay, &faults), Frozen(Utc::now())).unwrap().unwrap();
+    faults.lock().unwrap().long_poll = true;
+    let t0 = tokio::time::Instant::now();
+    let got = s.request(&mut store, "test.ask", "{}", TimeDelta::milliseconds(1500)).await;
+    assert!(matches!(got, Err(SessionError::TimedOut)), "{got:?}");
+    assert_eq!(t0.elapsed(), std::time::Duration::from_millis(1500));
 }

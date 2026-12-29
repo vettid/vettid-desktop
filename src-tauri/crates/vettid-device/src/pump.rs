@@ -242,11 +242,12 @@ trait Control {
     fn set_live_until(&self, until: Option<DateTime<Utc>>);
     fn restart(&self);
     fn has_queued(&self) -> bool;
+    fn ready(&self) -> bool;
     fn changed(&self) -> &Notify;
     fn requests(&self) -> u64;
     fn restarts(&self) -> u64;
     fn failing(&self) -> bool;
-    fn reached(&self) -> bool;
+    fn since(&self) -> Option<u64>;
 }
 
 impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
@@ -256,10 +257,15 @@ impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
             st.live_until = until;
             drop(st);
             self.kick.notify_one();
+            self.changed.notify_waiters();
         }
     }
     fn restart(&self) {
         self.wake(false);
+    }
+    fn ready(&self) -> bool {
+        let st = self.lock();
+        !st.queue.is_empty() && st.live((self.wall)())
     }
     fn has_queued(&self) -> bool {
         !self.lock().queue.is_empty()
@@ -276,8 +282,8 @@ impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
     fn failing(&self) -> bool {
         self.lock().failing()
     }
-    fn reached(&self) -> bool {
-        self.lock().since().is_some()
+    fn since(&self) -> Option<u64> {
+        self.lock().since()
     }
 }
 
@@ -307,22 +313,28 @@ impl PumpHandle {
         self.st.failing()
     }
 
-    /// A collect got through since the last failure and the last wake.
-    pub fn reached(&self) -> bool {
-        self.st.reached()
+    /// The order number of the last collect that got through since the
+    /// last failure and the last wake (`crate::order`), or none: what the
+    /// collects prove now, for [`crate::session::Session::tend`].
+    pub fn since(&self) -> Option<u64> {
+        self.st.since()
     }
-    /// Wait until something is queued, at most `limit`; whether it is.
+    /// Wait until something is queued while the live window is on (see
+    /// [`PumpHandle::set_live_until`]), at most `limit`; whether it is.
+    /// What a parked collect brings after the window ends waits for the
+    /// next window, or for its lease: the collect loop doesn't take it
+    /// then.
     pub async fn wait_queued(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         loop {
             let n = self.st.changed().notified();
             tokio::pin!(n);
             n.as_mut().enable();
-            if self.st.has_queued() {
+            if self.st.ready() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, n).await.is_err() {
-                return self.st.has_queued();
+                return self.st.ready();
             }
         }
     }
@@ -472,16 +484,22 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
             f.task.abort();
         }
         st.ok_n = None;
-        st.last_err = None;
         st.level = 0;
-        // What the relay asked for holds on, by the wall clock; a backoff
-        // after a cut doesn't (the connection was gone).
+        // What the relay asked for holds on, with its error: by the wall
+        // clock (time asleep counts), never longer than its timer had left
+        // (a clock set back can't stretch it). A backoff after a cut
+        // doesn't (the connection was gone).
         let wall = (self.wall)();
         match st.relay_hold_wall {
-            Some(h) if h > wall => st.hold_until = Some(now + (h - wall).to_std().unwrap_or_default()),
+            Some(h) if h > wall => {
+                let by_wall = (h - wall).to_std().unwrap_or_default();
+                let by_timer = st.hold_until.map_or(Duration::ZERO, |u| u.saturating_duration_since(now));
+                st.hold_until = Some(now + by_wall.min(by_timer));
+            }
             _ => {
                 st.hold_until = None;
                 st.relay_hold_wall = None;
+                st.last_err = None;
             }
         }
         st.restarts += 1;
@@ -572,7 +590,12 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                         st.level += 1;
                         st.hold_until = Some(now + backoff(st.level));
                     } else {
-                        st.level = 0;
+                        // Only a long-poll that lasted shows the relay well:
+                        // a `wait=0` that got through keeps the level, so a
+                        // long-poll that fails at once again is paced.
+                        if wait > 0 {
+                            st.level = 0;
+                        }
                         st.hold_until = None;
                     }
                 }
@@ -635,12 +658,12 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         }
         let deadline = entry + Duration::from_secs(w);
         let probe_at = deadline - PROBE_LEAD.min(Duration::from_secs(w) / 2);
-        let mut asked = false;
         loop {
             let n = self.changed.notified();
             tokio::pin!(n);
             n.as_mut().enable();
             let mut kick = false;
+            let hold_end;
             {
                 let mut st = self.lock();
                 if st.shut {
@@ -652,17 +675,31 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                     return Ok(got);
                 }
                 let now = Instant::now();
+                // A failure since this call that waiting can't mend (it
+                // can't be retried as it is, or its hold outlasts this
+                // wait): now.
+                if let (Some(e), Some(f)) = (&st.last_err, st.fail_n) {
+                    if f > entry_n && st.failing() && (!e.retryable() || st.hold_until.is_some_and(|h| h >= deadline)) {
+                        return Err(e.clone());
+                    }
+                }
                 // No live session: this waiter's own long-poll is the one
-                // parked collect, ending a second before the probe would
-                // be due (so it is the evidence, and no probe goes out).
-                if !asked && !st.live((self.wall)()) && st.parked.is_none() {
-                    st.demand = Some((entry_n, probe_at.saturating_duration_since(now).as_secs().saturating_sub(1)));
-                    asked = true;
+                // parked collect, for what is left of its wait less a
+                // second (so it ends in time to be the evidence). Asked
+                // again whenever none is parked (one cut, or ended early),
+                // as the hold allows, while a second or more is left.
+                let left = deadline.saturating_duration_since(now).saturating_sub(EARLY).as_secs();
+                if left > 0 && !st.live((self.wall)()) && st.parked.is_none() && st.demand.is_none() && !st.held(now) {
+                    st.demand = Some((entry_n, left));
                     kick = true;
                 }
-                if now >= probe_at && !st.held(now) && st.probe.is_none() && st.ok_n.is_none_or(|o| o < entry_n) {
+                // The probe: only if no collect started after this call
+                // is out or has got through.
+                let parked_after = st.parked.as_ref().is_some_and(|f| f.n > entry_n);
+                if now >= probe_at && !parked_after && !st.held(now) && st.probe.is_none() && st.ok_n.is_none_or(|o| o < entry_n) {
                     self.start(&mut st, base, Kind::Probe, 0);
                 }
+                hold_end = st.hold_until.filter(|h| *h > now);
                 if now >= deadline {
                     // The error only if it came after this call.
                     return match (&st.last_err, st.fail_n) {
@@ -675,6 +712,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 self.kick.notify_one();
             }
             let until = if Instant::now() < probe_at { probe_at } else { deadline };
+            // Also at a hold's end, to ask again.
+            let until = hold_end.map_or(until, |h| h.min(until));
             let _ = tokio::time::timeout_at(until, n).await;
         }
     }

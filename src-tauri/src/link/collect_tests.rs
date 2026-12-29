@@ -761,18 +761,18 @@ async fn a_held_deposit_goes_out_with_the_relay_silent() {
         }
         let Link { session, store, .. } = &mut link;
         session.send(store, "test.ping", "{}", false).await.unwrap();
-        // Tried again as each hold ends: the hold doubles to its longest
-        // (5 min, at least half of it fixed).
-        for _ in 0..8 {
-            tokio::time::sleep(std::time::Duration::from_secs(301)).await;
-            let _ = session.tend(store).await;
-        }
         assert_eq!(link.session.outbox_len(), 1, "held");
+        let slot = Arc::new(Mutex::new(Some(link)));
+        // The loop runs on meanwhile: its rounds try again as each hold
+        // ends, and the hold doubles to its longest (5 min, at least half
+        // of it fixed). Rounds that only met the task's failure keep the
+        // loop's 5 s.
+        let (task, _got) = spawn_loop(&slot);
+        tokio::time::sleep(std::time::Duration::from_secs(8 * 301)).await;
+        assert_eq!(slot.lock().await.as_ref().unwrap().session.outbox_len(), 1, "held");
         let tried = vault.deposited().len();
         vault.offline(false);
         vault.fail_deposits(false);
-        let slot = Arc::new(Mutex::new(Some(link)));
-        let (task, _got) = spawn_loop(&slot);
         // Out of reach: the task's retry (its backoff, at most 30 s), then
         // a round. Refused: its hold (at most 5 min), then a round.
         let within = if unreachable { 36 } else { 306 };
@@ -784,4 +784,110 @@ async fn a_held_deposit_goes_out_with_the_relay_silent() {
         assert!(vault.deposited().len() > tried, "not sent again (out of reach: {unreachable})");
         task.abort();
     }
+}
+
+/// After the session ends, a message the still-parked collect brings
+/// doesn't make the loop spin: it isn't offered while no session is live.
+/// Real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_after_the_end_doesnt_make_the_loop_spin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    vault.set_session(None);
+    link.read_status().await.unwrap();
+    assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let rounds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let task = {
+        let (slot, r) = (slot.clone(), rounds.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |_, _| {
+                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let a = rounds.load(std::sync::atomic::Ordering::SeqCst);
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let n = rounds.load(std::sync::atomic::Ordering::SeqCst) - a;
+    assert!(n <= 2, "{n} rounds in 6 s");
+    task.abort();
+}
+
+/// The loop listens to the collecting task from its start: the first
+/// message is handed on at once, not after the first timed round.
+#[tokio::test(start_paused = true)]
+async fn the_loop_listens_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = pumped_live(dir.path()).await;
+    // The parked collect is out (the snapshot set its window).
+    let _ = link.snapshot(Utc::now());
+    assert_eq!(link.collect().await, Collected::Ok);
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let (task, got) = spawn_loop(&slot);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let t0 = tokio::time::Instant::now();
+    vault.event("message.new", MSG, Utc::now());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let g = got.lock().unwrap();
+    assert_eq!(g.len(), 1, "not handed on before the first round");
+    assert!(g[0] - t0 < std::time::Duration::from_millis(100));
+    drop(g);
+    task.abort();
+}
+
+/// A refused clock met by the collecting task (no deposit going out)
+/// reaches the screen as a refused clock, not as "unreachable" alone.
+#[tokio::test(start_paused = true)]
+async fn a_clock_refused_at_the_parked_collect_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let snaps = Arc::new(std::sync::Mutex::new(Vec::<Snapshot>::new()));
+    let task = {
+        let (slot, snaps) = (slot.clone(), snaps.clone());
+        tokio::spawn(async move { collect_loop(&slot, COLLECT_EVERY, |_, s| snaps.lock().unwrap().push(s)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    vault.refuse_clock(true);
+    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+    let last = snaps.lock().unwrap().last().cloned().unwrap();
+    assert!(last.clock_refused.is_some(), "the clock refusal isn't shown");
+    assert!(!last.reachable);
+    task.abort();
+}
+
+/// A round that fails is followed by a pause, also with something queued:
+/// a batch that can't be stored (the store's folder gone) doesn't make the
+/// loop spin. Real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_round_pauses_the_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, link) = pumped_live(dir.path()).await;
+    let slot = Arc::new(Mutex::new(Some(link)));
+    let rounds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let task = {
+        let (slot, r) = (slot.clone(), rounds.clone());
+        tokio::spawn(async move {
+            collect_loop(&slot, COLLECT_EVERY, |_, _| {
+                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    std::fs::write(dir.path(), b"not a folder").unwrap();
+    let a = rounds.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..20 {
+        vault.event("message.new", MSG, Utc::now());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    let n = rounds.load(std::sync::atomic::Ordering::SeqCst) - a;
+    assert!(n <= 5, "{n} rounds in 3 s");
+    task.abort();
+    let _ = std::fs::remove_file(dir.path());
 }
