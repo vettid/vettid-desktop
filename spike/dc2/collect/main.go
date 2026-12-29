@@ -17,6 +17,8 @@
 //	drop    every connection of the collector cut, a deposit 100 ms later.
 //	switch  the WebSocket comes back while a fallback long-poll is parked;
 //	        a deposit at that moment (±50 ms): cancel vs drain.
+//	devfront  no measurement: plays the dev stack's control port and TLS
+//	        front for the desktop's own collect code (see devfront.go).
 //	r429    against a relay that allows one WebSocket session: the upgrade
 //	        refused 429; long-poll at once; deposits during the backoff; no
 //	        upgrade before retry_after (DT17(f) at the collect level).
@@ -49,6 +51,7 @@ var (
 	delay    = flag.Duration("delay", 0, "one-way delay added by the proxy (both directions)")
 	n        = flag.Int("n", 20, "samples (rounds) per mode")
 	modes    = flag.String("modes", "", "comma-separated modes (default per scenario)")
+	ctl      = flag.String("ctl", "127.0.0.1:18182", "devfront: the control port's address (loopback)")
 
 	outMu sync.Mutex
 )
@@ -187,6 +190,8 @@ func main() {
 		err = switchRace(ctx, pick("cancel,drain"))
 	case "r429":
 		err = r429(ctx)
+	case "devfront":
+		err = devFront(*ctl)
 	default:
 		err = fmt.Errorf("unknown scenario %q", *scenario)
 	}
