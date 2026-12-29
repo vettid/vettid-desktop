@@ -240,7 +240,7 @@ fn stored_state_round_trips() {
         awaiting: Vec::new(),
         seen: [("01JB2Z6V9K3M4N5P6Q7R8S9T0V".to_string(), vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap())].into(),
         seen_inner: Default::default(),
-        outbox: vec![crate::store::OutboxEntry { kind: "test.ping".into(), payload: vec![1, 2, 3], created: vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap(), exp: vettid_vms::envelope::parse_ts("2026-10-01T12:01:00.000Z"), re: Some("01JB2Z6V9K3M4N5P6Q7R8S9T0X".into()) }],
+        outbox: vec![crate::store::OutboxEntry { kind: "test.ping".into(), payload: vec![1, 2, 3], created: vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap(), exp: vettid_vms::envelope::parse_ts("2026-10-01T12:01:00.000Z"), re: Some("01JB2Z6V9K3M4N5P6Q7R8S9T0X".into()), maybe_stored: true }],
         asked: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), vettid_vms::envelope::parse_ts("2026-10-02T12:00:00.000Z").unwrap())].into(),
         asked_kinds: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), "test.ask".to_string())].into(),
         refused: true,
@@ -256,6 +256,7 @@ fn stored_state_round_trips() {
     let json = state.to_json();
     let back = DeviceState::from_json(json.as_bytes()).unwrap();
     assert_eq!(back.to_json().as_str(), json.as_str());
+    assert!(back.outbox[0].maybe_stored, "kept across a restart");
     assert_eq!(Epoch::restore(back.epoch).id(), epoch.id());
     assert_eq!(DeviceState::from_json(b"{}").unwrap_err(), StoreError::Corrupt);
 }

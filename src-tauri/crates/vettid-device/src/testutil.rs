@@ -70,6 +70,9 @@ pub(crate) struct Faults {
     /// ... after an earlier attempt of the same call that may have been
     /// stored (a retry): `possibly_delivered`.
     pub(crate) revoked_after_retry: bool,
+    /// The next this many deposits are cut off after they were sent
+    /// (`Transport`, possibly delivered).
+    pub(crate) cut: u64,
     /// Answer this many deposits 429 quota_exceeded.
     pub(crate) quota: usize,
     /// An empty collect waits its full `wait` (tokio time), as the relay's
@@ -176,6 +179,10 @@ impl Transport for Mem {
             if f.temporary > 0 {
                 f.temporary -= 1;
                 return Err(DepositError { error: RelayError::Connect, possibly_delivered: false });
+            }
+            if f.cut > 0 {
+                f.cut -= 1;
+                return Err(DepositError { error: RelayError::Transport, possibly_delivered: true });
             }
             if f.server_errors > 0 {
                 f.server_errors -= 1;

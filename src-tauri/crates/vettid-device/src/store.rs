@@ -82,6 +82,10 @@ pub struct OutboxEntry {
     /// For an `hs.resp`: the inner id of the `hs.init` it answers, recorded
     /// as handled only once the relay has taken it.
     pub re: Option<String>,
+    /// A deposit of it failed in a way after which it may have been
+    /// stored (`possibly_delivered`): from then on, if it leaves unsent
+    /// it is "may have been sent", never "not sent". Stored with it.
+    pub maybe_stored: bool,
 }
 
 /// What this device knows of its vault.
@@ -420,6 +424,9 @@ impl DeviceState {
                 if let Some(re) = &o.re {
                     b = b.string("re", re);
                 }
+                if o.maybe_stored {
+                    b = b.bool("maybe_stored", true);
+                }
                 b.finish()
             })
             .collect();
@@ -571,7 +578,8 @@ impl DeviceState {
                             None => None,
                         };
                         let re = e.opt_string("re").map_err(c)?;
-                        Ok(OutboxEntry { kind: e.string("kind").map_err(c)?, payload: e.base64("payload", None).map_err(c)?, created: ts(&e, "created")?, exp, re })
+                        let maybe_stored = if e.has("maybe_stored") { e.bool("maybe_stored").map_err(c)? } else { false };
+                        Ok(OutboxEntry { kind: e.string("kind").map_err(c)?, payload: e.base64("payload", None).map_err(c)?, created: ts(&e, "created")?, exp, re, maybe_stored })
                     })
                     .collect::<Result<Vec<_>, StoreError>>()?,
             },

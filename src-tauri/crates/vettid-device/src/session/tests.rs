@@ -2054,3 +2054,81 @@ async fn a_refusal_after_a_retry_that_may_have_stored_is_reported_maybe_sent() {
     assert_eq!(s.take_maybe_sent(), ["test.first"], "may have arrived");
     assert_eq!(s.take_dropped(), ["test.second"], "never tried");
 }
+
+/// A deposit cut off after it was sent may have been stored: its entry
+/// stays queued, and when it later leaves unsent (here refused
+/// `token_revoked`, a refusal that is certain this time), it is "may have
+/// been sent", also after a restart in between.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_may_have_been_stored_stays_so_when_refused_later() {
+    for restart in [false, true] {
+        let (relay, _vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        faults.lock().unwrap().cut = 1;
+        s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+        assert_eq!(s.outbox_len(), 1, "kept for another try");
+        assert!(s.take_maybe_sent().is_empty() && s.take_dropped().is_empty());
+        if restart {
+            s = session(&relay, &faults, &mut store, Ticking::new());
+        }
+        faults.lock().unwrap().revoked = true;
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        let _ = s.tend(&mut store, None).await;
+        assert!(s.is_refused());
+        assert_eq!(s.take_maybe_sent(), ["test.ping"], "restart {restart}");
+        assert!(s.take_dropped().is_empty(), "restart {restart}");
+    }
+}
+
+/// The same when the entry is withdrawn, or the device is unlinked.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_may_have_been_stored_stays_so_when_withdrawn_or_unlinked() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().cut = 1;
+    s.send(&mut store, "test.ask", "{}", true).await.unwrap();
+    assert_eq!(s.withdraw_held(&mut store, "test.ask").unwrap(), 1);
+    assert_eq!(s.take_maybe_sent(), ["test.ask"]);
+    assert!(s.take_dropped().is_empty());
+    // Past the outbox's pause after the cut.
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    faults.lock().unwrap().cut = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(faults.lock().unwrap().cut, 0, "deposited, and cut off");
+    // From here every deposit fails before it is sent.
+    faults.lock().unwrap().temporary = 100;
+    s.send(&mut store, "test.other", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 2);
+    vault_deposit(&mut vault, event("device.unlinked", "{}"), None).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.is_refused());
+    assert_eq!(s.take_maybe_sent(), ["test.ping"]);
+    assert_eq!(s.take_dropped(), ["test.other"], "never sent");
+}
+
+/// `send_once`: a deposit that may have been stored is `MaybeSent`, never
+/// `Ok`; `token_revoked` is `Refused`, and the session is refused and its
+/// outbox reported, as in a flush.
+#[tokio::test(start_paused = true)]
+async fn send_once_says_maybe_sent_and_refused() {
+    let exp = || Some(Utc::now() + TimeDelta::minutes(1));
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().cut = 1;
+    assert_eq!(s.send_once(&mut store, "presence.ping", "{}", exp()).await.unwrap_err(), SessionError::MaybeSent(RelayError::Transport));
+    // A queued entry, then the refusal: after a retry that may have stored it.
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    {
+        let mut f = faults.lock().unwrap();
+        f.revoked = true;
+        f.revoked_after_retry = true;
+    }
+    assert_eq!(s.send_once(&mut store, "presence.ping", "{}", exp()).await.unwrap_err(), SessionError::Refused);
+    assert!(s.is_refused());
+    assert_eq!(s.outbox_len(), 0);
+    assert_eq!(s.take_dropped(), ["test.ping"], "never sent");
+    assert_eq!(s.take_maybe_sent(), ["presence.ping"]);
+    let reopened = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(reopened.is_refused(), "stored");
+}
