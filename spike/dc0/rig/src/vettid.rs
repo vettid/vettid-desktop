@@ -104,6 +104,8 @@ pub fn vectors() {
         ("spec k_dir caller 1/2 1", hex(&direction_key(&k2, 1, &[2, 1], "caller", id)), "157c0c53b1c46a9f90b8497b119546119000c34847440c537ae28cc556d46659"),
         ("spec frame key caller 1/1", hex(&frame_key(&direction_key(&k2, 1, &[1], "caller", id), 16)), "83366919df86b7fc3a43c5c92f8367bd"),
         ("spec frame key callee 1/1", hex(&frame_key(&direction_key(&k2, 1, &[1], "callee", id), 16)), "f48a7399a6eebe7f53324dc50de746f7"),
+        ("spec k_dir caller 2/2 1", hex(&direction_key(&k2, 2, &[2, 1], "caller", id)), "4ac64a47eeb6199469d98039e28131e86927ae28adf6c5a302cffc295d27b542"),
+        ("spec frame key caller 2/2 1", hex(&frame_key(&direction_key(&k2, 2, &[2, 1], "caller", id), 32)), "576b179f1a55bbb44af932f3b613a258229eee91098b046dc35f8ea8fa6d9447"),
     ];
     let mut ok = true;
     for (name, got, want) in checks {
@@ -212,6 +214,8 @@ struct Args {
     peer_rekey_late: u64,
     /// The TURN URL the follower is given, when it differs from this side's (the phone reaches it through adb).
     peer_turn: Option<String>,
+    /// The key provider's `keySize` (item 6): 128 (suite 1) or 256 (suite 2's frame key). Not taken from a hello.
+    key_bits: i32,
 }
 
 fn k_str(k: K) -> String {
@@ -243,6 +247,7 @@ fn args() -> Args {
         peer_bye_at: None,
         peer_rekey_late: 0,
         peer_turn: None,
+        key_bits: 128,
     };
     let v: Vec<String> = std::env::args().skip(1).filter(|s| s != "--vettid").collect();
     let (mut turn_url, mut turn_user, mut turn_pass) = (None, String::new(), String::new());
@@ -276,6 +281,7 @@ fn args() -> Args {
             "--peer-bye-at" => a.peer_bye_at = Some(val().parse().unwrap()),
             "--peer-rekey-late" => a.peer_rekey_late = val().parse().unwrap(),
             "--peer-turn" => a.peer_turn = Some(val()),
+            "--key-bits" => a.key_bits = val().parse().unwrap(),
             o => panic!("unknown argument {o}"),
         }
         i += 2;
@@ -387,8 +393,9 @@ pub async fn run() {
         key_ring_size: 1,
         key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
         discard_frame_when_cryptor_not_ready: true,
-        key_size: 128,
+        key_size: a.key_bits,
     });
+    event(&events, t0, json!({"ev": "key_size", "bits": a.key_bits}));
     let (s, r) = set_keys(&kp, a.caller, 1, a.tx, a.rx);
     event(&events, t0, json!({"ev": "keys", "gen": 1, "send": s, "receive": r}));
     for (k, which) in [(a.tx, "send"), (a.rx, "receive")] {

@@ -1,0 +1,76 @@
+diff --git a/libwebrtc/src/native/peer_connection_factory.rs b/libwebrtc/src/native/peer_connection_factory.rs
+--- a/libwebrtc/src/native/peer_connection_factory.rs
++++ b/libwebrtc/src/native/peer_connection_factory.rs
+@@ -53,7 +53,20 @@
+     }
+ }
+ 
++static LOG_SINK_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Asks for libwebrtc's log through the `log` facade (target `libwebrtc`), before the first
++/// `PeerConnectionFactory`. Without it no sink is installed, and libwebrtc writes nothing anywhere:
++/// its messages, ICE credentials among them at DEBUG, are never built into a string.
++pub fn enable_log_sink() {
++    LOG_SINK_WANTED.store(true, std::sync::atomic::Ordering::SeqCst);
++}
++
+ fn ensure_log_sink() {
++    if !LOG_SINK_WANTED.load(std::sync::atomic::Ordering::SeqCst) {
++        sys_rtc::ffi::silence_log();
++        return;
++    }
+     let mut log_sink = LOG_SINK.lock();
+     if log_sink.is_none() {
+         *log_sink = Some(sys_rtc::ffi::new_log_sink(|msg, severity| {
+diff --git a/libwebrtc/src/peer_connection_factory.rs b/libwebrtc/src/peer_connection_factory.rs
+--- a/libwebrtc/src/peer_connection_factory.rs
++++ b/libwebrtc/src/peer_connection_factory.rs
+@@ -216,6 +216,8 @@
+ 
+ pub mod native {
+     use super::PeerConnectionFactory;
++    /// Patch 0002: libwebrtc's log through the `log` facade only when asked for.
++    pub use crate::imp::peer_connection_factory::enable_log_sink;
+     use crate::{
+         audio_source::native::NativeAudioSource, audio_track::RtcAudioTrack,
+         video_source::native::NativeVideoSource, video_track::RtcVideoTrack,
+diff --git a/webrtc-sys/include/livekit/webrtc.h b/webrtc-sys/include/livekit/webrtc.h
+--- a/webrtc-sys/include/livekit/webrtc.h
++++ b/webrtc-sys/include/livekit/webrtc.h
+@@ -110,6 +110,10 @@
+   rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc_;
+ };
+ 
++// libwebrtc's own logging off (no stderr, no debug output) without a sink:
++// what a program that doesn't ask for the log gets.
++void silence_log();
++
+ std::unique_ptr<LogSink> new_log_sink(
+     rust::Fn<void(rust::String, LoggingSeverity)> fnc);
+ 
+diff --git a/webrtc-sys/src/webrtc.cpp b/webrtc-sys/src/webrtc.cpp
+--- a/webrtc-sys/src/webrtc.cpp
++++ b/webrtc-sys/src/webrtc.cpp
+@@ -163,6 +163,11 @@
+   webrtc::LogMessage::AddLogToStream(this, webrtc::LoggingSeverity::LS_VERBOSE);
+ }
+ 
++void silence_log() {
++  webrtc::LogMessage::SetLogToStderr(false);
++  webrtc::LogMessage::LogToDebug(webrtc::LoggingSeverity::LS_NONE);
++}
++
+ LogSink::~LogSink() {
+   webrtc::LogMessage::RemoveLogToStream(this);
+ }
+diff --git a/webrtc-sys/src/webrtc.rs b/webrtc-sys/src/webrtc.rs
+--- a/webrtc-sys/src/webrtc.rs
++++ b/webrtc-sys/src/webrtc.rs
+@@ -74,6 +74,7 @@
+         fn create_random_uuid() -> String;
+         fn video_encoder_backend_list() -> Vec<VideoEncoderBackend>;
+         fn new_log_sink(fnc: fn(String, LoggingSeverity)) -> UniquePtr<LogSink>;
++        fn silence_log();
+     }
+ }
+ 

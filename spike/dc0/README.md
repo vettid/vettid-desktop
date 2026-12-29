@@ -17,6 +17,15 @@ here is part of the desktop's build, and nothing here is shipped.
   the wrong-key, missing-key and clear-frame cases with the discard flag on
   and off.
 
+- `patches/0002-log-sink-opt-in.patch`: libwebrtc's log only when the program
+  calls `enable_log_sink()`; otherwise nothing, anywhere.
+- `rig --vettid` makes the call as a VettID device does (INTERFACE.md), against
+  a second rig (`vcases.sh`) or the phone (`phone-case.sh`, PHONE-RESULTS.md).
+- `build/` builds libwebrtc from source (`CRT=md` for the dynamic runtime).
+- `videoview/` is item 7: decrypted video drawn by a native view in a Tauri
+  window. Build it with `LK_CUSTOM_WEBRTC` pointing at our `/MD` build.
+- DC0-RESULT.md is the write-up.
+
 **The keys in `rig/src/main.rs` are made-up test keys** (`TEST_KEY_*`, bytes
 of 0x11, 0x22 and 0x33). The rig never handles a real key.
 

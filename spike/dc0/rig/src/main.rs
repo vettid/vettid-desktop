@@ -237,6 +237,11 @@ async fn main() {
         let f = fs::File::create(p).unwrap();
         log::set_logger(Box::leak(Box::new(FileLog(Mutex::new(f))))).unwrap();
         log::set_max_level(log::LevelFilter::Trace);
+        // Patch 0002: without this, no sink is installed and libwebrtc logs nothing.
+        // DC0_NO_SINK=1 keeps the logger but doesn't ask for the sink (item 5, "off").
+        if std::env::var("DC0_NO_SINK").as_deref() != Ok("1") {
+            libwebrtc::peer_connection_factory::native::enable_log_sink();
+        }
     }
     fs::create_dir_all(&a.dir).unwrap();
     let (role, mine, theirs, mine2, theirs2, my_hz, their_hz) = if a.caller {

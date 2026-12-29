@@ -1,0 +1,23 @@
+# DC0 item 7 (DD6 (a)): a video frame drawn in the Tauri window by a native view. Spike only, never shipped.
+[package]
+name = "dc0-videoview"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "=2.6.1", features = [] }
+
+[dependencies]
+tauri = { version = "=2.11.1", features = [] }
+libwebrtc = { path = "../vendor/libwebrtc" }
+ring = "=0.17.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-stream = "0.1"
+serde_json = "1"
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Storage_Xps"] }
+
+[patch.crates-io]
+webrtc-sys = { path = "../vendor/webrtc-sys" }

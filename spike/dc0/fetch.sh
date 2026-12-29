@@ -25,8 +25,11 @@ if [ ! -d win-x64-release ]; then
   rm webrtc.zip
 fi
 
-# Our patch: the two key-provider options the bindings don't pass through.
-if ! patch -p1 -R --dry-run -s -f < ../patches/0001-key-provider-options.patch >/dev/null 2>&1; then
-  patch -p1 -N < ../patches/0001-key-provider-options.patch
-fi
+# Our patches: 0001, the two key-provider options the bindings don't pass through;
+# 0002, libwebrtc's log only when the program asks for it (enable_log_sink).
+for p in 0001-key-provider-options 0002-log-sink-opt-in; do
+  if ! patch -p1 -R --dry-run -s -f < ../patches/$p.patch >/dev/null 2>&1; then
+    patch -p1 -N < ../patches/$p.patch
+  fi
+done
 echo fetched
