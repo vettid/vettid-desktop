@@ -1907,3 +1907,64 @@ async fn a_refusal_ends_the_confirmation_at_once() {
     assert_eq!(s.outbox_len(), 1, "kept: the refusal ended the confirmation");
     assert!(s.take_dropped().is_empty());
 }
+
+/// Codex's sequence: each entry is judged at its own turn. B is 303 s
+/// ahead when the flush starts; A's deposit takes 4 s, so at B's turn it is
+/// 299 s ahead, inside the window: sent, not given up.
+#[tokio::test(start_paused = true)]
+async fn each_entry_is_judged_at_its_own_turn() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    faults.lock().unwrap().temporary = 1;
+    let a = s.send(&mut store, "test.a", "{}", false).await.unwrap();
+    clock.step_to(303);
+    let b = s.send(&mut store, "test.b", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 2, "both held");
+    clock.step_to(0);
+    faults.lock().unwrap().deposit_takes = Some(std::time::Duration::from_secs(4));
+    // A collect after the step confirms the clock and lifts the hold.
+    s.poll(&mut store).await.unwrap();
+    assert!(s.take_dropped().is_empty(), "B given up on the flush's first reading");
+    assert_eq!(s.outbox_len(), 0);
+    assert_eq!(vault_receive(&mut vault).await.id, a);
+    assert_eq!(vault_receive(&mut vault).await.id, b);
+}
+
+/// A deposit is stamped as it is signed: a step while it is out ends its
+/// confirmation.
+#[tokio::test(start_paused = true)]
+async fn a_step_during_a_deposit_ends_its_confirmation() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    faults.lock().unwrap().deposit_takes = Some(std::time::Duration::from_secs(3));
+    let step = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        clock.step_to(-600);
+    };
+    let (sent, ()) = tokio::join!(s.send(&mut store, "test.ping", "{}", false), step);
+    sent.unwrap();
+    assert_eq!(s.outbox_len(), 0, "taken");
+    assert!(!s.clock_confirmed(), "signed before the step");
+}
+
+/// A deposit in a flush confirms the clock for the entries after it in the
+/// same flush: B, 10 min ahead, is given up right after A goes.
+#[tokio::test(start_paused = true)]
+async fn a_flush_deposit_confirms_the_clock_for_the_next_entry() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    faults.lock().unwrap().temporary = 1;
+    s.send(&mut store, "test.a", "{}", false).await.unwrap();
+    clock.step_to(1000);
+    s.send(&mut store, "test.b", "{}", false).await.unwrap();
+    clock.step_to(0);
+    tokio::time::sleep(std::time::Duration::from_secs(400)).await;
+    let before = faults.lock().unwrap().deposits_seen;
+    s.tend(&mut store, None).await.unwrap();
+    assert_eq!(faults.lock().unwrap().deposits_seen, before + 1, "A only");
+    assert_eq!(s.take_dropped(), vec!["test.b".to_string()], "given up in the same flush");
+    assert_eq!(s.outbox_len(), 0);
+}

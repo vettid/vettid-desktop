@@ -23,6 +23,13 @@ pub const CLOCK_TOLERANCE: TimeDelta = TimeDelta::seconds(2);
 
 /// A signed relay call: its number, and this computer's wall and
 /// monotonic time when it was signed (the time the relay checks).
+///
+/// A transport that retries within one call signs each attempt again;
+/// the stamp is the first attempt's time. One step of the wall clock
+/// between the two only loses the confirmation (the stamp no longer
+/// holds). Only two opposite steps within one call, back where the first
+/// attempt signed, could let a refused attempt's clock pass as confirmed:
+/// accepted, as the relay took a call signed with the clock as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub n: u64,
@@ -43,8 +50,14 @@ impl Stamp {
     /// noticed or not. (Where the monotonic clock counts a sleep, as on
     /// Windows, both move on together over it, and the stamp holds.)
     pub fn holds(&self, wall_now: DateTime<Utc>) -> bool {
-        let mono = TimeDelta::from_std(tokio::time::Instant::now().saturating_duration_since(self.mono)).unwrap_or(TimeDelta::MAX);
-        ((wall_now - self.wall) - mono).abs() <= CLOCK_TOLERANCE
+        self.holds_at(Stamp { n: self.n, wall: wall_now, mono: tokio::time::Instant::now() })
+    }
+
+    /// The same, against `now`, a later sample (its wall and monotonic
+    /// time taken together).
+    pub fn holds_at(&self, now: Stamp) -> bool {
+        let mono = TimeDelta::from_std(now.mono.saturating_duration_since(self.mono)).unwrap_or(TimeDelta::MAX);
+        ((now.wall - self.wall) - mono).abs() <= CLOCK_TOLERANCE
     }
 }
 
@@ -66,6 +79,21 @@ mod tests {
         assert!(!s.holds(w + TimeDelta::hours(1) + CLOCK_TOLERANCE + TimeDelta::milliseconds(1)));
         assert!(!s.holds(w), "the wall clock stood still for an hour: set back");
         assert!(!s.holds(w + TimeDelta::hours(2)));
+    }
+
+    /// The extremes of the wall clock don't overflow, and the tolerance is
+    /// the same either way.
+    #[tokio::test(start_paused = true)]
+    async fn a_stamp_at_the_extremes() {
+        let w = Utc::now();
+        let s = Stamp::at(w);
+        assert!(!s.holds(w - TimeDelta::days(4000)));
+        assert!(!s.holds(DateTime::<Utc>::MIN_UTC));
+        assert!(!s.holds(DateTime::<Utc>::MAX_UTC));
+        assert!(s.holds(w - CLOCK_TOLERANCE));
+        assert!(!s.holds(w - CLOCK_TOLERANCE - TimeDelta::milliseconds(1)));
+        let far = Stamp { wall: DateTime::<Utc>::MAX_UTC, ..s };
+        assert!(!far.holds(DateTime::<Utc>::MIN_UTC));
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub(crate) struct Faults {
     /// Stamp collects with this clock, not the system's (as the session's
     /// own clock: the app's are one clock).
     pub(crate) stamp_clock: Option<Offset>,
+    /// Each deposit takes this long (tokio time) before it is answered.
+    pub(crate) deposit_takes: Option<std::time::Duration>,
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
@@ -130,6 +132,10 @@ impl Transport for Mem {
         Ok(Registration { mailbox_id: self.mailbox(), limits: Limits { pair_codes, ..Limits::default() }, created: true })
     }
     async fn deposit(&self, _base: &str, mailbox: &str, _token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+        let takes = self.faults.lock().unwrap().deposit_takes;
+        if let Some(d) = takes {
+            tokio::time::sleep(d).await;
+        }
         {
             let mut f = self.faults.lock().unwrap();
             let n = f.deposits_seen;

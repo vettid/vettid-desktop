@@ -612,8 +612,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// Whether the relay has taken a signed call from this clock as it is
     /// now (`clock_seen`, #107).
+    #[cfg(test)]
     fn clock_confirmed(&self) -> bool {
-        self.clock_seen.is_some_and(|s| s.holds(self.clock.now()))
+        self.clock_confirmed_at(Stamp::at(self.clock.now()))
+    }
+
+    /// The same, at `now`: a sample of this clock, its wall time taken with
+    /// its monotonic time.
+    fn clock_confirmed_at(&self, now: Stamp) -> bool {
+        self.clock_seen.is_some_and(|s| s.holds_at(now))
     }
 
     /// The `type`s of outbox entries whose deposit failed in a way after
@@ -1081,7 +1088,6 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// - older than [`OUTBOX_MAX_AGE`], or past its `exp`: dropped unsent,
     ///   and reported.
     async fn flush(&mut self, store: &mut impl Persist) -> Result<(), SessionError> {
-        let now = self.clock.now();
         if self.state.refused {
             return Err(SessionError::Refused);
         }
@@ -1093,6 +1099,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let mut changed = false;
         let mut temporary = None;
         while let Some(e) = self.state.outbox.first().cloned() {
+            // Each entry is judged at its own turn, after the deposits
+            // before it: one sample of this clock, wall and monotonic
+            // together, for its age, the confirmation and its deposit's
+            // stamp.
+            let signed = Stamp::at(self.clock.now());
+            let now = signed.wall;
             // #107 (review H1): stamped more than 5 min ahead of this clock.
             // If the relay has taken this clock as it is now
             // (`clock_confirmed`), the entry was stamped while the clock ran
@@ -1107,7 +1119,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             // 90 s off, an entry 5 to 6.5 min ahead might still have been
             // taken, but it is reported, never lost unseen (the safe side).
             if e.created - now > MAX_CLOCK_SKEW_FUTURE {
-                if !(e.created - now > MAX_CLOCK_SKEW_FUTURE + CLOCK_TOLERANCE && self.clock_confirmed()) {
+                if !(e.created - now > MAX_CLOCK_SKEW_FUTURE + CLOCK_TOLERANCE && self.clock_confirmed_at(signed)) {
                     break;
                 }
                 self.state.outbox.remove(0);
@@ -1121,7 +1133,6 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 changed = true;
                 continue;
             }
-            let signed = Stamp::at(self.clock.now());
             let sent = self.transport.deposit(&to.url, &to.mailbox, &token, &e.payload).await;
             self.note_clock(sent.as_ref().map(|_| signed).map_err(|d| &d.error));
             let taken = match sent {
