@@ -1,0 +1,65 @@
+{"delay_ms":40,"n":10,"relay":"http://127.0.0.1:18090","run":"drop","start":"2026-12-29T05:04:42Z"}
+{"event":"ws_dial","mode":"ws","t":"00:04:42.754"}
+{"event":"ws_open","mode":"ws","t":"00:04:42.840"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:04:48.315"}
+{"event":"ws_dial","mode":"ws","t":"00:04:48.316"}
+{"event":"ws_open","mode":"ws","t":"00:04:48.404"}
+{"conns_cut":4,"lat_ms":98.9,"mode":"ws","ok":true,"tag":"drop-ws-0","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:04:49.814"}
+{"conns_cut":2,"lat_ms":1086.7,"mode":"lp","ok":true,"tag":"drop-lp-0","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:04:54.097"}
+{"event":"ws_dial","mode":"ws","t":"00:04:54.101"}
+{"event":"ws_open","mode":"ws","t":"00:04:54.187"}
+{"conns_cut":2,"lat_ms":100.5,"mode":"ws","ok":true,"tag":"drop-ws-1","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:04:57.051"}
+{"conns_cut":4,"lat_ms":1082.5,"mode":"lp","ok":true,"tag":"drop-lp-1","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:04:59.264"}
+{"event":"ws_dial","mode":"ws","t":"00:04:59.267"}
+{"event":"ws_open","mode":"ws","t":"00:04:59.356"}
+{"conns_cut":2,"lat_ms":99.7,"mode":"ws","ok":true,"tag":"drop-ws-2","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:02.158"}
+{"conns_cut":4,"lat_ms":1079.1,"mode":"lp","ok":true,"tag":"drop-lp-2","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:05.074"}
+{"event":"ws_dial","mode":"ws","t":"00:05:05.074"}
+{"event":"ws_open","mode":"ws","t":"00:05:05.162"}
+{"conns_cut":2,"lat_ms":103.7,"mode":"ws","ok":true,"tag":"drop-ws-3","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:07.814"}
+{"conns_cut":4,"lat_ms":1093,"mode":"lp","ok":true,"tag":"drop-lp-3","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:10.627"}
+{"event":"ws_dial","mode":"ws","t":"00:05:10.631"}
+{"event":"ws_open","mode":"ws","t":"00:05:10.721"}
+{"conns_cut":2,"lat_ms":98.2,"mode":"ws","ok":true,"tag":"drop-ws-4","via":"ws"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:14.119"}
+{"event":"ws_dial","mode":"ws","t":"00:05:14.119"}
+{"event":"ws_open","mode":"ws","t":"00:05:14.206"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:14.315"}
+{"conns_cut":2,"lat_ms":103.1,"mode":"ws","ok":true,"tag":"drop-ws-5","via":"ws"}
+{"conns_cut":4,"lat_ms":1073.1,"mode":"lp","ok":true,"tag":"drop-lp-4","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:19.991"}
+{"event":"ws_dial","mode":"ws","t":"00:05:19.994"}
+{"event":"ws_open","mode":"ws","t":"00:05:20.079"}
+{"conns_cut":2,"lat_ms":106.3,"mode":"ws","ok":true,"tag":"drop-ws-6","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:21.582"}
+{"conns_cut":4,"lat_ms":1071.8,"mode":"lp","ok":true,"tag":"drop-lp-5","via":"lp"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:24.324"}
+{"event":"ws_dial","mode":"ws","t":"00:05:24.325"}
+{"event":"ws_open","mode":"ws","t":"00:05:24.411"}
+{"conns_cut":2,"lat_ms":99.5,"mode":"ws","ok":true,"tag":"drop-ws-7","via":"ws"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:27.007"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:27.723"}
+{"event":"ws_dial","mode":"ws","t":"00:05:27.723"}
+{"event":"ws_open","mode":"ws","t":"00:05:27.806"}
+{"conns_cut":2,"lat_ms":91.8,"mode":"ws","ok":true,"tag":"drop-ws-8","via":"ws"}
+{"conns_cut":4,"lat_ms":1077.6,"mode":"lp","ok":true,"tag":"drop-lp-6","via":"lp"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:34.092"}
+{"err":"failed to get reader: failed to read frame header: EOF","event":"ws_closed","mode":"ws","t":"00:05:34.199"}
+{"event":"ws_dial","mode":"ws","t":"00:05:34.199"}
+{"event":"ws_open","mode":"ws","t":"00:05:34.285"}
+{"conns_cut":2,"lat_ms":95.9,"mode":"ws","ok":true,"tag":"drop-ws-9","via":"ws"}
+{"delay_ms":40,"deposit_429_retries":0,"max_ms":106.3,"median_ms":99.5,"min_ms":91.8,"misses":0,"over_2s":0,"over_5s":0,"p90_ms":103.7,"samples":10,"summary":"ws"}
+{"conns_cut":4,"lat_ms":1077.4,"mode":"lp","ok":true,"tag":"drop-lp-7","via":"lp"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:41.767"}
+{"conns_cut":4,"lat_ms":1079.3,"mode":"lp","ok":true,"tag":"drop-lp-8","via":"lp"}
+{"err":"relay: 401 replay_detected: request replay detected","event":"lp_error","mode":"lp","t":"00:05:47.907"}
+{"conns_cut":4,"lat_ms":1076,"mode":"lp","ok":true,"tag":"drop-lp-9","via":"lp"}
+{"delay_ms":40,"deposit_429_retries":0,"max_ms":1093,"median_ms":1077.6,"min_ms":1071.8,"misses":0,"over_2s":0,"over_5s":0,"p90_ms":1086.7,"samples":10,"summary":"lp"}
