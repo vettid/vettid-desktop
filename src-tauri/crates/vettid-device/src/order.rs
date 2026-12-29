@@ -24,12 +24,15 @@ pub const CLOCK_TOLERANCE: TimeDelta = TimeDelta::seconds(2);
 /// A signed relay call: its number, and this computer's wall and
 /// monotonic time when it was signed (the time the relay checks).
 ///
-/// A transport that retries within one call signs each attempt again;
-/// the stamp is the first attempt's time. One step of the wall clock
-/// between the two only loses the confirmation (the stamp no longer
-/// holds). Only two opposite steps within one call, back where the first
-/// attempt signed, could let a refused attempt's clock pass as confirmed:
-/// accepted, as the relay took a call signed with the clock as it is.
+/// A transport that retries within one call, or sends a second attempt
+/// on a new connection, signs each attempt again. A deposit's stamp takes
+/// the time of the attempt the relay took when the transport tells it
+/// ([`Stamp::signed_at`]); otherwise it is the call's start. Then one
+/// step of the wall clock between two attempts only loses the
+/// confirmation (the stamp no longer holds), and only two opposite steps
+/// within one call, back where the call started, could let a refused
+/// attempt's clock pass as confirmed: accepted, as the relay took a call
+/// signed with the clock as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub n: u64,
@@ -42,6 +45,16 @@ impl Stamp {
     /// monotonic time now.
     pub fn at(wall: DateTime<Utc>) -> Self {
         Stamp { n: next(), wall, mono: tokio::time::Instant::now() }
+    }
+
+    /// The same number, with the time the attempt the relay took was
+    /// signed, when the transport knows it (a later attempt keeps the
+    /// earlier number: older evidence, never newer).
+    pub fn signed_at(self, at: Option<vettid_relay::client::Signed>) -> Self {
+        match at {
+            Some(s) => Stamp { wall: s.wall, mono: s.mono, ..self },
+            None => self,
+        }
     }
 
     /// Whether the wall clock, read now as `wall_now`, is still the one

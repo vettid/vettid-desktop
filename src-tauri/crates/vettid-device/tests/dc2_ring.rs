@@ -180,3 +180,87 @@ async fn ice_through_the_pump() {
         per_ack
     );
 }
+
+/// Freeze every connection open at the TLS front (the stand-in's
+/// `/dev/freeze`: no more bytes either way, nothing closed, as a network
+/// change leaves them), then a deposit and its arrival: what the first
+/// calls on dead connections cost. Each round warms the connections
+/// first with one ring.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "by hand, against a local relay (see the file's doc)"]
+async fn frozen_connections_through_the_pump() {
+    let ctl = std::env::var("DC2_CTL").expect("DC2_CTL: the stand-in's control port");
+    let n: usize = std::env::var("DC2_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let dev = DevRelay::from_stack(&ctl).await.expect("the stand-in's control port");
+    let (desk_key, sender_key) = (key(), key());
+    let desk = Pumped::new(Http::dev(desk_key.clone(), dev.clone()));
+    let pump = desk.handle();
+    let sender = Http::dev(sender_key.clone(), dev);
+    desk.register(DEV_RELAY_URL).await.expect("register the desktop");
+    sender.register(DEV_RELAY_URL).await.expect("register the sender");
+    let (token, _) = mint_for_vault(&desk_key, DEV_RELAY_URL, &sender_key.verifying_key(), Utc::now(), 0).expect("token");
+    let mailbox = mailbox_id(&desk_key.verifying_key());
+    pump.set_background(true);
+    let _ = desk.collect_since(DEV_RELAY_URL, 0, 32).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Until `tag` is collected, as the link's loop does; at most 90 s.
+    async fn arrival(desk: &Pumped<Http>, pump: &vettid_device::pump::PumpHandle, tag: &[u8], t0: Instant) -> Option<Duration> {
+        loop {
+            pump.wait_queued(Duration::from_secs(5)).await;
+            let msgs = desk.collect_since(DEV_RELAY_URL, 0, 32).await.map(|(m, _)| m).unwrap_or_default();
+            let hit = msgs.iter().any(|m| m.payload == tag).then(|| t0.elapsed());
+            for m in msgs {
+                let _ = desk.ack(DEV_RELAY_URL, &m.msg_id).await;
+            }
+            if hit.is_some() {
+                return hit;
+            }
+            if t0.elapsed() > Duration::from_secs(90) {
+                return None;
+            }
+        }
+    }
+    let freeze = {
+        let addr = ctl.trim_start_matches("http://").trim_end_matches('/').to_string();
+        move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(&addr).expect("control port");
+            s.write_all(b"POST /dev/freeze HTTP/1.1\r\nHost: dc2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out.rsplit("\r\n\r\n").next().unwrap_or_default().trim().to_string()
+        }
+    };
+
+    let (mut deps, mut lats) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let warm = format!("warm-{i}");
+        let t = Instant::now();
+        sender.deposit(DEV_RELAY_URL, &mailbox, &token, warm.as_bytes()).await.expect("warm deposit");
+        arrival(&desk, &pump, warm.as_bytes(), t).await.expect("warm ring");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let frozen = tokio::task::spawn_blocking(freeze.clone()).await.unwrap();
+        let tag = format!("frozen-{i}");
+        let t0 = Instant::now();
+        let dep = sender.deposit(DEV_RELAY_URL, &mailbox, &token, tag.as_bytes()).await;
+        let deposited = t0.elapsed();
+        let lat = arrival(&desk, &pump, tag.as_bytes(), t0).await;
+        println!(
+            r#"{{"tag":"{tag}","frozen":{frozen},"deposit_ms":{:.1},"deposit":"{}","lat_ms":{}}}"#,
+            ms(deposited),
+            match &dep {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{} possibly_delivered={}", e.error, e.possibly_delivered),
+            },
+            lat.map_or("null".into(), |l| format!("{:.1}", ms(l)))
+        );
+        deps.push(ms(deposited));
+        lats.push(lat.map_or(f64::INFINITY, ms));
+        tokio::time::sleep(Duration::from_millis(rand::thread_rng().gen_range(2_000..5_000))).await;
+    }
+    deps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = |v: &Vec<f64>| v[v.len() / 2];
+    println!(r#"{{"summary":"frozen","rounds":{},"deposit_median_ms":{:.1},"deposit_max_ms":{:.1},"arrival_median_ms":{:.1},"arrival_max_ms":{:.1}}}"#, n, med(&deps), deps[deps.len() - 1], med(&lats), lats[lats.len() - 1]);
+}

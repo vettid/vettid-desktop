@@ -1968,3 +1968,84 @@ async fn a_flush_deposit_confirms_the_clock_for_the_next_entry() {
     assert_eq!(s.take_dropped(), vec!["test.b".to_string()], "given up in the same flush");
     assert_eq!(s.outbox_len(), 0);
 }
+
+/// A deposit whose answered attempt (a retry, or a second attempt on a
+/// new connection) was signed after a step of the clock: the confirmation
+/// takes that attempt's stamp, so it holds.
+#[tokio::test(start_paused = true)]
+async fn the_confirmation_takes_the_answered_attempts_stamp() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    {
+        let mut f = faults.lock().unwrap();
+        f.stamp_clock = Some(clock.clone());
+        f.answer_signed_after = Some(std::time::Duration::from_secs(3));
+    }
+    let step = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        clock.step_to(-600);
+    };
+    let (sent, ()) = tokio::join!(s.send(&mut store, "test.ping", "{}", false), step);
+    sent.unwrap();
+    assert_eq!(s.outbox_len(), 0, "taken");
+    assert!(s.clock_confirmed(), "the answered attempt signed after the step");
+}
+
+/// A copy that lands twice (both attempts of a call, two `msg_id`s, one
+/// inner `id`, VM §8.2 layer 2) is acted on once, whether the copies come
+/// in one batch with another message between them, or in two batches,
+/// before or after that message.
+#[tokio::test]
+async fn a_copy_landing_twice_is_acted_on_once() {
+    for order in 0..3 {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        let env = vault.seal("test.event", "{}".into());
+        let mut events = Vec::new();
+        match order {
+            0 => {
+                vault.deposit_raw(&env).await;
+                vault.send("test.other", "{}".into()).await;
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+            1 => {
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+                vault.send("test.other", "{}".into()).await;
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+            _ => {
+                vault.deposit_raw(&env).await;
+                vault.send("test.other", "{}".into()).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+        }
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds.iter().filter(|k| **k == "test.event").count(), 1, "order {order}: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "test.other").count(), 1, "order {order}");
+    }
+}
+
+/// A deposit whose two attempts both landed: the outbox entry counts as
+/// sent once, and the vault gets two copies under two `msg_id`s with one
+/// inner `id`, its dedupe key.
+#[tokio::test]
+async fn a_deposit_that_lands_twice_is_sent_once() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().lands_twice = true;
+    let id = s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 0);
+    assert!(s.take_dropped().is_empty());
+    let a = vault.next().await;
+    let b = vault.next().await;
+    assert_ne!(a.msg_id, b.msg_id);
+    let open = |v: &mut Vault, m: &vettid_relay::client::Message| v.handshake.as_mut().unwrap().1.open(&Envelope::parse(&m.payload).unwrap()).unwrap();
+    let (ia, ib) = (open(&mut vault, &a), open(&mut vault, &b));
+    assert_eq!((ia.id.as_str(), ib.id.as_str()), (id.as_str(), id.as_str()));
+}

@@ -94,7 +94,7 @@ use rand::Rng;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
-use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError};
+use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError, Signed};
 use vettid_relay::token::Token;
 use zeroize::Zeroizing;
 
@@ -146,6 +146,9 @@ enum Kind {
 struct Fetch {
     /// Its number in [`crate::order`], taken when it started.
     n: u64,
+    /// The transport's connections epoch when it started: under an older
+    /// one it may hang on a dead connection ([`Pump::follow_renewal`]).
+    epoch: u64,
     task: AbortHandle,
 }
 
@@ -183,6 +186,8 @@ struct St {
     /// Collects sent to the relay (for the load figures and the tests).
     requests: u64,
     restarts: u64,
+    /// Collects dropped for new connections ([`Pump::follow_renewal`]).
+    renewed: u64,
 }
 
 impl St {
@@ -246,6 +251,7 @@ trait Control {
     fn changed(&self) -> &Notify;
     fn requests(&self) -> u64;
     fn restarts(&self) -> u64;
+    fn renewed(&self) -> u64;
     fn failing(&self) -> bool;
     fn since(&self) -> Option<Stamp>;
 }
@@ -278,6 +284,9 @@ impl<T: Transport + Send + Sync + 'static> Control for Pump<T> {
     }
     fn restarts(&self) -> u64 {
         self.lock().restarts
+    }
+    fn renewed(&self) -> u64 {
+        self.lock().renewed
     }
     fn failing(&self) -> bool {
         self.lock().failing()
@@ -345,6 +354,10 @@ impl PumpHandle {
     /// Wakes from sleep so far.
     pub fn restarts(&self) -> u64 {
         self.st.restarts()
+    }
+    /// Collects dropped and started again on new connections so far.
+    pub fn renewed(&self) -> u64 {
+        self.st.renewed()
     }
 }
 
@@ -545,6 +558,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         // Stamped as the call is signed (the time the relay checks).
         let stamp = Stamp::at((self.wall)());
         let n = stamp.n;
+        let epoch = self.inner.connections_epoch();
         st.requests += 1;
         let started = Instant::now();
         let (me, inner, base) = (self.clone(), self.inner.clone(), base.to_string());
@@ -559,7 +573,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
             };
             me.ended(stamp, kind, started, wait, r);
         });
-        let f = Fetch { n, task: task.abort_handle() };
+        let f = Fetch { n, epoch, task: task.abort_handle() };
         match kind {
             Kind::Parked => st.parked = Some(f),
             Kind::Probe => st.probe = Some(f),
@@ -657,6 +671,35 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         drop(st);
         self.changed.notify_waiters();
         self.kick.notify_one();
+        self.follow_renewal();
+    }
+
+    /// After a call: if the transport replaced its kept connections since
+    /// a collect still out started (a second attempt found one dead, or
+    /// they were dropped), that collect may hang on a dead one until its
+    /// timeout: drop it and start again on the new ones. Nothing else
+    /// changes (the evidence, the holds and the level stay: this is no
+    /// wake). What a dropped collect was leased comes again after its
+    /// lease, as after a wake.
+    fn follow_renewal(&self) {
+        let epoch = self.inner.connections_epoch();
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        let mut dropped = false;
+        for slot in [&mut st.parked, &mut st.probe] {
+            if slot.as_ref().is_some_and(|f| f.epoch < epoch) {
+                if let Some(f) = slot.take() {
+                    f.task.abort();
+                    dropped = true;
+                }
+            }
+        }
+        if dropped {
+            st.renewed += 1;
+            drop(guard);
+            self.kick.notify_one();
+            self.changed.notify_waiters();
+        }
     }
 
     /// A collect for the engine (see the module doc).
@@ -804,6 +847,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 while let Some((b, id)) = rx.recv().await {
                     let _ = me.inner.ack(&b, &id).await;
                     me.lock().acking.remove(&id);
+                    me.follow_renewal();
                 }
             });
             st.acker = Some((tx, worker));
@@ -825,11 +869,18 @@ pub fn backoff(level: u32) -> Duration {
 }
 
 impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
-    fn register(&self, base: &str) -> impl Future<Output = Result<Registration, RelayError>> + Send {
-        self.p.inner.register(base)
+    async fn register(&self, base: &str) -> Result<Registration, RelayError> {
+        let r = self.p.inner.register(base).await;
+        self.p.follow_renewal();
+        r
     }
-    fn deposit(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<String, DepositError>> + Send {
-        self.p.inner.deposit(base, mailbox, token, payload)
+    async fn deposit(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+        self.deposit_signed(base, mailbox, token, payload).await.map(|(id, _)| id)
+    }
+    async fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<(String, Option<Signed>), DepositError> {
+        let r = self.p.inner.deposit_signed(base, mailbox, token, payload).await;
+        self.p.follow_renewal();
+        r
     }
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.p.collect_since(base, wait_secs, max).await.map(|(m, _)| m)
@@ -857,6 +908,9 @@ impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
     }
     fn drop_connections(&self) {
         self.p.inner.drop_connections();
+    }
+    fn connections_epoch(&self) -> u64 {
+        self.p.inner.connections_epoch()
     }
 }
 

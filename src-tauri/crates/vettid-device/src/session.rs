@@ -877,8 +877,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let to = self.state.vault.relay.clone();
         let token = Token::from_received(self.state.vault_token.to_string());
         let signed = Stamp::at(self.clock.now());
-        let sent = self.transport.deposit(&to.url, &to.mailbox, &token, &env).await;
-        self.note_clock(sent.as_ref().map(|_| signed).map_err(|d| &d.error));
+        let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &env).await;
+        self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
         match &sent {
             Ok(_) => {
                 if let Some(t) = self.tracked.iter_mut().find(|t| t.id == id) {
@@ -954,8 +954,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let to = &self.state.vault.relay;
         let token = Token::from_received(self.state.vault_token.to_string());
         let signed = Stamp::at(self.clock.now());
-        let sent = self.transport.deposit(&to.url, &to.mailbox, &token, &env).await;
-        self.note_clock(sent.as_ref().map(|_| signed).map_err(|d| &d.error));
+        let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &env).await;
+        self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
         match sent {
             Ok(_) => Ok(inner.id),
             Err(d) if d.possibly_delivered && !d.error.retryable() => Ok(inner.id),
@@ -1133,8 +1133,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 changed = true;
                 continue;
             }
-            let sent = self.transport.deposit(&to.url, &to.mailbox, &token, &e.payload).await;
-            self.note_clock(sent.as_ref().map(|_| signed).map_err(|d| &d.error));
+            let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &e.payload).await;
+            self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
             let taken = match sent {
                 Ok(_) => {
                     if let Some(t) = self.tracked.iter_mut().find(|t| t.payload == e.payload) {

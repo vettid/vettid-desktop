@@ -7,7 +7,7 @@ use std::future::Future;
 
 /// The device's relay key, as a transport is made from it.
 pub use ed25519_dalek::SigningKey;
-use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayClient, RelayError};
+use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayClient, RelayError, Signed};
 use vettid_relay::token::Token;
 use zeroize::Zeroizing;
 
@@ -44,6 +44,20 @@ pub trait Transport {
     /// new one. Calls in flight finish on theirs. Nothing to do for a
     /// transport that keeps none.
     fn drop_connections(&self) {}
+    /// [`Transport::deposit`], and when the attempt the relay took was
+    /// signed (a retry, or a second attempt on a new connection, signs
+    /// again); `None` when the transport doesn't say.
+    fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<(String, Option<Signed>), DepositError>> + Send {
+        let f = self.deposit(base, mailbox, token, payload);
+        async move { f.await.map(|id| (id, None)) }
+    }
+    /// A number that grows whenever the connections kept for later calls
+    /// are replaced: dropped, or a second attempt opened new ones (a kept
+    /// connection looked dead). A call started under an older number may
+    /// hang on a dead one. Always 0 for a transport that keeps none.
+    fn connections_epoch(&self) -> u64 {
+        0
+    }
 }
 
 /// [`Transport::collect_since`] for a transport that collects at the call:
@@ -59,6 +73,9 @@ pub struct Http {
     /// The client for the last relay used, kept with its connections
     /// (one relay at a time: the paired one). See [`Http::client`].
     kept: std::sync::Mutex<Option<(String, std::sync::Arc<RelayClient>)>>,
+    /// The connections epochs of the clients dropped so far (see
+    /// [`Transport::connections_epoch`]).
+    dropped: std::sync::atomic::AtomicU64,
     /// The dev stack's relay instead (development builds only).
     #[cfg(feature = "dev-relay")]
     dev: Option<vettid_relay::dev::DevRelay>,
@@ -76,6 +93,7 @@ impl Http {
         Http {
             key,
             kept: std::sync::Mutex::new(None),
+            dropped: Default::default(),
             #[cfg(feature = "dev-relay")]
             dev: None,
         }
@@ -86,7 +104,7 @@ impl Http {
     /// `vettid_relay::dev`); any other base URL is refused.
     #[cfg(feature = "dev-relay")]
     pub fn dev(key: SigningKey, dev: vettid_relay::dev::DevRelay) -> Self {
-        Http { key, kept: std::sync::Mutex::new(None), dev: Some(dev) }
+        Http { key, kept: std::sync::Mutex::new(None), dropped: Default::default(), dev: Some(dev) }
     }
 
     /// The client for `base`, kept between calls so its connections are
@@ -106,8 +124,15 @@ impl Http {
             }
         }
         let c = std::sync::Arc::new(self.new_client(base)?);
-        *kept = Some((base.to_string(), c.clone()));
+        if let Some(old) = kept.replace((base.to_string(), c.clone())) {
+            self.forget(old);
+        }
         Ok(c)
+    }
+
+    /// A kept client goes: its epochs count on.
+    fn forget(&self, (_, c): (String, std::sync::Arc<RelayClient>)) {
+        self.dropped.fetch_add(c.renewals() + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn new_client(&self, base: &str) -> Result<RelayClient, RelayError> {
@@ -146,7 +171,22 @@ impl Transport for Http {
         self.client(base)?.pair_code_redeem(tags).await
     }
     fn drop_connections(&self) {
-        *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        match kept.take() {
+            Some(old) => self.forget(old),
+            None => {
+                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    async fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<(String, Option<Signed>), DepositError> {
+        let c = self.client(base).map_err(|error| DepositError { error, possibly_delivered: false })?;
+        c.deposit_signed(mailbox, token, payload).await.map(|(id, s)| (id, Some(s)))
+    }
+    fn connections_epoch(&self) -> u64 {
+        // Under the lock: a client that is being replaced counts once.
+        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed) + kept.as_ref().map_or(0, |(_, c)| c.renewals())
     }
 }
 
@@ -168,5 +208,25 @@ mod kept_tests {
         let b = h.client(B).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a2, &b), "another relay, another client");
         assert!(!std::sync::Arc::ptr_eq(&a2, &h.client(A).unwrap()), "one kept at a time");
+    }
+
+    /// The connections epoch only grows: at a drop, kept or not, and when
+    /// the kept client is replaced for another relay.
+    #[test]
+    fn the_connections_epoch_grows_when_the_kept_client_goes() {
+        let h = Http::new(SigningKey::from_bytes(&[7; 32]));
+        let e0 = h.connections_epoch();
+        h.client(A).unwrap();
+        assert_eq!(h.connections_epoch(), e0, "a first client changes nothing");
+        h.drop_connections();
+        let e1 = h.connections_epoch();
+        assert!(e1 > e0);
+        h.client(A).unwrap();
+        h.client(B).unwrap();
+        let e2 = h.connections_epoch();
+        assert!(e2 > e1, "another relay");
+        h.drop_connections();
+        h.drop_connections();
+        assert!(h.connections_epoch() > e2 + 1, "each drop");
     }
 }
