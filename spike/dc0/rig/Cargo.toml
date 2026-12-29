@@ -1,0 +1,19 @@
+# DC0 spike rig (CALLS-PLAN §14.4): not part of the desktop's build, never shipped.
+[package]
+name = "dc0-rig"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# A workspace of its own, apart from src-tauri.
+[workspace]
+
+[dependencies]
+libwebrtc = { path = "../vendor/libwebrtc" }
+log = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-stream = "0.1"
+
+[patch.crates-io]
+webrtc-sys = { path = "../vendor/webrtc-sys" }

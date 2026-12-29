@@ -1,0 +1,9 @@
+[env]
+# The prebuilt fetch.sh checked by its SHA-256: with this set, webrtc-sys
+# never downloads anything itself.
+LK_CUSTOM_WEBRTC = { value = "../vendor/win-x64-release", relative = true }
+
+# The prebuilt libwebrtc is built with the static C runtime (/MT), so the
+# whole program has to link it statically too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
