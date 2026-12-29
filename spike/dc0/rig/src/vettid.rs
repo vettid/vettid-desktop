@@ -210,6 +210,8 @@ struct Args {
     peer_rx: String,
     peer_bye_at: Option<u64>,
     peer_rekey_late: u64,
+    /// The TURN URL the follower is given, when it differs from this side's (the phone reaches it through adb).
+    peer_turn: Option<String>,
 }
 
 fn k_str(k: K) -> String {
@@ -240,6 +242,7 @@ fn args() -> Args {
         peer_rx: "right".into(),
         peer_bye_at: None,
         peer_rekey_late: 0,
+        peer_turn: None,
     };
     let v: Vec<String> = std::env::args().skip(1).filter(|s| s != "--vettid").collect();
     let (mut turn_url, mut turn_user, mut turn_pass) = (None, String::new(), String::new());
@@ -272,6 +275,7 @@ fn args() -> Args {
             "--peer-rx-key" => a.peer_rx = k_str(parse_k(&val())),
             "--peer-bye-at" => a.peer_bye_at = Some(val().parse().unwrap()),
             "--peer-rekey-late" => a.peer_rekey_late = val().parse().unwrap(),
+            "--peer-turn" => a.peer_turn = Some(val()),
             o => panic!("unknown argument {o}"),
         }
         i += 2;
@@ -333,7 +337,7 @@ pub async fn run() {
     };
     let peer_hello: Value = if leader {
         send(json!({"t": "hello", "v": 1, "role": if a.caller { "caller" } else { "callee" }, "case": a.case,
-            "secs": a.secs, "ice": ice_json(&a.turn), "relay_only": a.relay_only, "call_id": TEST_CALL_ID,
+            "secs": a.secs, "ice": ice_json(&a.turn.clone().map(|mut t| { if let Some(u) = &a.peer_turn { t.urls = vec![u.clone()]; } t })), "relay_only": a.relay_only, "call_id": TEST_CALL_ID,
             "you": {"role": if a.caller { "callee" } else { "caller" }, "tx_key": a.peer_tx, "rx_key": a.peer_rx,
                     "bye_at": a.peer_bye_at, "rekey_late": a.peer_rekey_late}}));
         read_hello(&mut lines).await

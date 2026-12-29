@@ -141,11 +141,27 @@ The rig's arguments set every case; the phone only follows its hello.
 | `key-change` | `--rekey-at 5` | both heard throughout |
 | `key-change-phone-late` | `--rekey-at 5 --peer-rekey-late 2` | the phone loses 5–7 s, then hears; the rig hears nothing after 5 s (§2) |
 | `bye-rig` / `bye-phone` | `--bye-at 5` / `--peer-bye-at 5` | the other side ends with "the peer's bye" |
-| `relay-only` | `--turn turn:127.0.0.1:3478?transport=tcp --turn-user dc0-test --turn-pass <test> --relay-only` | both heard; both nominated pairs relay |
+| `relay-only` | `--turn turn:<lan>:3478?transport=tcp --peer-turn turn:127.0.0.1:3478?transport=tcp --turn-user dc0-test --turn-pass <test> --relay-only` | both heard; both nominated pairs relay |
 
-Every case runs with the rig both as caller and as callee (`--role`). For the relay case:
-- a TURN server (coturn) on this machine, with a test user named `dc0-test`;
-- `adb reverse tcp:3478 tcp:3478`, so the phone reaches it at `127.0.0.1`.
+Every case runs with the rig both as caller and as callee (`--role`).
+
+**The network here.** The phone (Wi-Fi, another subnet) can't reach this machine at all: ping and TCP both
+time out. So there is no direct route between them, and every case with the phone needs the relay.
+
+**The relay.** A test TURN server on this machine, kept outside the repository:
+- pion/turn v4.1.4, TURN over TCP only, one user `dc0-test` with a random test password;
+- it listens on the LAN address and on 127.0.0.1, and relays on the LAN address;
+- `adb reverse tcp:3478 tcp:3478` brings the phone to it at `127.0.0.1`.
+
+The rig must use the LAN address. Given `turn:127.0.0.1`, it gets no relay candidate at all (measured): its
+sockets are bound to the LAN address, and Windows doesn't route those to loopback. On the phone, the same
+library on Linux may get one; the first run will tell.
+- Rig against rig, `relay-only` passes both ways. Both nominated pairs are relay, 791 of 792 frames carry the
+  tone.
+- If the phone gets no relay candidate through `adb reverse`, the call needs a network on which the phone
+  reaches this machine.
+
+So the cases with the phone run with `--turn … --relay-only` added; `relay-only` is then the normal case.
 
 No staging or other real server is used, and the test password never goes into this repository. For loss and
 jitter, the rig side adds them on the TURN or host path (to be written down with the result).
