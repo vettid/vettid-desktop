@@ -94,7 +94,7 @@ use rand::Rng;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
-use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError};
+use vettid_relay::client::{DepositError, Message, PairCodeSalt, RedeemedClaim, Registration, RelayError, Signed};
 use vettid_relay::token::Token;
 use zeroize::Zeroizing;
 
@@ -504,6 +504,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         }
         st.restarts += 1;
         st.restart_n = Some(order::next());
+        // The kept connections went with the sleep (or the network).
+        self.inner.drop_connections();
         st.restarted_at = Some(now);
         drop(st);
         self.kick.notify_one();
@@ -615,6 +617,12 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 Ok(())
             }
             Err(e) => {
+                // A failure that may be the connection's (a network change
+                // leaves the kept ones on the old route): the next collect
+                // opens a new one. Not after a relay's answer.
+                if !matches!(e, RelayError::Relay { .. }) {
+                    self.inner.drop_connections();
+                }
                 // Collects that were out before the last failure fail from
                 // the same cut: one failure.
                 let counted = st.fail_n.is_none_or(|f| n > f);
@@ -823,6 +831,9 @@ impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
     fn deposit(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<String, DepositError>> + Send {
         self.p.inner.deposit(base, mailbox, token, payload)
     }
+    fn deposit_signed(&self, base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> impl Future<Output = Result<(String, Option<Signed>), DepositError>> + Send {
+        self.p.inner.deposit_signed(base, mailbox, token, payload)
+    }
     async fn collect(&self, base: &str, wait_secs: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         self.p.collect_since(base, wait_secs, max).await.map(|(m, _)| m)
     }
@@ -846,6 +857,9 @@ impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
     }
     fn pair_code_redeem(&self, base: &str, tags: &[(String, Zeroizing<[u8; 32]>)]) -> impl Future<Output = Result<RedeemedClaim, RelayError>> + Send {
         self.p.inner.pair_code_redeem(base, tags)
+    }
+    fn drop_connections(&self) {
+        self.p.inner.drop_connections();
     }
 }
 

@@ -49,6 +49,8 @@ struct Box_ {
     parked: Vec<u64>,
     /// How long an ack takes.
     ack_takes: Duration,
+    /// `drop_connections` calls.
+    drops: u64,
 }
 
 #[derive(Clone, Default)]
@@ -186,6 +188,9 @@ impl Transport for LeaseRelay {
     }
     async fn pair_code_redeem(&self, _: &str, _: &[(String, Zeroizing<[u8; 32]>)]) -> Result<RedeemedClaim, RelayError> {
         unimplemented!()
+    }
+    fn drop_connections(&self) {
+        self.b.lock().unwrap().drops += 1;
     }
 }
 
@@ -1066,4 +1071,22 @@ async fn a_small_step_during_the_long_poll_shows_in_its_stamp() {
     let (_, since) = p.collect_since(BASE, 10, 32).await.unwrap();
     let s = since.expect("no wake: the evidence stands");
     assert!(!s.holds((shift.wall())()), "signed before the step");
+}
+
+/// The kept connections are dropped after a wake and after a failure of
+/// the connection, not after a relay's answer.
+#[tokio::test(start_paused = true)]
+async fn kept_connections_are_dropped_after_a_wake_or_a_cut() {
+    let (r, p, h) = pumped();
+    r.b.lock().unwrap().faults.push_back(Some(retry_429(1)));
+    let _ = p.collect_since(BASE, 0, 32).await;
+    assert_eq!(r.b.lock().unwrap().drops, 0, "a 429 is the relay's answer");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Transport));
+    let _ = p.collect_since(BASE, 0, 32).await;
+    assert_eq!(r.b.lock().unwrap().drops, 1, "a cut");
+    h.set_background(true);
+    settle().await;
+    h.restart();
+    assert_eq!(r.b.lock().unwrap().drops, 2, "a wake");
 }

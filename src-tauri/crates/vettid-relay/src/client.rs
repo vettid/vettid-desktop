@@ -182,6 +182,14 @@ impl RelayError {
     }
 }
 
+/// When the attempt that got the answer was signed: the wall time in its
+/// signature, and the monotonic time then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signed {
+    pub wall: chrono::DateTime<chrono::Utc>,
+    pub mono: tokio::time::Instant,
+}
+
 /// A failed deposit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepositError {
@@ -400,6 +408,14 @@ struct Request<'a> {
     deadline: Duration,
 }
 
+/// How long an idle connection is kept for the next call (reqwest's
+/// default is 90 s): long enough for a burst (ICE candidates, the acks of
+/// a batch), short so that few calls go out on a connection that may have
+/// gone without a word (a network change, a load balancer's idle
+/// timeout). A call on one waits for its timeout and, for a deposit, is
+/// reported as possibly delivered. The long-poll keeps its own busy.
+pub const POOL_IDLE: Duration = Duration::from_secs(2);
+
 /// A client for one relay key (the desktop's mailbox).
 pub struct RelayClient {
     base_url: String,
@@ -428,6 +444,7 @@ impl RelayClient {
             .user_agent(USER_AGENT)
             .https_only(!http_allowed())
             .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(POOL_IDLE)
             .build()
             .map_err(|_| RelayError::Invalid)?;
         Ok(Self { base_url, key, http, max_attempts: 3, max_payload_bytes: DEFAULT_MAX_PAYLOAD })
@@ -443,7 +460,7 @@ impl RelayClient {
         if base_url != crate::dev::DEV_RELAY_URL {
             return Err(RelayError::Invalid);
         }
-        let http = dev.builder()?.user_agent(USER_AGENT).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| RelayError::Invalid)?;
+        let http = dev.builder()?.user_agent(USER_AGENT).redirect(reqwest::redirect::Policy::none()).pool_idle_timeout(POOL_IDLE).build().map_err(|_| RelayError::Invalid)?;
         Ok(Self { base_url, key, http, max_attempts: 3, max_payload_bytes: DEFAULT_MAX_PAYLOAD })
     }
 
@@ -461,7 +478,7 @@ impl RelayClient {
             limits: Limits,
         }
         let body = serde_json::json!({ "pubkey": auth::encode_key(&self.key.verifying_key()) });
-        let (status, bytes) = self
+        let (status, bytes, _) = self
             .send(Request {
                 method: reqwest::Method::POST,
                 path: "/v1/register".into(),
@@ -488,6 +505,12 @@ impl RelayClient {
     /// or, with an open token, ends in `409 token_used`. On error, see
     /// [`DepositError::possibly_delivered`].
     pub async fn deposit(&self, mailbox_id: &str, token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+        self.deposit_signed(mailbox_id, token, payload).await.map(|(id, _)| id)
+    }
+
+    /// [`RelayClient::deposit`], and when the attempt the relay took was
+    /// signed (a retry signs again).
+    pub async fn deposit_signed(&self, mailbox_id: &str, token: &Token, payload: &[u8]) -> Result<(String, Signed), DepositError> {
         if !auth::valid_mailbox_id(mailbox_id) {
             return Err(DepositError { error: RelayError::Invalid, possibly_delivered: false });
         }
@@ -496,7 +519,7 @@ impl RelayClient {
             msg_id: String,
         }
         let body = serde_json::json!({ "payload": STANDARD.encode(payload) });
-        let (_, bytes) = self
+        let (_, bytes, signed) = self
             .send(Request {
                 method: reqwest::Method::POST,
                 path: format!("/v1/mailbox/{mailbox_id}"),
@@ -519,7 +542,7 @@ impl RelayClient {
         if !valid_msg_id(&w.msg_id) {
             return Err(stored(RelayError::Malformed));
         }
-        Ok(w.msg_id)
+        Ok((w.msg_id, signed))
     }
 
     /// `GET /v1/mailbox?wait=…&max=…` (§6.3): long-poll this mailbox.
@@ -533,7 +556,7 @@ impl RelayClient {
         struct Wire {
             messages: Vec<WireMessage>,
         }
-        let (_, bytes) = self
+        let (_, bytes, _) = self
             .send(Request {
                 method: reqwest::Method::GET,
                 path: "/v1/mailbox".into(),
@@ -682,7 +705,7 @@ impl RelayClient {
     /// time left, and a retry whose wait wouldn't leave any is not
     /// started. The failure records whether any attempt may have been
     /// stored, not only the last.
-    async fn send(&self, r: Request<'_>) -> Result<(u16, Vec<u8>), Failure> {
+    async fn send(&self, r: Request<'_>) -> Result<(u16, Vec<u8>, Signed), Failure> {
         let attempts = self.max_attempts.max(1);
         let deadline = tokio::time::Instant::now() + r.deadline;
         let mut may_have_stored = false;
@@ -709,14 +732,16 @@ impl RelayClient {
         }
     }
 
-    async fn once(&self, r: &Request<'_>, timeout: Duration) -> Result<(u16, Vec<u8>), RelayError> {
+    /// One attempt, and when it was signed.
+    async fn once(&self, r: &Request<'_>, timeout: Duration) -> Result<(u16, Vec<u8>, Signed), RelayError> {
         let mut url = format!("{}{}", self.base_url, r.path);
         if let Some(q) = &r.query {
             url.push('?');
             url.push_str(q);
         }
         let body = r.body.clone().unwrap_or_default();
-        let signed = SignedHeaders::new(&self.key, r.method.as_str(), &r.path, &body, chrono::Utc::now());
+        let at = Signed { wall: chrono::Utc::now(), mono: tokio::time::Instant::now() };
+        let signed = SignedHeaders::new(&self.key, r.method.as_str(), &r.path, &body, at.wall);
         let mut req = self.http.request(r.method.clone(), url).timeout(timeout);
         for (name, value) in signed.pairs() {
             req = req.header(name, value);
@@ -732,7 +757,7 @@ impl RelayClient {
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body);
         }
         let resp = req.send().await.map_err(|e| RelayError::from_reqwest(&e))?;
-        read_response(resp, r.limit, r.expect).await
+        read_response(resp, r.limit, r.expect).await.map(|(status, bytes)| (status, bytes, at))
     }
 }
 
@@ -798,6 +823,13 @@ const fn http_allowed() -> bool {
 /// `http` when `allow_http`; no user name or password (they'd show in
 /// `Debug`), no path but `/` (requests are signed over `/v1/…`), no query
 /// or fragment.
+/// `input` as the origin a client for it uses (`scheme://host[:port]`,
+/// the port only if it isn't the scheme's own), or none if no client could
+/// use it: to tell whether two base URLs name one relay.
+pub fn origin(input: &str) -> Option<String> {
+    check_base_url(input, true).ok()
+}
+
 fn check_base_url(input: &str, allow_http: bool) -> Result<String, RelayError> {
     let u = reqwest::Url::parse(input).map_err(|_| RelayError::Invalid)?;
     let scheme_ok = u.scheme() == "https" || (allow_http && u.scheme() == "http");
@@ -1344,6 +1376,98 @@ mod tests {
         let after = RelayError::Relay { status: 429, code: "rate_limited".into(), retry_after: Some(3), quota: None };
         let d = retry_delay(1, &after);
         assert!(d >= Duration::from_secs(3) && d < Duration::from_millis(3250));
+    }
+
+    /// A deposit cut off after it was sent, then refused `token_revoked`
+    /// on the retry: possibly delivered (the first may have been stored).
+    #[tokio::test]
+    async fn a_refusal_after_a_cut_attempt_is_possibly_delivered() {
+        let (base, seen) = stub(vec![(0, ""), (403, r#"{"code":"token_revoked","message":"x"}"#)]);
+        let token = Token::from_received("v4.public.test".into());
+        let e = client(&base).deposit("gr2q7gf5lh6pzfdnurnkvputhp", &token, b"x").await.unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2, "retried");
+        assert!(matches!(&e.error, RelayError::Relay { status: 403, code, .. } if code == "token_revoked"));
+        assert!(e.possibly_delivered);
+    }
+
+    // ---- kept connections ----
+
+    fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> Option<Seen> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next()?.to_string(), parts.next()?.to_string());
+        let mut headers = Vec::new();
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).ok()?;
+            let h = h.trim_end();
+            if h.is_empty() {
+                break;
+            }
+            let (n, v) = h.split_once(':')?;
+            if n.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().ok()?;
+            }
+            headers.push((n.to_string(), v.trim().to_string()));
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).ok()?;
+        Some(Seen { method, target, headers, body })
+    }
+
+    /// A keep-alive HTTP/1.1 stub answering every request `204`: the
+    /// number of the connection each request came on.
+    fn keep_alive_stub() -> (String, Arc<Mutex<Vec<usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (conn, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    while read_request(&mut reader).is_some() {
+                        log.lock().unwrap().push(conn);
+                        if stream.write_all(b"HTTP/1.1 204 X\r\nContent-Length: 0\r\n\r\n").is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A connection is kept for the next call within [`POOL_IDLE`] (a
+    /// burst), and not after it.
+    #[tokio::test]
+    async fn a_connection_is_kept_for_two_seconds() {
+        let (base, seen) = keep_alive_stub();
+        let c = client(&base);
+        c.ack(MSG_ID).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.ack(MSG_ID).await.unwrap();
+        tokio::time::sleep(POOL_IDLE + Duration::from_secs(1)).await;
+        c.ack(MSG_ID).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![0, 0, 1]);
+    }
+
+    /// A retried deposit returns when the attempt the relay took was
+    /// signed, not when the call started.
+    #[tokio::test]
+    async fn a_retried_deposit_returns_the_retrys_signing_time() {
+        let (base, _) = stub(vec![(503, r#"{"code":"internal","message":"x","retry_after":1}"#), (201, r#"{"msg_id":"01JXAMPE00000000000000000A"}"#)]);
+        let token = Token::from_received("v4.public.test".into());
+        let before = chrono::Utc::now();
+        let (id, signed) = client(&base).deposit_signed("gr2q7gf5lh6pzfdnurnkvputhp", &token, b"x").await.unwrap();
+        assert_eq!(id, MSG_ID);
+        assert!(signed.wall - before >= chrono::TimeDelta::seconds(1), "the retry's time");
     }
 }
 

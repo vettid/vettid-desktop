@@ -1968,3 +1968,89 @@ async fn a_flush_deposit_confirms_the_clock_for_the_next_entry() {
     assert_eq!(s.take_dropped(), vec!["test.b".to_string()], "given up in the same flush");
     assert_eq!(s.outbox_len(), 0);
 }
+
+/// A deposit whose answered attempt (a retry) was signed after a step of
+/// the clock: the confirmation
+/// takes that attempt's stamp, so it holds.
+#[tokio::test(start_paused = true)]
+async fn the_confirmation_takes_the_answered_attempts_stamp() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let clock = Offset::default();
+    let mut s = session_at(&relay, &faults, &mut store, &clock);
+    {
+        let mut f = faults.lock().unwrap();
+        f.stamp_clock = Some(clock.clone());
+        f.answer_signed_after = Some(std::time::Duration::from_secs(3));
+    }
+    let step = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        clock.step_to(-600);
+    };
+    let (sent, ()) = tokio::join!(s.send(&mut store, "test.ping", "{}", false), step);
+    sent.unwrap();
+    assert_eq!(s.outbox_len(), 0, "taken");
+    assert!(s.clock_confirmed(), "the answered attempt signed after the step");
+}
+
+/// A copy that lands twice (a retry whose first attempt was stored too:
+/// two `msg_id`s, one inner `id`, VM §8.2 layer 2) is acted on once, whether the copies come
+/// in one batch with another message between them, or in two batches,
+/// before or after that message.
+#[tokio::test]
+async fn a_copy_landing_twice_is_acted_on_once() {
+    for order in 0..3 {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        let env = vault.seal("test.event", "{}".into());
+        let mut events = Vec::new();
+        match order {
+            0 => {
+                vault.deposit_raw(&env).await;
+                vault.send("test.other", "{}".into()).await;
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+            1 => {
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+                vault.send("test.other", "{}".into()).await;
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+            _ => {
+                vault.deposit_raw(&env).await;
+                vault.send("test.other", "{}".into()).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+                vault.deposit_raw(&env).await;
+                events.extend(s.poll(&mut store).await.unwrap());
+            }
+        }
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds.iter().filter(|k| **k == "test.event").count(), 1, "order {order}: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "test.other").count(), 1, "order {order}");
+    }
+}
+
+/// token_revoked on a retry whose first attempt may have been stored: the
+/// entry being sent may have arrived ("may have been sent"); only the
+/// entries behind it, untouched, are reported as not sent.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_retry_that_may_have_stored_is_reported_maybe_sent() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().temporary = 2;
+    s.send(&mut store, "test.first", "{}", false).await.unwrap();
+    s.send(&mut store, "test.second", "{}", false).await.unwrap();
+    assert_eq!(s.outbox_len(), 2, "both held");
+    {
+        let mut f = faults.lock().unwrap();
+        f.revoked = true;
+        f.revoked_after_retry = true;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    let _ = s.tend(&mut store, None).await;
+    assert!(s.is_refused());
+    assert_eq!(s.outbox_len(), 0);
+    assert_eq!(s.take_maybe_sent(), ["test.first"], "may have arrived");
+    assert_eq!(s.take_dropped(), ["test.second"], "never tried");
+}
