@@ -27,8 +27,8 @@
 //! set back holds no call open longer, and a sleep the monotonic clock
 //! doesn't count (Linux) ends it at its time. A wall clock set forward
 //! ends a call early (the safe side; it can't be told from such a sleep).
-//! The wall clock alone is used against the vault's times: an offer's
-//! `exp` and an ICE configuration's.
+//! The wall clock alone is used against the vault's times: an offer past
+//! its `exp` doesn't ring, and an ICE configuration's `exp`.
 //! The deadlines due are applied first in [`CallEngine::on_message`] and
 //! [`CallEngine::on_offer`], so an answer handled after the ring is over
 //! (on waking from sleep, before the tick) is not used.
@@ -61,11 +61,12 @@
 //!   configuration verifies; otherwise nothing is sent. An offer past its
 //!   `exp` doesn't ring. It rings for its `exp` minus its `ts` (both the
 //!   vault's clock), at most 90 s, counted from when its event was
-//!   received, and not past its `exp`. An offer for a call that ended here, rings already, or is
+//!   received, "whatever its own clock says" (§10.10). An offer for a call that ended here, rings already, or is
 //!   in progress here, is ignored. The caller's `call.ice` while it rings
 //!   is kept (at most 32), unused, and passed on after the answer.
-//! - **`call.ice`.** One past its envelope `exp` is dropped when it is
-//!   passed on, on both sides; [`Action::Candidates`] carries the `exp`.
+//! - **`call.ice`.** The session checked its envelope `exp` on delivery;
+//!   kept ones are passed on whatever their age (a late answer still needs
+//!   them), as both phones do.
 //! - **The SDP.** The check of the peer's SDP ([`SdpCheck`], exactly one
 //!   Opus audio section) comes with DC3's SDP code. Until then the only
 //!   one outside tests, [`no_sdp_yet`], refuses every SDP: no call rings
@@ -76,7 +77,8 @@
 //!   the caller's SDP come with [`Action::Connected`]; if the answer can't
 //!   be made, the device sends `call.end{not_encrypted}` instead.
 //! - **Glare.** A `call.end{busy}` for the call placed here with
-//!   `superseded_by` ends it with [`Cause::Superseded`], which names the
+//!   `superseded_by` (a lower `call_id`, not ended here) ends it with
+//!   [`Cause::Superseded`], which names the
 //!   winning call, the connection and the media: the driver answers that
 //!   call unasked, with never more than this media (DC3).
 //!
@@ -87,8 +89,10 @@
 //!   engine from one task. An action's send that fails is reported, as
 //!   below; one that may have arrived counts as sent.
 //! - **`call.start`.** [`Action::Start`] is sent as a request, from memory
-//!   only, with an envelope `exp` [`START_GIVE_UP`] after it is first
-//!   sent (a retransmission keeps the first one's). Once sent (or once it
+//!   only, with an envelope `exp` [`START_GIVE_UP`] plus
+//!   [`crate::access::STATUS_EXP_MARGIN`] after it is first sent, as
+//!   other requests have their margin (a retransmission keeps the first
+//!   one's). Once sent (or once it
 //!   may have arrived), the driver calls [`CallEngine::started`] with its
 //!   inner id, before it passes the engine any later message. If the
 //!   send surely never went, it calls [`CallEngine::start_failed`]: the
@@ -98,9 +102,8 @@
 //!   nothing.
 //! - **`call.answer`.** [`Action::Send`] of a `call.answer` is sent from
 //!   memory only. If it surely never went, the driver calls
-//!   [`CallEngine::answer_failed`]: the call ends here and nothing is
-//!   sent (the vault never learned of the answer: the call rings on at
-//!   the member's other devices). [`CallEngine::answer`] says why it did
+//!   [`CallEngine::answer_failed`]: the call ends with `call.end{failed}`
+//!   (§10.10 keeps connectivity failures `failed`, as Android sends it). [`CallEngine::answer`] says why it did
 //!   nothing ([`NotAnswered`]).
 //! - **A refused `call.start`.** [`Cause::Held`] (`owner_check_required`):
 //!   the driver passes the same answer to [`crate::access::Access`]
@@ -108,9 +111,11 @@
 //!   with `bad_request`: after a rotation of either vault's key, §10.10
 //!   has the device read both keys again and place the call once more;
 //!   [`super::Outgoing::after_refusal`] does that, and gives the new
-//!   parties or nothing (then the refusal is final). The driver keeps the
-//!   [`super::Outgoing`] it placed with until the start answer, and the
-//!   media and its SDP, for this. Every other refusal is final.
+//!   parties or nothing (then the refusal is final). Before placing again
+//!   the driver checks that the member still wants the call (it wasn't
+//!   hung up meanwhile). It keeps the [`super::Outgoing`] it placed with
+//!   until the start answer, and the media and its SDP, for this. Every
+//!   other refusal is final.
 //! - **From memory only.** `call.start` and `call.answer` carry the SDP:
 //!   they are never written to the stored outbox. The session's
 //!   [`crate::session::memory_only`] must cover both before any driver
@@ -211,7 +216,7 @@ impl Reason {
 
 /// The call codes a vault answers a `call.start` with (§10.10's table);
 /// any other is "other", so nothing the vault wrote is kept.
-const START_CODES: &[&str] = &["bad_request", "busy", "calls_off", "connection_unavailable", "exists", "internal", "not_found"];
+const START_CODES: &[&str] = &["bad_request", "busy", "calls_off", "connection_unavailable", "exists", "internal", "not_found", "session_required"];
 
 fn start_code(code: &str) -> &'static str {
     START_CODES.iter().copied().find(|k| *k == code).unwrap_or("other")
@@ -318,9 +323,8 @@ pub enum Action {
     PeerRinging { call_id: String },
     /// The call is set up: its key and the peer's SDP, for the media (DC3).
     Connected { call_id: String, established: Established },
-    /// The peer's candidates, for the media (DC3), to be dropped unused
-    /// once `exp` (the `call.ice` envelope's) has passed.
-    Candidates { call_id: String, body: Zeroizing<String>, exp: Option<DateTime<Utc>> },
+    /// The peer's candidates, for the media (DC3).
+    Candidates { call_id: String, body: Zeroizing<String> },
     /// The call ended.
     Ended { call_id: String, cause: Cause },
 }
@@ -379,12 +383,10 @@ struct Incoming {
     /// The checked offer; out while the driver reads the connection again
     /// before answering ([`CallEngine::take_ringing`]).
     offer: Option<VerifiedOffer>,
-    /// It rings for `ring` from `from` (when its event was received), and
-    /// not past the offer's `exp` (the vault's clock, read on the wall
-    /// clock).
+    /// It rings for `ring` from `from` (when its event was received),
+    /// whatever this computer's clock says of the offer's `exp`.
     from: Now,
     ring: TimeDelta,
-    exp: DateTime<Utc>,
     ice: wire::IceConfig,
     peer_sdp: Zeroizing<String>,
     peer_device_ik: [u8; IK_SIZE],
@@ -395,7 +397,7 @@ struct Incoming {
 
 impl Incoming {
     fn over(&self, now: Now) -> bool {
-        now.since(self.from) >= self.ring || now.wall >= self.exp
+        now.since(self.from) >= self.ring
     }
 }
 
@@ -445,12 +447,9 @@ fn suite_list(o: &Object<'_>, name: &str) -> Option<Vec<u64>> {
     o.array(name).ok()?.into_iter().map(|n| strict_json::as_uint(n, 1, 65_535).ok()).collect()
 }
 
-/// A `call.ice` passed on, unless its envelope `exp` has passed.
-fn candidates(call_id: &str, m: &Inner, now: Now) -> Option<Action> {
-    if m.exp.is_some_and(|e| now.wall >= e) {
-        return None;
-    }
-    Some(Action::Candidates { call_id: call_id.to_owned(), body: m.body.clone(), exp: m.exp })
+/// A `call.ice` passed on.
+fn candidates(call_id: &str, m: &Inner) -> Action {
+    Action::Candidates { call_id: call_id.to_owned(), body: m.body.clone() }
 }
 
 /// A message's ICE configuration, verified under `vault_ik` for
@@ -692,14 +691,14 @@ impl CallEngine {
         early.extend(o.early_answer.take());
         let mut out = vec![Action::Placed { call_id: call_id.clone(), ice, withheld }];
         for m in early {
-            out.extend(self.outgoing_event(&m, now));
+            out.extend(self.outgoing_event(&m));
         }
         out
     }
 
     /// An event for the outgoing call (`call.answer`, `call.ice`,
     /// `call.end`, `call.ringing`).
-    fn outgoing_event(&mut self, m: &Inner, now: Now) -> Vec<Action> {
+    fn outgoing_event(&mut self, m: &Inner) -> Vec<Action> {
         let Some(o) = self.outgoing.as_mut() else { return Vec::new() };
         let call_id = o.call_id.clone();
         if let OutState::Starting = o.state {
@@ -725,7 +724,9 @@ impl CallEngine {
             TYPE_END => {
                 let reason = Self::end_reason(m);
                 let o = self.end_outgoing().expect("checked above");
-                let by = (reason == Reason::Busy).then(|| Self::superseded_by(m)).flatten();
+                // Glare only for a winner with the lower id (both vaults
+                // apply that rule) that hasn't ended here.
+                let by = (reason == Reason::Busy).then(|| Self::superseded_by(m)).flatten().filter(|by| *by < call_id && !self.is_ended(by));
                 let cause = match by {
                     Some(by) => Cause::Superseded { by, connection_id: o.connection_id, media: o.media },
                     None => Cause::Peer(reason),
@@ -733,7 +734,7 @@ impl CallEngine {
                 vec![Action::Ended { call_id, cause }]
             }
             TYPE_RINGING => vec![Action::PeerRinging { call_id }],
-            TYPE_ICE => candidates(&call_id, m, now).into_iter().collect(),
+            TYPE_ICE => vec![candidates(&call_id, m)],
             TYPE_ANSWER => self.accept(m),
             _ => Vec::new(),
         }
@@ -821,7 +822,7 @@ impl CallEngine {
         }
         let Some(call_id) = call_id_of(&m.body) else { return Vec::new() };
         if self.outgoing.as_ref().is_some_and(|o| o.call_id == call_id) {
-            return self.outgoing_event(m, now);
+            return self.outgoing_event(m);
         }
         if self.active.as_ref().is_some_and(|a| a.call_id == call_id) {
             return match m.kind.as_str() {
@@ -830,7 +831,7 @@ impl CallEngine {
                     self.remember_ended(&call_id);
                     vec![Action::Ended { call_id, cause: Cause::Peer(Self::end_reason(m)) }]
                 }
-                TYPE_ICE => candidates(&call_id, m, now).into_iter().collect(),
+                TYPE_ICE => vec![candidates(&call_id, m)],
                 _ => Vec::new(),
             };
         }
@@ -952,10 +953,10 @@ impl CallEngine {
             }
             let ice = ice_of(&b, vault_ik, &call_id, now)?;
             let peer_device_ik = *offer.peer_device_ik();
-            Some(Incoming { call_id, media: offer.media(), connection_id, peer_ik, offer: Some(offer), from: received, ring, exp, ice, peer_sdp: sdp, peer_device_ik, candidates: Vec::new() })
+            Some(Incoming { call_id, media: offer.media(), connection_id, peer_ik, offer: Some(offer), from: received, ring, ice, peer_sdp: sdp, peer_device_ik, candidates: Vec::new() })
         })();
         if let Some(c) = rung {
-            out.push(Action::Ring { call_id: c.call_id.clone(), media: c.media, until: (c.from.wall + c.ring).min(c.exp) });
+            out.push(Action::Ring { call_id: c.call_id.clone(), media: c.media, until: c.from.wall + c.ring });
             self.incoming.push(c);
         }
         out
@@ -1055,7 +1056,7 @@ impl CallEngine {
                         established: Established::Callee { key, suite: out.suite, peer_device_ik: c.peer_device_ik, peer_sdp: c.peer_sdp, ice: c.ice },
                     },
                 ];
-                actions.extend(c.candidates.iter().filter_map(|m| candidates(call_id, m, now)));
+                actions.extend(c.candidates.iter().map(|m| candidates(call_id, m)));
                 Ok(actions)
             }
             Err(_) => {
@@ -1070,15 +1071,14 @@ impl CallEngine {
     }
 
     /// The driver's send of the `call.answer` for `call_id` surely never
-    /// went: the call ends here, and nothing is sent (the vault never
-    /// learned of the answer: it rings on at the member's other devices).
+    /// went: the call ends `failed`.
     pub fn answer_failed(&mut self, call_id: &str) -> Vec<Action> {
         if !self.active.as_ref().is_some_and(|a| a.call_id == call_id && a.answered) {
             return Vec::new();
         }
         self.active = None;
         self.remember_ended(call_id);
-        vec![Action::Ended { call_id: call_id.to_owned(), cause: Cause::Local(Reason::Failed) }]
+        vec![send_end(call_id, Reason::Failed), Action::Ended { call_id: call_id.to_owned(), cause: Cause::Local(Reason::Failed) }]
     }
 
     /// The member declines `call_id`, which rings here.

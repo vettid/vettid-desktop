@@ -548,10 +548,9 @@ fn an_offer_rings_only_when_everything_checks_out() {
     let mut b = w.b();
     let wrong = SigningKey::from_bytes(&[0x70; 32]).verifying_key().to_bytes();
     assert!(w.ring_with(&mut b, &good, wrong, t0()).is_empty());
-    // And the genuine one rings, for the offer's own time, not past its
-    // exp.
+    // And the genuine one rings, for the offer's own time.
     let out = w.ring(&mut b, &good, t0() + secs(3));
-    assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + secs(45)), "{out:?}");
+    assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + secs(48)), "{out:?}");
 }
 
 #[test]
@@ -1113,10 +1112,9 @@ fn a_sleep_the_monotonic_clock_does_not_count_ends_the_ring() {
 }
 
 /// An offer rings from when its event was received, not from when the
-/// driver passed it on, and never past its exp; one past its exp doesn't
-/// ring.
+/// driver passed it on; one past its exp doesn't ring.
 #[test]
-fn an_offer_rings_from_its_receipt_until_its_exp() {
+fn an_offer_rings_from_its_receipt() {
     let w = World::new();
     let mut a = w.a();
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
@@ -1128,12 +1126,14 @@ fn an_offer_rings_from_its_receipt_until_its_exp() {
     assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + MAX_RING), "{out:?}");
     assert!(b.tick(at(t0() + secs(89))).is_empty());
     assert_eq!(b.tick(at(t0() + secs(90))).len(), 2);
-    // Received late, 40 s after its ts: it rings until its exp only.
+    // Received 40 s after its ts (or on a clock 40 s fast): it rings
+    // exp − ts from then, whatever this clock says of its exp (§10.10).
     let offer = offer_from(&w, &start, t0(), t0() + secs(45));
     let mut b = w.b();
     let out = w.ring(&mut b, &offer, t0() + secs(40));
-    assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + secs(45)), "{out:?}");
-    assert_eq!(b.tick(at(t0() + secs(45))).len(), 2);
+    assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + secs(85)), "{out:?}");
+    assert!(b.tick(at(t0() + secs(84))).is_empty());
+    assert_eq!(b.tick(at(t0() + secs(85))).len(), 2);
     // Received at its exp, or with its ring over by the time it is passed
     // on: it doesn't ring.
     let mut b = w.b();
@@ -1165,39 +1165,35 @@ fn an_answer_after_the_ring_is_over_is_not_used() {
     assert!(matches!(&out[..], [Action::StopRinging { call_id }, Action::Ended { .. }, Action::Ring { .. }] if call_id == CALL), "{out:?}");
 }
 
-/// A `call.ice` past its envelope exp is dropped when it is passed on, on
-/// both sides; one passed on carries its exp.
+/// The candidates kept are passed on whatever their age: the session
+/// checked their exp on delivery, and a late answer still needs them.
 #[test]
-fn an_expired_call_ice_is_dropped_when_passed_on() {
+fn a_late_answer_still_gets_the_candidates_kept() {
     let w = World::new();
     let ice_until = |exp: DateTime<Utc>| {
         let mut m = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}"}}"#), t0());
         m.exp = Some(exp);
         m
     };
-    // The caller: kept before the start answer, which comes after one exp.
+    // The caller: kept before the start answer, which comes after their exp.
     let mut a = w.a();
     let _ = a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, at(t0()));
     assert!(a.on_message(&ice_until(t0() + secs(5)), &ik_a(), at(t0())).is_empty());
-    assert!(a.on_message(&ice_until(t0() + secs(60)), &ik_a(), at(t0())).is_empty());
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(8)), &ik_a(), at(t0() + secs(8)));
-    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Candidates { exp: Some(e), .. }] if *e == t0() + secs(60)), "{out:?}");
-    // And live, once placed.
-    assert!(a.on_message(&ice_until(t0() + secs(8)), &ik_a(), at(t0() + secs(9))).is_empty());
-    // The callee: kept while it rings, the member answers after one exp.
+    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Candidates { .. }]), "{out:?}");
+    // The callee: kept while it rings; the member answers at 35 s, after
+    // their 30 s.
     let mut a = w.a();
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
     let mut b = w.b();
     let _ = w.ring(&mut b, &offer_from(&w, &start, t0(), t0() + secs(45)), t0());
-    assert!(b.on_message(&ice_until(t0() + secs(1)), &ik_b(), at(t0())).is_empty());
-    assert!(b.on_message(&ice_until(t0() + secs(60)), &ik_b(), at(t0())).is_empty());
-    let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
-    assert_eq!(out.iter().filter(|x| matches!(x, Action::Candidates { .. })).count(), 1, "{out:?}");
-    // And live, once set up.
-    assert!(b.on_message(&ice_until(t0() + secs(2)), &ik_b(), at(t0() + secs(3))).is_empty());
-    assert_eq!(b.on_message(&ice_until(t0() + secs(60)), &ik_b(), at(t0() + secs(3))).len(), 1);
+    for _ in 0..2 {
+        assert!(b.on_message(&ice_until(t0() + secs(30)), &ik_b(), at(t0())).is_empty());
+    }
+    let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(35));
+    assert_eq!(out.iter().filter(|x| matches!(x, Action::Candidates { .. })).count(), 2, "{out:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1252,10 @@ fn a_held_vault_refuses_call_start() {
     a.started(CALL, &id, at(t0()));
     let out = a.on_message(&reply(&id, Status::Error { code: OWNER_CHECK_REQUIRED.into(), message: None }, "{}", t0()), &ik_a(), at(t0()));
     assert!(matches!(&out[..], [Action::Ended { cause: Cause::Held, .. }]), "{out:?}");
+    // §10.10's codes, named here (not read from the list under test).
+    for code in ["bad_request", "busy", "calls_off", "connection_unavailable", "exists", "internal", "not_found", "session_required"] {
+        assert!(START_CODES.contains(&code), "{code}");
+    }
     for code in START_CODES {
         let mut a = w.a();
         let _ = a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
@@ -1313,7 +1313,7 @@ fn a_start_that_never_went_ends_the_call_without_a_word() {
 }
 
 #[test]
-fn an_answer_that_never_went_ends_the_call_here_only() {
+fn an_answer_that_never_went_ends_the_call_failed() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
     let (start, _) = placed(&w, &mut a);
@@ -1323,7 +1323,8 @@ fn an_answer_that_never_went_ends_the_call_here_only() {
     assert!(a.answer_failed(CALL).is_empty(), "placed here");
     assert!(b.answer_failed(CALL2).is_empty());
     let out = b.answer_failed(CALL);
-    assert!(matches!(&out[..], [Action::Ended { cause: Cause::Local(Reason::Failed), .. }]), "{out:?}");
+    let (sent, cause) = ended_with(&out).unwrap();
+    assert_eq!((reason_of(sent).as_deref(), cause), (Some("failed"), &Cause::Local(Reason::Failed)));
     assert_eq!(b.active(), None);
 }
 
@@ -1443,22 +1444,28 @@ fn a_second_start_answer_is_not_used() {
 }
 
 /// Glare: the vault ends the call placed here for the connection's own
-/// call; the ending names it, with the connection and the media.
+/// call, with the lower id; the ending names it, with the connection and
+/// the media.
 #[test]
 fn a_superseded_call_names_the_winner() {
+    const LOWER: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T50";
     let w = World::new();
     let body = |reason: &str, by: &str| inner(TYPE_END, &Builder::new().string("call_id", CALL).string("reason", reason).string("superseded_by", by).finish(), t0() + secs(2));
     let mut a = w.a();
     let _ = placed(&w, &mut a);
-    let out = a.on_message(&body("busy", CALL2), &ik_a(), at(t0() + secs(2)));
+    let out = a.on_message(&body("busy", LOWER), &ik_a(), at(t0() + secs(2)));
     let [Action::Ended { cause: Cause::Superseded { by, connection_id, media }, .. }] = &out[..] else { panic!("{out:?}") };
-    assert_eq!((by.as_str(), connection_id.as_str(), *media), (CALL2, CONN_AT_A, Media::Audio));
-    // Not a ULID, or another reason: an ordinary end.
-    for (reason, by, want) in [("busy", "call-2", Reason::Busy), ("hangup", CALL2, Reason::Hangup)] {
+    assert_eq!((by.as_str(), connection_id.as_str(), *media), (LOWER, CONN_AT_A, Media::Audio));
+    // Not a ULID, a higher id, another reason, or a winner that ended
+    // here: an ordinary end.
+    for (reason, by, ended, want) in [("busy", "call-2", false, Reason::Busy), ("busy", CALL2, false, Reason::Busy), ("hangup", LOWER, false, Reason::Hangup), ("busy", LOWER, true, Reason::Busy)] {
         let mut a = w.a();
+        if ended {
+            a.remember_ended(LOWER);
+        }
         let _ = placed(&w, &mut a);
         let out = a.on_message(&body(reason, by), &ik_a(), at(t0() + secs(2)));
-        assert!(matches!(&out[..], [Action::Ended { cause: Cause::Peer(r), .. }] if *r == want), "{out:?}");
+        assert!(matches!(&out[..], [Action::Ended { cause: Cause::Peer(r), .. }] if *r == want), "{reason} {by} {ended}: {out:?}");
     }
 }
 
@@ -1550,4 +1557,94 @@ fn the_sdp_check_of_an_answer_gets_the_calls_media() {
     let _ = SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let _ = a.on_message(&answer_from(&w, body, t0() + secs(6)), &ik_a(), at(t0() + secs(6)));
     assert_eq!(SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut())), vec![(Media::Video, SDP_B.to_owned())]);
+}
+
+/// A clock 30 s fast still rings the offer's whole time (§10.10: exp − ts
+/// "whatever its own clock says").
+#[test]
+fn a_clock_30_s_fast_rings_the_whole_time() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+    let mut b = w.b();
+    // Sent at t0 by the vault's clock, received at once, on a clock that
+    // reads t0 + 30 s.
+    let out = w.ring(&mut b, &offer_from(&w, &start, t0(), t0() + secs(45)), t0() + secs(30));
+    assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + secs(75)), "{out:?}");
+    assert!(b.tick(at(t0() + secs(74))).is_empty());
+    assert!(b.take_ringing(CALL, at(t0() + secs(74))).is_some());
+}
+
+/// The offer's ICE configuration is verified under the vault key given
+/// with it (the vault's current key).
+#[test]
+fn an_offer_checks_its_ice_under_the_key_given() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+    let offer = offer_from(&w, &start, t0(), t0() + secs(45));
+    let a_ik = w.a_vault.verifying_key().to_bytes();
+    let rotated = SigningKey::from_bytes(&[0x71; 32]).verifying_key().to_bytes();
+    for (key, rings) in [(rotated, false), (ik_b(), true)] {
+        let mut b = w.b();
+        let out = b.on_offer(&offer, w.checked_at_b(&offer, a_ik).unwrap(), &key, at(t0()), at(t0()));
+        assert_eq!(out.len(), usize::from(rings), "{out:?}");
+    }
+}
+
+/// A call ended by start_failed or by a refused start answer is spent:
+/// not placed again under its id, and no offer for it rings.
+#[test]
+fn a_call_ended_before_it_was_placed_is_spent() {
+    let w = World::new();
+    for refused in [false, true] {
+        let mut a = w.a();
+        let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+        if refused {
+            let id = new_ulid(t0()).unwrap();
+            a.started(CALL, &id, at(t0()));
+            let _ = a.on_message(&reply(&id, Status::Error { code: "busy".into(), message: None }, "{}", t0()), &ik_a(), at(t0()));
+        } else {
+            let _ = a.start_failed(CALL);
+        }
+        assert!(a.is_ended(CALL), "refused {refused}");
+        assert_eq!(a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).err(), Some(CallError::Invalid));
+        // The same id offered to this device (B's view, for the check).
+        assert!(w.ring(&mut a, &offer_from(&w, &start, t0(), t0() + secs(45)), t0()).is_empty());
+    }
+}
+
+/// started for another call than the one given up gives nothing, and
+/// leaves the given-up one's hangup for its own report.
+#[test]
+fn started_for_another_call_gives_nothing() {
+    let w = World::new();
+    let mut a = w.a();
+    let _ = a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
+    let _ = a.hang_up(CALL);
+    assert!(a.started(CALL2, &new_ulid(t0()).unwrap(), at(t0())).is_empty());
+    assert_eq!(a.started(CALL, &new_ulid(t0()).unwrap(), at(t0())).len(), 1);
+}
+
+/// ring_again for a call that no longer waits for its confirmation (it
+/// ended meanwhile, or its offer wasn't taken) does nothing.
+#[test]
+fn ring_again_for_an_ended_call_does_nothing() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+    let offer = offer_from(&w, &start, t0(), t0() + secs(45));
+    let mut b = w.b();
+    let _ = w.ring(&mut b, &offer, t0());
+    let taken = b.take_ringing(CALL, at(t0())).unwrap();
+    let _ = b.on_message(&end(CALL, "hangup", t0() + secs(1)), &ik_b(), at(t0() + secs(1)));
+    b.ring_again(taken);
+    assert_eq!(b.ringing().count(), 0);
+    assert!(b.take_ringing(CALL, at(t0() + secs(1))).is_none());
+    // Not taken: not_confirmed with the offer back leaves it ringing as is.
+    let mut b = w.b();
+    let _ = w.ring(&mut b, &offer, t0());
+    let extra = w.checked_at_b(&offer, w.a_vault.verifying_key().to_bytes()).unwrap();
+    assert!(b.not_confirmed(CALL, NotConfirmed { error: CallError::Held, again: Some(Box::new(extra)) }).is_empty());
+    assert_eq!(b.ringing().count(), 1);
 }
