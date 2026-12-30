@@ -30,6 +30,9 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 # The handshake key schedule (HKDF-SHA256), relay URL checks, and mailbox
 # ids (the relay crate of this workspace).
 hkdf = "0.12"
+# HMAC-SHA-256 for a call's `confirm` (VAULT-MESSAGING §10.10 "Key
+# confirmation"): the copy hkdf already uses.
+hmac = "0.12"
 url = "2"
 # The short pairing code's two Argon2id derivations (VAULT-MESSAGING
 # §6.7.2): RustCrypto's argon2 (MIT/Apache-2.0), pure Rust, a maintained

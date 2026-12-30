@@ -205,6 +205,12 @@ pub fn as_string(raw: &str) -> Result<String, JsonError> {
     Ok(std::mem::take(&mut *s))
 }
 
+/// Read a raw value (an array element or a member of a checked text) as an
+/// object at nesting `level`.
+pub fn as_object(raw: &str, level: usize) -> Result<Object<'_>, JsonError> {
+    nested_object(raw, level)
+}
+
 /// Read a raw value as an integer in `[min, max]`, written as a plain JSON
 /// integer.
 pub fn as_uint(raw: &str, min: u64, max: u64) -> Result<u64, JsonError> {
