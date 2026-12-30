@@ -925,3 +925,10 @@ fn the_other_ice_limits() {
     assert!(signed(&config("A", 1 << 40, ""), "A", NOW).is_ok(), "exp at 2^40");
     assert_eq!(signed(&config("", 1_800_000_000, ""), "", NOW).unwrap_err(), CallError::Refused, "an empty call_id");
 }
+
+/// `Parties` prints neither key.
+#[test]
+fn parties_print_no_key() {
+    let p = Parties { caller: [0xab; IK_SIZE], callee: [0xcd; IK_SIZE] };
+    assert_eq!(format!("{p:?}"), "Parties { .. }");
+}
