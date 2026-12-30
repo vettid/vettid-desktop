@@ -589,14 +589,15 @@ Earlier complete runs of the harness had the same results, without B's own open 
 
 **What is seen.** Now and then a test in the desktop crate fails because the device file's save is refused:
 `replace: error 0xC0000022` (access denied) at the replace by handle (`credential::winacl::rename_by_handle`).
-A save waits 0.5 s on access denied (`DENIED_WAIT`) and then fails; the old file is kept. It happens more often
-right after a build. The cause is **likely a file-system filter (Defender's real-time protection is on here), not
-proven**. A program saving as the app does wasn't refused.
+A save waits 0.5 s on access denied (`DENIED_WAIT`) and then fails; the old file is kept. It may happen more
+often right after a build: in the earlier runs below, 1 of 10 runs right after a fresh build had it and 0 of 10
+without, too few to be sure. The cause is **likely a file-system filter (Defender's real-time protection is on
+here), not proven**. No save failed in a program saving as the app does.
 
 Machine: Windows 11 Pro 10.0.26300 x64, rustc 1.99.1 (MSVC), an Administrators member not elevated, Defender with
 real-time protection on and nothing changed in it. Code: `main` at `0b73c41` (#180) with #181's test changes.
 
-**Measurement 1: the tests.** 20 runs of `cargo test -p vettid-desktop --lib` (parallel, as CI runs it), each right
+**Measurement 1: the tests.** 20 runs of `cargo test -p vettid-desktop --lib` (parallel, as in CI), each right
 after a fresh link of the test binary, with temporary logging (not committed) at each refusal:
 
 | | Result |
@@ -607,14 +608,15 @@ after a fresh link of the test binary, with temporary logging (not committed) at
 | Opened for delete by the test process | yes |
 | The other rename class (`FileRenameInformation` instead of `FileRenameInformationEx` with POSIX semantics) | refused too |
 | The temporary file | used only by the test process, through its own handle |
-| A second try with a new temporary file, in the same save | refused again |
+| A second try with a new temporary file, in the same save | refused again (seen twice, 0.6 s apart) |
 
 Earlier runs of the same kind refused in 2 of 6, 0 of 10 and 1 of 20 runs. In the last of those, with a 10 s wait
 for the measurement, four saves in a row were refused for their whole wait: at least 40 s.
 
-That rules out a process holding the file (the tests' own included), a test that keeps a handle or changes
-permissions, a read-only file, and the POSIX rename itself. A filter refusing the operation fits; listing the
-filters (`fltmc`) needs administrator rights and wasn't done.
+The checks ran just after each refusal. That makes these unlikely: a process holding the file (the tests' own
+included), a test that keeps a handle or changes permissions, and a read-only file. It rules out the POSIX rename
+itself as the cause. A filter refusing the operation fits; listing the filters (`fltmc`) needs administrator
+rights and wasn't done.
 
 **Measurement 2: a program saving as the app does.** A scratch program (not committed) called the real save
 (`DeviceStore::save`, with DPAPI and the replace by handle) once a second for 2 minutes from its first start: 10
@@ -622,21 +624,23 @@ fresh builds, then 10 starts of the last one. It was a **debug** build: a releas
 isn't installed on this machine. In the same folder, as controls, the same program replaced a file of its own with a
 plain `MoveFileEx`, and a PowerShell loop ran `cmd /c move /y` on a file of its own every 0.25 s.
 
-| | Attempts | Refused |
+| | Attempts | Failed |
 |---|---|---|
-| Saves through the real path | 2,400 | 0 |
+| Saves through the real path | 2,400 | 0 (retries not recorded) |
 | `MoveFileEx` by the same program | 2,400 | 0 |
 | `cmd move` from PowerShell | about 8,700 | 0 |
 
 **What differs between them:** the tests run many threads at once that each make fresh temporary folders and
-create and replace files in them, right after the binary is linked. The program saved one file a second.
+create and replace files in them. The program saved one file a second. Which of these matters wasn't tested.
 
 **Open point:** 7 of the 2,400 saves were slow (140, 218, 298, 368, 385, 512 and 515 ms; the others under 40 ms),
-in fresh and old runs alike. All succeeded within the wait. Whether a refusal retried within the wait was among
-them, or slow DPAPI or disk, wasn't recorded.
+in fresh and old runs alike. All succeeded. Whether a refusal retried within the wait was among them, or slow
+DPAPI or disk, wasn't recorded.
 
-**If you see it:** run the tests a second time without building. If a member's program ever refuses a save for
-longer than its wait, open an issue with the log.
+**If you see it:** if a test fails with exactly this error, run the tests again without building. If it fails
+again, treat it as a real failure. If a member's program refuses a save, first check that the file isn't
+read-only (same error). Then open an issue with only the `replace: error …` or `replaced after …` line, not the
+whole log: it can hold the user name.
 
 ## Not tested yet
 
