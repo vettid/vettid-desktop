@@ -2943,8 +2943,18 @@ mod tests {
         let (vault, mut link) = live(dir.path()).await;
         assert_eq!(link.next_wait(Utc::now()), REFRESH_EVERY, "open: the usual pace");
         vault.lock_vault(None);
-        let _ = link.refresh().await;
-        assert!(matches!(link.vault_now(Utc::now()), VaultState::Locked { .. }));
+        let start = std::time::Instant::now();
+        let read = link.refresh().await;
+        // Failed once in ten parallel runs on a busy machine (cause not
+        // known): say what was found, so the next failure tells whether it
+        // is time or how "locked" is decided.
+        let found = link.vault_now(Utc::now());
+        assert!(
+            matches!(found, VaultState::Locked { .. }),
+            "after the lock, one read: {found:?}; read: {read:?}; reached the relay: {}; took {:?}",
+            link.session.last_request_reached(),
+            start.elapsed()
+        );
         assert_eq!(link.next_wait(Utc::now()), secs(0), "the lock notice: the next read at once");
         let mut waits = Vec::new();
         for _ in 0..6 {
