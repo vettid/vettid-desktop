@@ -184,9 +184,10 @@ pub struct DeviceState {
     /// The vault's `device.unlinked` arrived, with its `reason` (empty if
     /// none): the device was removed, and the app erases its state.
     pub unlinked: Option<String>,
-    /// Events that change this device's state (`device.unlinked`,
-    /// `identity.rotate`), stored before their ack and kept until the app
-    /// has handled them, in order.
+    /// Events that change this device's state (`device.unlinked`), stored
+    /// before their ack and kept until the app has handled them, in order.
+    /// An `identity.rotate` an earlier build kept here is followed and
+    /// taken out at open.
     pub inbox: Vec<Inner>,
     /// This device's last `device.session.end` while it waits for its
     /// answer (§6.8 "Ending"): no `device.session.request` goes out until

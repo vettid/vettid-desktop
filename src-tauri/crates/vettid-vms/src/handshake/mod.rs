@@ -135,6 +135,10 @@ pub enum HandshakeError {
     Config,
     /// The epoch's keys are retired.
     EpochRetired,
+    /// A rekey's `rotations` (S8) can't be read: the rest of the `hs.init`
+    /// isn't judged. The caller tells this apart from [`Self::Body`]: the
+    /// vault's identity links are unreadable, not just its message.
+    Rotations,
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -155,6 +159,7 @@ impl std::fmt::Display for HandshakeError {
             Self::Done => f.write_str("handshake: handshake aborted or completed"),
             Self::Config => f.write_str("handshake: invalid configuration"),
             Self::EpochRetired => f.write_str("handshake: epoch key retired"),
+            Self::Rotations => f.write_str("handshake: a rekey's rotations can't be read"),
         }
     }
 }

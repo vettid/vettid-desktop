@@ -319,7 +319,7 @@ impl Init {
                 None => Vec::new(),
                 // Only a rekey's, even empty.
                 Some(_) if purpose != Purpose::Rekey => return Err(BODY),
-                Some(_) => parse_links(&o.array("rotations").map_err(|_| BODY)?).map_err(|_| BODY)?,
+                Some(_) => parse_links(&o.array("rotations").map_err(|_| HandshakeError::Rotations)?).map_err(|_| HandshakeError::Rotations)?,
             },
         };
         init.validate()?;
@@ -479,14 +479,17 @@ mod tests {
         // 32 links fit (about 63 KB); 33 don't.
         let many: Vec<serde_json::Value> = (1..=33).map(|i| serde_json::from_str(&link(i, i + 1).marshal()).unwrap()).collect();
         assert_eq!(rekey(json!(many[..MAX_ROTATIONS])).unwrap().rotations.len(), MAX_ROTATIONS);
-        assert_eq!(rekey(json!(many)).err(), Some(BODY));
+        // Rotations that can't be read have their own error, told apart
+        // from a malformed body.
+        let rot = Some(HandshakeError::Rotations);
+        assert_eq!(rekey(json!(many)).err(), rot);
         // A statement that doesn't parse, or isn't an object.
         let mut bad = links[0].clone();
         bad["v"] = json!(2);
-        assert_eq!(rekey(json!([bad])).err(), Some(BODY));
-        assert_eq!(rekey(json!(["x"])).err(), Some(BODY));
-        assert_eq!(rekey(json!({})).err(), Some(BODY));
-        assert_eq!(rekey(json!(null)).err(), Some(BODY));
+        assert_eq!(rekey(json!([bad])).err(), rot);
+        assert_eq!(rekey(json!(["x"])).err(), rot);
+        assert_eq!(rekey(json!({})).err(), rot);
+        assert_eq!(rekey(json!(null)).err(), rot);
     }
 
     #[test]

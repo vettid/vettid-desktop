@@ -256,6 +256,11 @@ impl DeviceStore {
             .map_err(|_| CredentialError::IoError("seal".into()))?;
         let file = SealedFile { header, ciphertext: B64.encode(ciphertext) };
         let bytes = serde_json::to_vec(&file).map_err(|e| CredentialError::SerializationError(format!("device store: {e}")))?;
+        // One the reader wouldn't take back is refused here, before the
+        // old file is replaced: the stored state stays readable.
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(CredentialError::SerializationError("device store: too large to save".into()));
+        }
         store::write_private(&self.dir, DEVICE_FILE, &bytes)
     }
 
@@ -707,6 +712,26 @@ pub(crate) mod tests {
         let h2 = read_sealed(&dir).header;
         assert_eq!((h2.wrapped_key.as_str(), h2.created_at), (h.wrapped_key.as_str(), h.created_at));
         assert_ne!(h2.nonce, h.nonce, "a fresh nonce for each save");
+    }
+
+    /// A state too large for the reader is refused before the old file
+    /// is replaced; the one stored stays readable.
+    #[test]
+    fn a_save_too_large_to_read_back_keeps_the_old_file() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("vettid-desktop");
+        let b = Arc::new(Behaviour::default());
+        let mut s = store_with(&dir, &b);
+        s.save(STATE).unwrap();
+        // Base64 of a sealed state: 4/3 of it, so this is past 8 MiB.
+        let big = vec![0u8; (MAX_FILE as usize) * 3 / 4 + 1];
+        assert_eq!(s.save(&big), Err(StoreError::Io));
+        assert!(matches!(s.take_failure(), Some(CredentialError::SerializationError(m)) if m.contains("too large")));
+        assert_eq!(s.load().unwrap().as_deref().map(|v| &v[..]), Some(STATE));
+        // Just under the limit is saved and read back.
+        let fits = vec![1u8; (MAX_FILE as usize) * 3 / 4 - 4096];
+        s.save(&fits).unwrap();
+        assert_eq!(s.load().unwrap().as_deref().map(|v| v.len()), Some(fits.len()));
     }
 
     /// A clear forgets the data key: the next pairing gets a new one.

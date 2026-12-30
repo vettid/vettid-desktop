@@ -368,6 +368,12 @@ impl VaultKeys {
         &self.chain
     }
 
+    /// Whether `ik` is one of the vault's former keys: the one paired with
+    /// or one followed since, other than the key now.
+    pub fn is_former(&self, ik: &[u8; IK_SIZE]) -> bool {
+        ik != &self.ik && self.own().contains(&ik)
+    }
+
     /// The vault's keys: the one paired with and every one followed since.
     fn own(&self) -> Vec<&[u8; IK_SIZE]> {
         std::iter::once(&self.paired).chain(self.chain.iter().map(|l| &l.new_ik)).collect()

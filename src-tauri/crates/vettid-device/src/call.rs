@@ -41,23 +41,28 @@
 //!   with a new `call_id`, only if the parties changed (§10.10). In a
 //!   running call, the updates signed after the change fail their check
 //!   both ways.
-//! - *This member's own vault key:* the session follows it
-//!   ([`Session::vault_ik`] is then the new key), only from this device's
-//!   own vault through the session, never from a call message. Until it
-//!   has, a call being placed is refused (`bad_request`); once it has,
-//!   [`Outgoing::after_refusal`] finds the parties changed and the call is
-//!   placed again once, with a new `call_id`. An offer or answer the
-//!   peer's device signed under the new key doesn't verify, so the offer
-//!   doesn't ring and the answer is refused. An offer already ringing
-//!   when the key changes was signed under the old key: it still verifies
-//!   here, but this device's answer is signed over the old key too, and
-//!   the vault, once rotated, always refuses it and ends the call. A configuration or `call.update` the vault or
-//!   either device signed before the change still verifies until it
-//!   expires; one signed after it doesn't, so the servers aren't used and
-//!   the update is refused (the call stays as it was). This device's own
-//!   `call.update` and an ICE restart in a running call are signed over the
-//!   parties fixed at its offer and answer, so the vault refuses them after
-//!   the change. A call already set up keeps `k_call`.
+//! - *This member's own vault key:* the session follows it only from this
+//!   device's own vault through the session, never from a call message
+//!   ([`Session::vault_ik`] is then the new key).
+//!   - *Before the session followed it:* a call being placed is refused by
+//!     the vault (`bad_request`). An offer or answer the peer's device
+//!     signed under the new key doesn't verify here, so the offer doesn't
+//!     ring and the answer is refused; an ICE configuration the vault
+//!     signed under the new key doesn't verify either, so its servers
+//!     aren't used.
+//!   - *After it followed it:* [`Outgoing::after_refusal`] finds the
+//!     parties changed and a refused call is placed again once, with a new
+//!     `call_id`. A new offer, answer or ICE configuration under the new
+//!     key verifies; one under the old key doesn't. An offer already
+//!     ringing was checked under the old key: it keeps those parties, so
+//!     this device's answer is signed over the old key, and the vault, once
+//!     rotated, refuses it and ends the call.
+//!   - *A call in progress* keeps the parties fixed at its offer and
+//!     answer, and `k_call`. A `call.update` either device signed before
+//!     the change still verifies until it expires; one signed after it
+//!     doesn't, and the update is refused (the call stays as it was). This
+//!     device's own `call.update` and an ICE restart are signed over the
+//!     call's parties, so the vault refuses them after the change.
 
 use ed25519_dalek::VerifyingKey;
 use vettid_vms::call::{check_offer, Media, OfferShare, Parties, VerifiedOffer, IK_SIZE};

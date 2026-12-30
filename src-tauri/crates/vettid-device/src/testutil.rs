@@ -611,6 +611,12 @@ impl Vault {
     /// `hs.init` of purpose rekey under the current epoch, deposited.
     /// Returns its envelope.
     pub(crate) async fn start_rekey(&mut self) -> Vec<u8> {
+        self.start_rekey_edited(|b| b).await
+    }
+
+    /// [`Vault::start_rekey`] with its `hs.init` body changed by `edit`
+    /// before it is sealed.
+    pub(crate) async fn start_rekey_edited(&mut self, edit: impl FnOnce(String) -> String) -> Vec<u8> {
         let principal = self.principal();
         let (_, epoch, _, _) = self.handshake.as_mut().unwrap();
         let ks = epoch.snapshot().rk.expect("the current epoch's rk");
@@ -629,7 +635,7 @@ impl Vault {
         }
         .marshal()
         .unwrap();
-        let env = self.seal(TYPE_INIT, body);
+        let env = self.seal(TYPE_INIT, edit(body));
         self.deposit_raw(&env).await;
         self.rekey = Some((eph, env.clone(), ks));
         env
