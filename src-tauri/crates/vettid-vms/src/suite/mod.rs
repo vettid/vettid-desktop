@@ -57,6 +57,7 @@ pub const LABEL_SIG_FIN: &str = "vettid/vms/2/sig-fin";
 pub const LABEL_SAS: &str = "vettid/vms/2/sas";
 pub const LABEL_SAS_COMMIT: &str = "vettid/vms/2/sas-commit";
 pub const LABEL_BUNDLE: &str = "vettid/vms/2/bundle";
+pub const LABEL_ROTATE: &str = "vettid/vms/2/rotate";
 
 /// Why a primitive refused. No variant carries key or message material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
