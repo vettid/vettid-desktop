@@ -419,11 +419,14 @@ fn acl_error(path: &Path, e: super::winacl::AclError) -> CredentialError {
 /// log-out has wiped the pairing since `since`, so it can't recreate the
 /// folder after a log-out's wipe.
 pub fn ensure_config_dir_since(config_dir: &Path, since: WipeEpoch) -> Result<(), CredentialError> {
-    let _one_at_a_time = writer_lock();
-    if wipe_epoch() != since {
-        return Err(CredentialError::LoggedOutMeanwhile);
-    }
-    ensure_config_dir(config_dir)
+    // Waits for a save that holds the writer lock: off the worker.
+    off_the_runtime(|| {
+        let _one_at_a_time = writer_lock();
+        if wipe_epoch() != since {
+            return Err(CredentialError::LoggedOutMeanwhile);
+        }
+        ensure_config_dir(config_dir)
+    })
 }
 
 /// How many wipes this process has run (#30). Bumped by every wipe while
@@ -442,6 +445,17 @@ pub struct WipeEpoch(u64);
 /// will save, before anything that could wait.
 pub fn wipe_epoch() -> WipeEpoch {
     WipeEpoch(WIPES.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Run `f`, which may block, so that it doesn't stall the tokio worker it
+/// is called on: on a multi-threaded runtime the worker's other tasks move
+/// to another thread meanwhile (`block_in_place`). Elsewhere (no runtime,
+/// or a current-thread one, as in tests) `f` just runs.
+pub(super) fn off_the_runtime<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 /// One writer at a time in this process: a save, a delete or a wipe
@@ -579,6 +593,11 @@ pub(crate) fn wipe(config_dir: &Path) -> Result<(), CredentialError> {
 /// earlier format was here, first, and stays until a log-out confirms the
 /// key gone.
 pub fn remove_legacy_pairing(config_dir: &Path) -> Result<(), CredentialError> {
+    // Waits for a save that holds the writer lock: off the worker.
+    off_the_runtime(|| remove_legacy_pairing_locked(config_dir))
+}
+
+fn remove_legacy_pairing_locked(config_dir: &Path) -> Result<(), CredentialError> {
     let _one_at_a_time = writer_lock();
     let legacy = super::protector::Wiping { legacy: true, ..super::protector::Wiping::nothing() };
     let wiping = match pending_wipe(config_dir) {
@@ -611,6 +630,15 @@ pub fn wipe_for_logout(config_dir: Option<&Path>) -> Result<(), CredentialError>
 /// The wipe, then `remove_keys` with what the device file's header said
 /// before it (read under the lock; no folder: nothing known).
 fn wipe_then(
+    config_dir: Option<&Path>,
+    remove_keys: impl FnOnce(&super::protector::Wiping) -> Result<(), CredentialError>,
+) -> Result<(), CredentialError> {
+    // Waits for a save that holds the writer lock: off the worker (the
+    // log-out calls this from its async command).
+    off_the_runtime(|| wipe_then_locked(config_dir, remove_keys))
+}
+
+fn wipe_then_locked(
     config_dir: Option<&Path>,
     remove_keys: impl FnOnce(&super::protector::Wiping) -> Result<(), CredentialError>,
 ) -> Result<(), CredentialError> {

@@ -777,10 +777,14 @@ const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
 /// semantics is tried first; a file system or Windows version without it
 /// gets the plain FileRenameInformation with ReplaceIfExists, which is
 /// still by handle and relative. Another program (an antivirus scanner,
-/// the search indexer, a sync client) can hold the old file open for a
-/// moment, so a sharing violation or access denial is retried a few times.
+/// the search indexer, a sync client) can hold the old file open without
+/// delete sharing, which makes the replace fail with a sharing violation
+/// for as long as it holds it. A sharing violation is retried, with a
+/// growing pause, for up to [`REPLACE_WAIT`] in all. An access denial is
+/// retried as before, for up to [`DENIED_WAIT`]: no held file was seen to
+/// give it (a read-only file does, every time). Any other error fails at
+/// once. Until the rename succeeds the old file is whole.
 fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclError> {
-    const ATTEMPTS: u32 = 5;
 
     let name_w: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
     // A plain Win32 file name: no separator, stream, wildcard or control
@@ -821,9 +825,24 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
 
     let mut class = FileRenameInformationEx;
     let mut attempt = 1;
+    // Time spent pausing, measured, per error: a denial after sharing
+    // violations has its own (short) budget, and doesn't end the long one.
+    let mut waited_busy = std::time::Duration::ZERO;
+    let mut waited_denied = std::time::Duration::ZERO;
+    // Any other error: no budget, it fails at once.
+    let mut waited_other = std::time::Duration::ZERO;
+    let mut last = 0;
     loop {
         let status = try_rename(class);
         if status >= 0 {
+            if attempt > 1 {
+                log::warn!(
+                    "Credential store: replaced after {} attempts, {} ms waited (last error 0x{:08X})",
+                    attempt,
+                    (waited_busy + waited_denied).as_millis(),
+                    last as u32
+                );
+            }
             return Ok(());
         }
         if class == FileRenameInformationEx
@@ -832,16 +851,47 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
             class = FileRenameInformation;
             continue;
         }
-        let busy = status == STATUS_SHARING_VIOLATION || status == STATUS_ACCESS_DENIED;
-        if !busy || attempt == ATTEMPTS {
+        let (bound, waited) = match status {
+            STATUS_SHARING_VIOLATION => (REPLACE_WAIT, &mut waited_busy),
+            STATUS_ACCESS_DENIED => (DENIED_WAIT, &mut waited_denied),
+            _ => (std::time::Duration::ZERO, &mut waited_other),
+        };
+        let left = bound.saturating_sub(*waited);
+        if left.is_zero() {
             return Err(failed(format!(
-                "replace: error 0x{:08X} after {} attempts",
-                status as u32, attempt
+                "replace: error 0x{:08X} after {} attempts, {} ms waited",
+                status as u32,
+                attempt,
+                (waited_busy + waited_denied).as_millis()
             )));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt)));
+        last = status;
+        let start = std::time::Instant::now();
+        std::thread::sleep(replace_pause(attempt).min(left));
+        *waited += start.elapsed();
         attempt += 1;
     }
+}
+
+/// How long, in all, [`rename_by_handle`] pauses for another program to let
+/// go of the old file, measured (the last pause is cut to fit; a sleep may
+/// overrun it by a timer tick). The save holds the writer lock meanwhile.
+/// This is per save: an operation may save more than once (the session
+/// goes on after a save that waited and succeeded, and some steps go on
+/// after one that failed), so an operation can wait several times this,
+/// and a log-out about 19 s at worst if a program takes hold of every new
+/// file.
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long an access denial at the replace is retried, measured on its
+/// own: about 0.5 s, as before [`REPLACE_WAIT`] (pauses of 50, 100, 150 and
+/// 200 ms).
+const DENIED_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The pause after the `attempt`th refused replace: 50 ms more each time,
+/// at most 500 ms.
+fn replace_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(50 * u64::from(attempt.min(10)))
 }
 
 /// Removes the temporary file on drop unless the write succeeded.
@@ -1210,6 +1260,151 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert!(test_is_user_only(&path));
         assert_eq!(temps_in(&dir), 0, "no temporary file left");
+    }
+
+    /// The milliseconds a failed replace says it waited.
+    fn waited_ms(e: &str) -> u128 {
+        let (head, _) = e.rsplit_once(" ms waited").unwrap_or_else(|| panic!("{e}"));
+        head.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// Sets a file read-only, and back when dropped (also when a test fails).
+    struct ReadOnly(std::path::PathBuf);
+
+    impl ReadOnly {
+        fn set(path: &Path) -> Self {
+            let mut p = std::fs::metadata(path).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(path, p).unwrap();
+            ReadOnly(path.to_path_buf())
+        }
+    }
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            if let Ok(m) = std::fs::metadata(&self.0) {
+                let mut p = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, p);
+            }
+        }
+    }
+
+    /// Another program holds `dir\\connection.enc` open with `share` (no
+    /// delete sharing unless asked) for `hold`, from before the save starts;
+    /// then, if `read_only` is given, the file is read-only for that long
+    /// (set while it is still held). Returns the save's result, how long it
+    /// took from before the hold began, what the file holds, and the
+    /// temporary files left.
+    fn save_while_held(
+        share: u32,
+        hold: std::time::Duration,
+        read_only: Option<std::time::Duration>,
+    ) -> (Result<(), AclError>, std::time::Duration, Vec<u8>, usize) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("vettid-desktop");
+        ensure_private_dir(&dir).unwrap();
+        let path = dir.join("connection.enc");
+        write_private_file(&dir, "connection.enc", b"first").unwrap();
+        let start = std::time::Instant::now();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+        let p = path.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            let ro = read_only.map(|_| ReadOnly::set(&p));
+            drop(held);
+            if let (Some(ro), Some(d)) = (ro, read_only) {
+                std::thread::sleep(d);
+                drop(ro);
+            }
+        });
+        let got = write_private_file(&dir, "connection.enc", b"second");
+        let took = start.elapsed();
+        release.join().unwrap();
+        if got.is_ok() {
+            assert!(test_is_user_only(&path));
+        }
+        (got, took, std::fs::read(&path).unwrap(), temps_in(&dir))
+    }
+
+    const SHARE_READ: u32 = 1;
+    const SHARE_WRITE: u32 = 2;
+    const SHARE_DELETE: u32 = 4;
+
+    /// A file held for a second without delete sharing (measured: a hold of
+    /// more than about 0.5 s failed the save before the wait was bounded by
+    /// time) is replaced once it is let go.
+    #[test]
+    fn a_file_held_for_a_second_is_replaced_once_let_go() {
+        let hold = std::time::Duration::from_secs(1);
+        for share in [0, SHARE_READ, SHARE_READ | SHARE_WRITE] {
+            let (got, took, now, temps) = save_while_held(share, hold, None);
+            assert!(got.is_ok(), "share {share}: {got:?}");
+            assert!(took >= hold, "share {share}: waited for the hold: {took:?}");
+            assert_eq!((now.as_slice(), temps), (&b"second"[..], 0), "share {share}");
+        }
+    }
+
+    /// Held past the bound: the save fails with the sharing violation once
+    /// it has waited the bound, before the hold ends; the old file is kept
+    /// whole and no temporary file is left.
+    #[test]
+    fn a_file_held_past_the_bound_keeps_the_old_one() {
+        let hold = std::time::Duration::from_secs(6);
+        let (got, took, now, temps) = save_while_held(SHARE_READ, hold, None);
+        let e = got.unwrap_err().to_string();
+        assert!(e.contains("replace: error 0xC0000043"), "{e}");
+        assert!(waited_ms(&e) >= REPLACE_WAIT.as_millis(), "{e}");
+        assert!(took < hold, "failed before the hold ended: {took:?}");
+        assert_eq!((now.as_slice(), temps), (&b"first"[..], 0));
+    }
+
+    /// A denial after a second of sharing violations has its own budget:
+    /// the file, read-only for 300 ms after it is let go, is then replaced.
+    #[test]
+    fn a_denial_after_sharing_violations_has_its_own_wait() {
+        let hold = std::time::Duration::from_secs(1);
+        let read_only = std::time::Duration::from_millis(300);
+        let (got, took, now, temps) = save_while_held(SHARE_READ, hold, Some(read_only));
+        assert!(got.is_ok(), "{got:?}");
+        assert!(took >= hold + read_only, "{took:?}");
+        assert_eq!((now.as_slice(), temps), (&b"second"[..], 0));
+    }
+
+    /// A read-only file is refused (access denied) every time: the save
+    /// fails after the short wait, not the long one, and keeps the old file.
+    #[test]
+    fn a_read_only_file_fails_after_the_short_wait() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("vettid-desktop");
+        ensure_private_dir(&dir).unwrap();
+        let path = dir.join("connection.enc");
+        write_private_file(&dir, "connection.enc", b"first").unwrap();
+        let _ro = ReadOnly::set(&path);
+        let e = write_private_file(&dir, "connection.enc", b"second").unwrap_err().to_string();
+        assert!(e.contains("replace: error 0xC0000022"), "{e}");
+        let waited = waited_ms(&e);
+        assert!(waited >= DENIED_WAIT.as_millis() && waited < REPLACE_WAIT.as_millis(), "{e}");
+        assert_eq!((std::fs::read(&path).unwrap().as_slice(), temps_in(&dir)), (&b"first"[..], 0));
+    }
+
+    /// Held with delete sharing: replaced at the first attempt (nothing
+    /// waited, so no retry is logged).
+    #[test]
+    fn a_file_held_with_delete_sharing_is_replaced_at_once() {
+        let hold = std::time::Duration::from_secs(5);
+        let (got, took, now, temps) = save_while_held(SHARE_READ | SHARE_WRITE | SHARE_DELETE, hold, None);
+        assert!(got.is_ok(), "{got:?}");
+        assert!(took < hold, "{took:?}");
+        assert_eq!((now.as_slice(), temps), (&b"second"[..], 0));
+    }
+
+    #[test]
+    fn the_replace_pause_grows_to_half_a_second() {
+        let pauses: Vec<u64> = (1..=12).map(|a| replace_pause(a).as_millis() as u64).collect();
+        assert_eq!(pauses, [50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 500, 500]);
     }
 
     /// A failure after the temporary file is written but before it replaces
