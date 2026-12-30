@@ -341,23 +341,32 @@ async fn a_stored_answer_pinned_to_a_former_key_ends_at_open() {
     assert_eq!(s.keys.current().id(), epoch, "not established");
 }
 
-/// A late hs.init under a former key of the vault's own chain, with no
-/// links or only ones already followed, is refused without starting the
-/// clock; one under a stranger's key starts it.
-#[tokio::test]
-async fn a_late_rekey_under_a_former_key_starts_no_clock() {
+/// A rotation K0→K1 followed from a notice with `ts` = `moved` seconds from
+/// now; the session and the vault, back at K0 (as a copy still there
+/// would be), with the link `a`.
+async fn followed_then_back_at_k0(moved: i64) -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, Flaky, Session<Mem, Ticking>, Rotation) {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     let k0 = vault.ik.clone();
     let kem0 = std::mem::replace(&mut vault.kem, PrivateKey::from_seed(&[0; 32]).unwrap());
     let a = vault.rotate(21);
-    vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
+    let mut n = event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a)));
+    n.ts = Utc::now() + TimeDelta::seconds(moved);
+    vault_deposit(&mut vault, n, None).await;
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.vault_ik(), ik(&vault));
-    let (k1, kem1) = (vault.ik.clone(), PrivateKey::from_seed(&[21; 32]).unwrap());
-    // As K0: no links, then the link already followed.
+    assert!(s.state.vault.keys_moved_ts.is_some());
     vault.ik = k0;
     vault.kem = kem0;
+    (relay, vault, faults, store, s, a)
+}
+
+/// A late hs.init under a former key of the vault's own chain (made before
+/// the message that moved the keys), with no links or only ones already
+/// followed, is refused without starting the clock.
+#[tokio::test]
+async fn a_late_rekey_under_a_former_key_starts_no_clock() {
+    let (_relay, mut vault, _faults, mut store, mut s, a) = followed_then_back_at_k0(120).await;
     for links in [vec![], vec![a.clone()]] {
         vault.rotations = links;
         vault.start_rekey().await;
@@ -374,11 +383,29 @@ async fn a_late_rekey_under_a_former_key_starts_no_clock() {
     assert_eq!(s.take_rotation_refusals(), ["rotation.identity"]);
     assert!(s.state.vault.rekey_refused_since.is_some());
     // And the vault's own key now still rekeys.
-    vault.ik = k1;
-    vault.kem = kem1;
+    vault.ik = SigningKey::from_bytes(&[21; 32]);
+    vault.kem = PrivateKey::from_seed(&[21; 32]).unwrap();
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.awaiting.len(), 1);
+}
+
+/// One made after the message that moved the keys is a vault still at the
+/// former key: refused with rotation.identity, and the clock starts. The
+/// same when that time isn't stored (a store from before it).
+#[tokio::test]
+async fn a_newer_rekey_under_a_former_key_starts_the_clock() {
+    for stored in [true, false] {
+        let (_relay, mut vault, _faults, mut store, mut s, _a) = followed_then_back_at_k0(-120).await;
+        if !stored {
+            s.state.vault.keys_moved_ts = None;
+        }
+        vault.start_rekey().await;
+        s.poll(&mut store).await.unwrap();
+        assert!(s.awaiting.is_empty(), "refused");
+        assert_eq!(s.take_rotation_refusals(), ["rotation.identity"], "stored {stored}");
+        assert!(s.state.vault.rekey_refused_since.is_some(), "stored {stored}");
+    }
 }
 
 /// A rekey whose rotations can't be read is refused with rotation.body,
@@ -664,4 +691,102 @@ async fn a_notice_under_a_retired_epoch_is_followed() {
     assert!(s.poll(&mut store).await.unwrap().is_empty());
     assert_eq!(s.vault_ik(), ik(&vault));
     assert_eq!(vault.device_waiting(), 0, "acked");
+}
+
+/// "Stays dirty" survives failed saves: a change left unstored at open
+/// goes with a later quiet poll, after two more failed saves.
+#[tokio::test]
+async fn dirty_survives_failed_saves() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let a = vault.rotate(21);
+    let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
+    let mut stored = event(IDENTITY_ROTATE, &notice(&[a]));
+    stored.seq = Some(1);
+    state.inbox.push(stored);
+    state.save(&mut store).unwrap();
+    store.fail = true;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    for _ in 0..2 {
+        assert!(s.poll_now(&mut store).await.is_err());
+        assert!(s.dirty, "still dirty after a failed save");
+    }
+    store.fail = false;
+    s.poll_now(&mut store).await.unwrap();
+    assert!(!s.dirty);
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(s.state.inbox.is_empty(), "stored by the quiet poll");
+    assert_eq!(s.vault_ik(), ik(&vault));
+}
+
+/// The clock is cleared when a rekey is established (its hs.fin), not
+/// when it is answered.
+#[tokio::test]
+async fn the_clock_clears_at_the_fin_not_the_answer() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let a = vault.rotate(21);
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.state.vault.rekey_refused_since.is_some(), "refused: started");
+    vault.rotations = vec![a];
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.awaiting.len(), 1, "answered");
+    assert!(s.state.vault.rekey_refused_since.is_some(), "not cleared at the answer");
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.state.vault.rekey_refused_since.is_none(), "cleared at hs.fin");
+}
+
+/// A rekey refused for its links gives their own reason: a link that
+/// doesn't start at the key this device holds is rotation.chain.
+#[tokio::test]
+async fn a_refused_rekey_gives_its_own_reason() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let _ = vault.rotate(21);
+    let b = vault.rotate(22); // K1→K2, skipping K0→K1
+    vault.rotations = vec![b];
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.awaiting.is_empty());
+    assert_eq!(s.take_rotation_refusals(), ["rotation.chain"]);
+    assert!(s.state.vault.rekey_refused_since.is_some());
+}
+
+/// from.kem is checked when every link was followed already: it must be
+/// the KEM key this device holds.
+#[tokio::test]
+async fn from_kem_when_the_links_were_followed_already() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let a = vault.rotate(21);
+    vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
+    s.poll(&mut store).await.unwrap();
+    vault.rotations = vec![a];
+    let right = std::mem::replace(&mut vault.kem, PrivateKey::from_seed(&[5; 32]).unwrap());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.awaiting.is_empty(), "another kem: refused");
+    assert_eq!(s.take_rotation_refusals(), ["rotation.identity"]);
+    vault.kem = right;
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.awaiting.len(), 1, "the one held: answered");
+}
+
+/// A refusal lowers a refusal time ahead of the clock to its own time.
+#[tokio::test]
+async fn a_refusal_lowers_a_time_ahead_of_the_clock() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let now = Utc::now();
+    s.state.vault.rekey_refused_since = Some(now + TimeDelta::days(3));
+    s.note_rekey_refused(now);
+    assert_eq!(s.state.vault.rekey_refused_since, Some(now));
+    // An earlier one stays.
+    s.note_rekey_refused(now + TimeDelta::hours(1));
+    assert_eq!(s.state.vault.rekey_refused_since, Some(now));
 }

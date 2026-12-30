@@ -123,12 +123,17 @@ pub struct VaultRecord {
     /// the last one established (§6.5): 24 hours on, the vault's keys are
     /// stale ([`crate::session::Session::vault_keys_stale`]).
     pub rekey_refused_since: Option<DateTime<Utc>>,
+    /// The `ts` of the message that last moved the vault's keys (a notice
+    /// or a rekey's `hs.init`): an `hs.init` under a former key with an
+    /// earlier `ts` is late. `None` in a store from before it: every one
+    /// counts as newer.
+    pub keys_moved_ts: Option<DateTime<Utc>>,
 }
 
 impl VaultRecord {
     /// The record a pairing makes: no links yet.
     pub fn paired(ik: VerifyingKey, kem: PublicKey, relay: RelayAddr) -> Self {
-        Self { paired_ik: ik.to_bytes(), ik, kem, relay, chain: Vec::new(), seen_links: Vec::new(), conflict: None, rekey_refused_since: None }
+        Self { paired_ik: ik.to_bytes(), ik, kem, relay, chain: Vec::new(), seen_links: Vec::new(), conflict: None, rekey_refused_since: None, keys_moved_ts: None }
     }
 
     /// The vault's keys, checked ([`VaultKeys::load`]).
@@ -465,6 +470,9 @@ impl DeviceState {
             let c = Builder::new().base64("old_ik", &c.old_ik).base64("first", &c.first).base64("second", &c.second).finish();
             vault = vault.raw("conflict", &c);
         }
+        if let Some(t) = self.vault.keys_moved_ts {
+            vault = vault.string("keys_moved_ts", &format_ts(t));
+        }
         if let Some(t) = self.vault.rekey_refused_since {
             vault = vault.string("rekey_refused_since", &format_ts(t));
         }
@@ -573,7 +581,7 @@ impl DeviceState {
         relay.validate().map_err(|_| StoreError::Corrupt)?;
         let ik = vk(&v, "ik")?;
         let kem = PublicKey::parse(&v.base64("kem", Some(EK_SIZE)).map_err(c)?).map_err(|_| StoreError::Corrupt)?;
-        const LINK_FIELDS: [&str; 5] = ["paired_ik", "chain", "seen_links", "conflict", "rekey_refused_since"];
+        const LINK_FIELDS: [&str; 6] = ["paired_ik", "chain", "seen_links", "conflict", "rekey_refused_since", "keys_moved_ts"];
         let vault = if version == 1 {
             // From before the links: none of their fields, and the key now
             // is the one paired with.
@@ -599,15 +607,19 @@ impl DeviceState {
                     Some(Conflict { old_ik: k32(&x, "old_ik")?, first: k32(&x, "first")?, second: k32(&x, "second")? })
                 }
             };
-            let rekey_refused_since = match v.opt_string("rekey_refused_since").map_err(c)? {
-                None => None,
-                Some(t) => Some(parse_ts(&t).ok_or(StoreError::Corrupt)?),
+            let ts = |n: &str| -> Result<Option<DateTime<Utc>>, StoreError> {
+                match v.opt_string(n).map_err(c)? {
+                    None => Ok(None),
+                    Some(t) => Ok(Some(parse_ts(&t).ok_or(StoreError::Corrupt)?)),
+                }
             };
+            let rekey_refused_since = ts("rekey_refused_since")?;
+            let keys_moved_ts = ts("keys_moved_ts")?;
             let seen_links = links("seen_links")?;
             if seen_links.len() > MAX_SEEN {
                 return Err(StoreError::Corrupt);
             }
-            VaultRecord { ik, kem, relay, paired_ik: k32(&v, "paired_ik")?, chain: links("chain")?, seen_links, conflict, rekey_refused_since }
+            VaultRecord { ik, kem, relay, paired_ik: k32(&v, "paired_ik")?, chain: links("chain")?, seen_links, conflict, rekey_refused_since, keys_moved_ts }
         };
         // Checked as it is read: a chain that doesn't check is never used.
         vault.keys()?;

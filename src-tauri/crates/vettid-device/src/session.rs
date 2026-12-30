@@ -121,8 +121,9 @@
 //!   - rekeys refused for the vault's identity, or for `rotations` that
 //!     can't be read, for 24 hours with none established:
 //!     [`Session::vault_keys_stale`]. A late `hs.init` under a former key
-//!     of the vault's own chain that leads nowhere new is refused without
-//!     starting that clock. A refusal time ahead of the clock (set back)
+//!     of the vault's own chain that leads nowhere new (its `ts` before
+//!     that of the message that moved the keys) is refused without
+//!     starting that clock; a newer one starts it. A refusal time ahead of the clock (set back)
 //!     is brought back to now at open and at each poll;
 //!   - other refusals give fixed codes ([`Session::take_rotation_refusals`]);
 //!   - a stored chain that doesn't check fails [`Session::open`]
@@ -472,6 +473,7 @@ fn fit_waiting((mut r, init): (ResponderState, String), now: DateTime<Utc>) -> R
 /// What the engine keeps across an operation, to roll back if storing
 /// fails.
 struct Checkpoint {
+    dirty: bool,
     state: DeviceState,
     rotation_refusals: usize,
     keys: KeyringState,
@@ -683,7 +685,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// Follow the links of an `identity.rotate` (§3.4) opened under the
     /// vault's session: the new keys, chain, seen links and any conflict go
     /// into the state, stored with the batch before the ack.
-    fn follow_notice(&mut self, body: &str) {
+    fn follow_notice(&mut self, body: &str, ts: DateTime<Utc>) {
         let Ok(keys) = self.state.vault.keys() else {
             // Checked when read; kept as it is rather than replaced.
             self.note_refusal("rotation.load");
@@ -697,13 +699,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
             }
         };
         let f = keys.follow(&self.state.vault.seen_links, &links);
-        self.keep_followed(f, true);
+        self.keep_followed(f, true, ts);
     }
 
     /// What [`VaultKeys::follow`](vettid_vms::rotation::VaultKeys::follow)
     /// gave: the seen links and a conflict always; the keys only when
     /// `take_keys` (a refused rekey moves none).
-    fn keep_followed(&mut self, f: Followed, take_keys: bool) {
+    fn keep_followed(&mut self, f: Followed, take_keys: bool, ts: DateTime<Utc>) {
         self.state.vault.seen_links = f.seen;
         self.dirty = true;
         match f.outcome {
@@ -713,6 +715,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 self.state.vault.ik = ik;
                 self.state.vault.kem = k.kem().clone();
                 self.state.vault.chain = k.chain().to_vec();
+                self.state.vault.keys_moved_ts = Some(ts);
                 // Every waiting answer pinned to another key ends, with its
                 // queued hs.resp: an hs.fin signed by a former key (an old
                 // copy of the vault) must not establish an epoch.
@@ -743,6 +746,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
     }
 
+    /// A rekey refused for the vault's identity at `now`: the clock toward
+    /// "stale" starts, or keeps its first time, never ahead of `now`.
+    fn note_rekey_refused(&mut self, now: DateTime<Utc>) {
+        self.state.vault.rekey_refused_since = Some(self.state.vault.rekey_refused_since.map_or(now, |t| t.min(now)));
+        self.dirty = true;
+    }
+
     /// Follow the `identity.rotate` events an earlier build kept in the
     /// inbox, in order, and take them out. Says whether there were any.
     fn follow_stored_notices(&mut self) -> bool {
@@ -753,7 +763,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.state.inbox.retain(|e| e.kind != IDENTITY_ROTATE);
         if self.state.unlinked.is_none() {
             for n in &notices {
-                self.follow_notice(&n.body);
+                self.follow_notice(&n.body, n.ts);
             }
         }
         self.dirty = true;
@@ -998,6 +1008,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             dropped: self.dropped.len(),
             maybe_sent: self.maybe_sent.len(),
             rotation_refusals: self.rotation_refusals.len(),
+            dirty: self.dirty,
         }
     }
 
@@ -1022,7 +1033,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.dropped.truncate(c.dropped);
         self.maybe_sent.truncate(c.maybe_sent);
         self.rotation_refusals.truncate(c.rotation_refusals);
-        self.dirty = false;
+        // Dirty as it was before the batch: a change a failed save left
+        // unstored (at open, say) still goes with the next one.
+        self.dirty = c.dirty;
     }
 
     /// Prune what has outlived its keep, then store.
@@ -1883,11 +1896,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let (stored, seen) = (self.state.vault.ik, &self.state.vault.seen_links);
         let mut followed: Option<(Followed, Vec<Rotation>)> = None;
         // An hs.init under a former key of the vault's own chain that
-        // leads nowhere new: a late copy, refused, but no sign that this
-        // device can't confirm the vault's keys.
+        // leads nowhere new, made before the message that moved the keys
+        // (its ts earlier): a late copy, refused, but no sign that this
+        // device can't confirm the vault's keys. One made after it is a
+        // vault still at that key, and starts the clock (as does any, when
+        // that time isn't stored).
+        let late = self.state.vault.keys_moved_ts.is_some_and(|t| inner.ts < t);
         let mut former = false;
         let answered = answer_rekey_following(raw, inner, self.keys.current(), &cfg, |links, from| {
-            let is_former = |from: &VerifyingKey| *from != stored && keys.is_former(from.as_bytes());
+            let is_former = |from: &VerifyingKey| late && *from != stored && keys.is_former(from.as_bytes());
             if links.is_empty() {
                 former = is_former(from);
                 return Ok((stored, None));
@@ -1916,7 +1933,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     if let Err(e) = f.outcome {
                         kept.outcome = Err(e);
                     }
-                    self.keep_followed(kept, false);
+                    self.keep_followed(kept, false, inner.ts);
                 }
                 // Refused for the vault's identity (its links, or a key
                 // this device doesn't hold): the clock toward "stale"
@@ -1938,14 +1955,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     _ => false,
                 };
                 if start {
-                    self.state.vault.rekey_refused_since = Some(self.state.vault.rekey_refused_since.map_or(now, |t| t.min(now)));
-                    self.dirty = true;
+                    self.note_rekey_refused(now);
                 }
                 return;
             }
         };
         if let Some((f, _)) = followed {
-            self.keep_followed(f, true);
+            self.keep_followed(f, true, inner.ts);
         }
         self.push_outbox(OutboxEntry { kind: TYPE_RESP.into(), payload: resp, created: now, exp: None, re: Some(inner.id.clone()), maybe_stored: false });
         self.awaiting.push(Waiting { responder, init: inner.id.clone() });
@@ -1999,7 +2015,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if inner.response.is_none() && inner.kind == IDENTITY_ROTATE {
             // A removed device acts on nothing more.
             if self.state.unlinked.is_none() {
-                self.follow_notice(&inner.body);
+                self.follow_notice(&inner.body, inner.ts);
             }
             return true;
         }
