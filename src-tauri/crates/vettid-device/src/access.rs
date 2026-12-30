@@ -791,8 +791,9 @@ impl Access {
     }
 
     /// The vault answered `owner_check_required` at `at`: it is held
-    /// (§3.6.3). A hold already known keeps its deadline and counts.
-    fn learn_held_answer(&mut self, answer: &Inner) {
+    /// (§3.6.3). A hold already known keeps its deadline and counts. Also
+    /// for the answers other modules wait for themselves (`call`).
+    pub(crate) fn learn_held_answer(&mut self, answer: &Inner) {
         if !hold_answer(answer) || !self.vault_not_older(answer.ts, answer.seq) {
             return;
         }

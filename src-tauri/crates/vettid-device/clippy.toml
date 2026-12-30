@@ -1,0 +1,6 @@
+# The parties of a call come only from call::Outgoing::place and
+# call::Incoming::check_offer (call.rs): the offer's wire check is called
+# there and nowhere else in this crate. CI runs clippy with -D warnings.
+disallowed-methods = [
+    { path = "vettid_vms::call::check_offer", reason = "use call::Incoming::check_offer: it reads the connection and takes the own key from the session" },
+]

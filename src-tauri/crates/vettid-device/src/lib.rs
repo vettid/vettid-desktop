@@ -20,6 +20,8 @@
 //! - [`access`]: access sessions (§6.8): requesting, ending, the
 //!   ordering rule between them, and what `vault.status` and the vault's
 //!   `device.session.*` events say.
+//! - [`call`]: the parties of a call: the vault's call level, the peer
+//!   connection's key, and rule 6 (§10.10).
 //! - [`display`]: what the desktop may show of what the vault's side
 //!   wrote.
 //!
@@ -32,6 +34,7 @@ compile_error!("the dev-file-store feature writes keys to a plain file: it is fo
 compile_error!("the dev-relay feature trusts the dev stack's TEST-ONLY TLS root: it is for development builds only");
 
 pub mod access;
+pub mod call;
 pub mod display;
 pub mod order;
 pub mod pairing;
