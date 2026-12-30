@@ -522,6 +522,26 @@ async fn a_confirmation_that_times_out_gives_the_offer_back() {
     assert_eq!(offer.unwrap().call_id(), parts.id);
 }
 
+/// A reading the vault refuses in a way that may pass (its `internal`,
+/// `rate_limited` or `unavailable`, or a held vault) gives the offer back
+/// too.
+#[tokio::test]
+async fn a_confirmation_that_may_pass_gives_the_offer_back() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store);
+    let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let c = Caller::new();
+    let parts = OfferParts::new(&c, vault.principal().ik.to_bytes());
+    // The held vault last: the access learns the hold.
+    for (code, want) in [("internal", CallError::Vault("internal")), ("rate_limited", CallError::Vault("rate_limited")), ("unavailable", CallError::Vault("unavailable")), (OWNER_CHECK_REQUIRED, CallError::Held)] {
+        let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+        let (got, _) = tokio::join!(got.unwrap().confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error(code), "{}"));
+        let e = got.unwrap_err();
+        assert_eq!(e.error, want, "{code}");
+        assert!(e.again.is_some(), "the offer back: {code}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What is printed.
 

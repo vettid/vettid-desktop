@@ -82,6 +82,14 @@ impl IceConfig {
     pub fn servers(&self) -> &[IceServer] {
         &self.servers
     }
+
+    /// The same configuration without the servers that carry a credential:
+    /// how a device keeps a `withheld` copy (VAULT-MESSAGING §10.10, no TURN
+    /// server on its side). The credentials dropped are wiped.
+    pub fn without_credentials(mut self) -> IceConfig {
+        self.servers.retain(|s| s.username.is_none() && s.credential.is_none());
+        self
+    }
 }
 
 /// A `stun:`, `stuns:`, `turn:` or `turns:` URL of at most 512 bytes, with

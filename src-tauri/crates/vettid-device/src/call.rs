@@ -417,14 +417,16 @@ impl Incoming {
     /// Before answering: read the connection again. It must still be
     /// `active` with the key it had at the offer, or the call isn't
     /// answered. The offer, and its parties, are those checked at the
-    /// offer. If the reading itself failed (the session: relay, timeout),
-    /// the offer comes back in [`NotConfirmed::again`], so the member can
-    /// answer again while it rings; any other refusal ends it.
+    /// offer. If the reading failed in a way that may pass (the session:
+    /// relay, timeout; a held vault; the vault's `internal`,
+    /// `rate_limited` or `unavailable`), the offer comes back in
+    /// [`NotConfirmed::again`], so the member can answer again while it
+    /// rings; any other refusal ends it.
     pub async fn confirm<T: Transport, C: Clock>(self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<VerifiedOffer, NotConfirmed> {
         match read_peer(access, s, store, &self.connection_id).await {
             Ok(now) if now.ik == self.peer_ik => Ok(self.offer),
             Ok(_) => Err(NotConfirmed { error: CallError::Refused, again: None }),
-            Err(error @ CallError::Session(_)) => Err(NotConfirmed { error, again: Some(Box::new(self)) }),
+            Err(error @ (CallError::Session(_) | CallError::Held | CallError::Vault("internal" | "rate_limited" | "unavailable"))) => Err(NotConfirmed { error, again: Some(Box::new(self)) }),
             Err(error) => Err(NotConfirmed { error, again: None }),
         }
     }
