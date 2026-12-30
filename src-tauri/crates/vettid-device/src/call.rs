@@ -81,6 +81,11 @@ pub enum CallError {
     Malformed,
     /// The vault answered with an error `code`.
     Vault(String),
+    /// A call is placed or answered here already.
+    Busy,
+    /// This side's own arguments are not valid (a `call_id` that is no
+    /// ULID or was used, an empty or too long SDP): nothing was sent.
+    Invalid,
 }
 
 fn printable(s: &str) -> String {
@@ -97,6 +102,8 @@ impl std::fmt::Display for CallError {
             Self::Refused => f.write_str("call: the event doesn't match the connection"),
             Self::Malformed => f.write_str("call: the vault's message doesn't check out"),
             Self::Vault(code) => write!(f, "call: the vault answered {}", printable(code)),
+            Self::Busy => f.write_str("call: a call is in progress"),
+            Self::Invalid => f.write_str("call: invalid call arguments"),
         }
     }
 }
@@ -111,6 +118,8 @@ impl std::fmt::Debug for CallError {
             Self::Refused => f.write_str("Refused"),
             Self::Malformed => f.write_str("Malformed"),
             Self::Vault(code) => f.debug_tuple("Vault").field(&printable(code)).finish(),
+            Self::Busy => f.write_str("Busy"),
+            Self::Invalid => f.write_str("Invalid"),
         }
     }
 }
@@ -283,6 +292,8 @@ impl CallPeer {
         Ok(())
     }
 }
+
+pub mod engine;
 
 #[cfg(test)]
 mod tests;
