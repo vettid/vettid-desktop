@@ -240,6 +240,18 @@ export function resetSession() {
 }
 
 /**
+ * A lasting warning about the vault's keys (VAULT-MESSAGING §3.4), from the
+ * last read: two copies of the vault rotating (`conflict`, kept until this
+ * desktop is paired again), or keys this desktop can't confirm. Shown on
+ * every main view and in Settings, Danger zone; it can't be dismissed.
+ */
+export interface KeysWarning {
+  text: string;
+  conflict: boolean;
+}
+export const keysWarning = writable<KeysWarning | null>(null);
+
+/**
  * Ask the backend for the current session state from the loaded credentials
  * and update the store. Cheap and offline — no vault calls. Callers should
  * invoke on app launch and periodically (e.g., every 30s) to drive the
@@ -262,6 +274,8 @@ export async function refreshSessionFromBackend(): Promise<void> {
       end_notice?: string | null;
       vault?: VaultView | null;
       seq?: number;
+      keys_warning?: string | null;
+      keys_conflict?: boolean;
     }>('get_session_info');
     // #80: from before an End session press: it would undo it.
     if (readIsStale(seq, endSeq)) return;
@@ -273,6 +287,8 @@ export async function refreshSessionFromBackend(): Promise<void> {
     // end's state below (a pending end and its notice survive a swap).
     vaultStore.set(info.vault ?? null);
     scheduleDecayRead(info.vault ?? null);
+    // The vault keys' warning, whatever the session's state.
+    keysWarning.set(info.keys_warning ? { text: info.keys_warning, conflict: !!info.keys_conflict } : null);
     // Live as the backend said, and only while the vault's Open hasn't run
     // out (as the backend's vault_at).
     const live = liveAt(!!info.is_active, info.vault);
@@ -324,6 +340,8 @@ export async function refreshSessionFromBackend(): Promise<void> {
     // vault state; the screen is the one the app always showed there.
     vaultStore.set(null);
     scheduleDecayRead(null);
+    // No link open: nothing is known of the vault's keys.
+    keysWarning.set(null);
     // No link: nothing is known of an end; its notice isn't touched.
     applyEndState(null);
     // `get_session_info` throws "not unlocked" when AppState has no

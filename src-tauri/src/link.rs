@@ -80,6 +80,16 @@ pub const CODE_RELAY_NOTICE: &str = "Couldn't reach the relay. Try again, or get
 pub const CODE_MEMORY_NOTICE: &str =
     "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.";
 /// NEW TEXT (owner approval needed): pairing while already paired.
+/// A second successor of one of the vault's keys (§3.4.1 rule C): two
+/// copies of the vault are rotating. Lasting; it clears only by pairing
+/// again. PLACEHOLDER: the text is for the owner's approval, the same on the
+/// phones.
+pub const VAULT_CONFLICT_NOTICE: &str = "[PLACEHOLDER: vault keys conflict] Two copies of your vault may be in use. Replace your vault's keys on your phone, then pair this desktop again.";
+/// Rekeys refused for the vault's identity for a day (§3.4): this desktop
+/// can't confirm its vault's keys. Clears at the next established rekey.
+/// PLACEHOLDER: the text is for the owner's approval.
+pub const VAULT_KEYS_STALE_NOTICE: &str = "[PLACEHOLDER: vault keys stale] This desktop can't confirm your vault's keys. Pair it again: in Settings, open Danger zone and choose Log out this desktop, then pair from your phone.";
+
 pub const PAIR_ALREADY_NOTICE: &str = "This desktop is already paired. To pair it again, log out in Settings first.";
 /// NEW TEXT (owner approval needed): the pairing failed for any other
 /// reason (the relay, the handshake, the vault's answer).
@@ -305,6 +315,12 @@ pub struct Snapshot {
     /// The vault's lock and hold, as far as this desktop knows
     /// (VAULT-LOCK-PLAN §3.1).
     pub vault: VaultView,
+    /// Two successors of one of the vault's keys were seen
+    /// ([`VAULT_CONFLICT_NOTICE`]): lasting.
+    pub vault_conflict: bool,
+    /// The vault's keys can't be confirmed ([`VAULT_KEYS_STALE_NOTICE`]):
+    /// judged by the clock at every snapshot.
+    pub vault_keys_stale: bool,
     /// The publish counter (#77): set by [`Shared::publish`], one more than
     /// the snapshot it replaces, so the frontend can drop a read that
     /// returns an older snapshot than one it has already applied.
@@ -746,8 +762,19 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
     }
 
+    /// Log why identity links or a rekey's identity were refused, once
+    /// each (the session hands each code over once), as fixed codes with
+    /// no keys.
+    fn log_rotation_refusals(&mut self) {
+        for code in self.session.take_rotation_refusals() {
+            log::warn!("link: the vault's identity links refused: {}", code);
+        }
+    }
+
     async fn collect_refused(&mut self) {
-        match self.session.poll(&mut self.store).await {
+        let got = self.session.poll(&mut self.store).await;
+        self.log_rotation_refusals();
+        match got {
             Ok(msgs) => {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
@@ -812,7 +839,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.inbound.clear();
             return Collected::NoSession;
         }
-        let out = match self.session.poll_now(&mut self.store).await {
+        let got = self.session.poll_now(&mut self.store).await;
+        self.log_rotation_refusals();
+        let out = match got {
             Ok(msgs) => {
                 // An answer from the pump's queue alone proves nothing
                 // about the relay now: what the session knows decides, and
@@ -871,7 +900,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 c => c,
             };
         }
-        let out = match self.session.tend(&mut self.store, since).await {
+        let got = self.session.tend(&mut self.store, since).await;
+        self.log_rotation_refusals();
+        let out = match got {
             Ok(events) => {
                 // Fresh evidence (a collect that got through since the last
                 // failure) shows the relay reached again, also after an
@@ -1321,6 +1352,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             end_seen: self.end_seen,
             // A refused device knows nothing of the vault.
             vault,
+            vault_conflict: self.session.vault_conflict().is_some(),
+            vault_keys_stale: self.session.vault_keys_stale(),
             // Set when published (Shared::publish).
             seq: 0,
         }
@@ -1402,7 +1435,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             if Utc::now() >= exp {
                 return Err(RequestFailed::Lapsed);
             }
-            match self.session.poll(&mut self.store).await {
+            let got = self.session.poll(&mut self.store).await;
+            self.log_rotation_refusals();
+            match got {
                 Ok(msgs) => {
                     self.reachable = true;
                     if !msgs.is_empty() {

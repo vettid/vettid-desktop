@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { themeStore, setTheme, type Theme } from '../stores/theme';
   import { sessionNotice } from '../stores/session';
+  import KeysWarning from '../components/KeysWarning.svelte';
   import { clearKept } from '../stores/conversations.svelte.js';
   import { logoutWiped } from '../conversationView.js';
 
@@ -235,6 +236,7 @@
 
     {:else if subPage === 'danger'}
       <h2>Danger zone</h2>
+      <KeysWarning inline />
       <p class="hint">
         Log out removes this desktop's pairing entirely. To end this desktop's
         session and keep the pairing, open the Session screen from the top-bar pill.
