@@ -485,11 +485,14 @@ impl std::fmt::Debug for VerifiedOffer {
 /// checks"): the `call_id`, `media` and `suites` well formed, `ek` a valid
 /// KEM key, and both signatures over this device's own `m2`, with
 /// `caller_ik` = the offer's `peer_ik` and `callee_ik` = `own_vault_ik`.
-/// Whether `peer_ik` is the connection's `ik` as this device's vault has it
-/// (rule 6) is the caller's check, before this one. An offer that fails
+/// `peer_ik` must be `connection_ik`, the connection's `ik` as this
+/// device's own vault has it on record (rule 6). An offer that fails
 /// doesn't ring.
-pub fn check_offer(o: &OfferShare<'_>, own_vault_ik: &[u8; IK_SIZE]) -> Result<VerifiedOffer, CallError> {
+pub fn check_offer(o: &OfferShare<'_>, connection_ik: &[u8; IK_SIZE], own_vault_ik: &[u8; IK_SIZE]) -> Result<VerifiedOffer, CallError> {
     let peer_ik: [u8; IK_SIZE] = o.peer_ik.try_into().map_err(|_| CallError::Refused)?;
+    if peer_ik != *connection_ik {
+        return Err(CallError::Refused);
+    }
     let device_ik: [u8; IK_SIZE] = o.device_ik.try_into().map_err(|_| CallError::Refused)?;
     if !valid_ulid(o.call_id) {
         return Err(CallError::Refused);
@@ -581,7 +584,8 @@ pub fn sign_update(device: &SigningKey, role: UpdateRole, call_id: &str, seq: u6
 /// device): its `device_sig` under `device_ik`, which MUST be the `ik`
 /// that signed the call's offer or answer (`call_device_ik`, kept from
 /// [`Accepted`] or [`VerifiedOffer`]), and its `vault_sig` under
-/// `peer_ik`, over this device's own `mu` with the call's parties. Whether
+/// `peer_ik`, which must be one of the call's parties, over this device's
+/// own `mu` with the call's parties. Whether
 /// `seq` is the expected one is the caller's to judge; it is in `mu`, so a
 /// replayed or moved update fails here.
 #[allow(clippy::too_many_arguments)]
@@ -598,7 +602,7 @@ pub fn verify_update(
     vault_sig: &[u8],
 ) -> Result<(), CallError> {
     let device_ik: [u8; IK_SIZE] = device_ik.try_into().map_err(|_| CallError::Refused)?;
-    if device_ik != *call_device_ik {
+    if device_ik != *call_device_ik || (*peer_ik != parties.caller && *peer_ik != parties.callee) {
         return Err(CallError::Refused);
     }
     let mu = update_message(role, call_id, seq, media, parties).ok_or(CallError::Refused)?;

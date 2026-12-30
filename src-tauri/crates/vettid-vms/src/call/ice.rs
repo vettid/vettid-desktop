@@ -76,8 +76,10 @@ fn marshal(c: &IceConfig) -> Option<Zeroizing<String>> {
     if c.call_id.is_empty() || c.call_id.len() > MAX_CALL_ID || c.exp == 0 || c.servers.len() > MAX_SERVERS {
         return None;
     }
-    let mut arr = Zeroizing::new(String::from("["));
-    for (i, s) in c.servers.iter().enumerate() {
+    // Each server's text first, then the list in a buffer of its final
+    // size: a buffer that grew would free a copy of a credential unwiped.
+    let mut parts: Vec<Zeroizing<String>> = Vec::with_capacity(c.servers.len());
+    for s in &c.servers {
         if s.urls.is_empty() || s.urls.len() > MAX_URLS || !s.urls.iter().all(|u| valid_url(u)) {
             return None;
         }
@@ -97,12 +99,19 @@ fn marshal(c: &IceConfig) -> Option<Zeroizing<String>> {
             (None, None) => {}
             _ => return None,
         }
+        parts.push(Zeroizing::new(b.finish()));
+    }
+    let cap = 2 + parts.iter().map(|p| p.len() + 1).sum::<usize>();
+    let mut arr = Zeroizing::new(String::with_capacity(cap));
+    arr.push('[');
+    for (i, p) in parts.iter().enumerate() {
         if i > 0 {
             arr.push(',');
         }
-        arr.push_str(&Zeroizing::new(b.finish()));
+        arr.push_str(p);
     }
     arr.push(']');
+    debug_assert!(arr.capacity() == cap || cap == 0, "the list's buffer grew");
     Some(Zeroizing::new(Builder::new().uint("v", FORMAT).string("call_id", &c.call_id).uint("exp", c.exp).raw("ice_servers", &arr).finish()))
 }
 
