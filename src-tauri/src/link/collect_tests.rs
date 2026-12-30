@@ -11,7 +11,7 @@ const RECEIPT: &str = r#"{"kind":"message.receipt","connection_id":"c-1","messag
 async fn live(dir: &std::path::Path) -> (FakeVault, Link<FakeVault, SystemClock>) {
     let (vault, mut link) = FakeVault::paired(dir);
     vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
     (vault, link)
 }
@@ -39,7 +39,7 @@ async fn a_live_session_collects_messages_for_the_views() {
 async fn no_session_no_collect() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = FakeVault::paired(dir.path());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     vault.event("message.new", MSG, Utc::now());
     let before = vault.collects();
     assert_eq!(link.collect().await, Collected::NoSession);
@@ -54,7 +54,7 @@ async fn messages_a_status_read_collected_are_kept() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = live(dir.path()).await;
     vault.event("message.new", MSG, Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert_eq!(link.take_inbound().messages.len(), 1);
 }
 
@@ -65,10 +65,10 @@ async fn an_ended_session_drops_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = live(dir.path()).await;
     vault.event("message.new", MSG, Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     vault.set_session(None);
     vault.event("device.session.ended", "{\"reason\":\"ended\"}", Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
     assert_eq!(link.collect().await, Collected::NoSession);
     assert_eq!(link.take_inbound(), InboundBatch { messages: vec![], resync: true });
@@ -83,7 +83,7 @@ async fn a_hold_drops_the_queue() {
     vault.event("message.new", MSG, Utc::now());
     assert_eq!(link.collect().await, Collected::Ok);
     vault.hold(true, "");
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert_eq!(link.collect().await, Collected::NoSession);
     assert_eq!(link.take_inbound(), InboundBatch { messages: vec![], resync: true });
 }
@@ -186,7 +186,7 @@ async fn a_dropped_message_asks_for_a_resync() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = FakeVault::paired(dir.path());
     vault.event("message.new", MSG, Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
     assert_eq!(link.take_inbound(), InboundBatch { messages: vec![], resync: true });
 }
@@ -322,10 +322,10 @@ async fn noted_clears_on_every_change() {
     ];
     for e in events {
         vault.event("message.new", MSG, Utc::now());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert_eq!(link.take_inbound().messages.len(), 1, "queued before {e:?}");
         vault.event("message.new", MSG, Utc::now());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         link.noted(&e);
         assert_eq!(link.take_inbound(), InboundBatch { messages: vec![], resync: true }, "{e:?}");
     }
@@ -339,11 +339,11 @@ async fn the_after_collect_check_clears_and_asks_for_a_resync() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = live(dir.path()).await;
     vault.event("message.new", MSG, Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     link.settle_inbound();
     assert_eq!(link.take_inbound().messages.len(), 1, "live: kept");
     vault.event("message.new", MSG, Utc::now());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     link.resumed(); // the vault's state unconfirmed: not live
     link.settle_inbound();
     assert_eq!(link.take_inbound(), InboundBatch { messages: vec![], resync: true });
@@ -482,7 +482,7 @@ fn publish_if_doesnt_overwrite_a_newer_snapshot() {
 async fn pumped_live(dir: &std::path::Path) -> (FakeVault, Link<Pumped<FakeVault>, SystemClock>) {
     let (vault, mut link) = FakeVault::pumped(dir);
     vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
     (vault, link)
 }
@@ -497,7 +497,7 @@ async fn a_request_through_the_pump_is_answered_at_once() {
     assert_eq!(link.collect().await, Collected::Ok); // the background long-poll parked
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let t0 = tokio::time::Instant::now();
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(t0.elapsed() < std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
 }
 
@@ -605,7 +605,7 @@ async fn the_background_collect_follows_the_session() {
     assert!((11..=13).contains(&at_rest), "{at_rest} collects in 5 minutes");
     // The session ends (the vault says so at the next status read).
     vault.set_session(None);
-    slot.lock().await.as_mut().unwrap().read_status().await.unwrap();
+    slot.lock().await.as_mut().unwrap().read_status_in_test().await;
     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     let ended = pump.requests();
     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
@@ -655,7 +655,7 @@ fn spawn_loop(slot: &PumpedSlot) -> (tokio::task::JoinHandle<()>, Times) {
 async fn a_message_right_after_the_grant_is_handed_on_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = FakeVault::pumped(dir.path());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
     let slot = Arc::new(Mutex::new(Some(link)));
     let (task, got) = spawn_loop(&slot);
@@ -795,7 +795,7 @@ async fn a_message_after_the_end_doesnt_make_the_loop_spin() {
     let (vault, mut link) = pumped_live(dir.path()).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     vault.set_session(None);
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
     let slot = Arc::new(Mutex::new(Some(link)));
     let rounds = Arc::new(std::sync::atomic::AtomicU64::new(0));

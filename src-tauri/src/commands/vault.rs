@@ -1145,7 +1145,7 @@ mod tests {
     async fn live(dir: &std::path::Path) -> (FakeVault, Slot) {
         let (vault, mut link) = FakeVault::paired(dir);
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         (vault, Mutex::new(Some(link)))
     }
 

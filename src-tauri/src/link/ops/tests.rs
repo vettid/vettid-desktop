@@ -11,7 +11,7 @@ fn any(v: &serde_json::Value) -> Result<serde_json::Value, BadShape> {
 async fn live(dir: &std::path::Path) -> (FakeVault, Link<FakeVault, SystemClock>) {
     let (vault, mut link) = FakeVault::paired(dir);
     vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
     (vault, link)
 }
@@ -82,7 +82,7 @@ async fn nothing_is_sent_without_a_live_session() {
     let (k, b) = read("connection.list");
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = FakeVault::paired(dir.path());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert_eq!(link.op(&k, &b, any, false).await, Err(OpError::NoSession));
     assert_eq!(sent(&vault, &k), 0);
 
@@ -248,7 +248,12 @@ async fn a_reset_stops_a_stalled_operation_and_keeps_the_change() {
     let stop = tokio::time::sleep(std::time::Duration::from_millis(300));
     let r = link_op_with(&s, || true, || false, |_| {}, stop, "test.change", body.clone(), any, true).await;
     assert_eq!(r, Err(OpError::Unconfirmed));
-    assert!(start.elapsed() < std::time::Duration::from_secs(3), "held the link {:?} past the reset", start.elapsed());
+    // Without the reset the operation holds the link until OP_TIMEOUT
+    // (measured: 6 s, the stalled collects cut by it); with it, about the
+    // 300 ms to the stop. The bound is what holds it otherwise, not a
+    // fixed time that load can reach.
+    let held = start.elapsed();
+    assert!(held < OP_TIMEOUT.to_std().unwrap(), "held the link {held:?}, as long as without the reset");
     let mut g = s.lock().await;
     let l = g.as_mut().unwrap();
     let kept = l.unconfirmed.clone().expect("the cut-off change is kept");
