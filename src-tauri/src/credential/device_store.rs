@@ -356,7 +356,7 @@ impl Persist for DeviceStore {
         // A save may wait for another program to let go of the file (up to
         // a few seconds on Windows, `winacl::rename_by_handle`): off the
         // async worker, so the runtime's other tasks go on meanwhile.
-        match off_the_runtime(|| self.try_save(data)) {
+        match store::off_the_runtime(|| self.try_save(data)) {
             Ok(()) => Ok(()),
             Err(e) => {
                 log::warn!("device store: not saved: {}", e);
@@ -376,7 +376,8 @@ impl Persist for DeviceStore {
     }
 
     fn clear(&mut self) -> Result<(), StoreError> {
-        match self.try_clear() {
+        // Waits for a save that holds the writer lock: off the worker too.
+        match store::off_the_runtime(|| self.try_clear()) {
             Ok(()) => Ok(()),
             Err(e) => {
                 log::error!("device store: not removed: {}", e);
@@ -391,6 +392,11 @@ impl Persist for DeviceStore {
 /// (nothing else is touched, whatever is there). `Ok(true)`: both are
 /// confirmed gone. An error: something may be left, and the person is told.
 pub(super) fn retire_legacy_with(dir: &Path, protectors: &Protectors) -> Result<bool, CredentialError> {
+    // Waits for a save that holds the writer lock: off the worker.
+    store::off_the_runtime(|| retire_legacy_locked(dir, protectors))
+}
+
+fn retire_legacy_locked(dir: &Path, protectors: &Protectors) -> Result<bool, CredentialError> {
     let _one_at_a_time = store::writer_lock();
     // A file that can't be read isn't known to be the earlier format: the
     // load reports it.
@@ -524,50 +530,65 @@ pub fn stored_key_protection(config_dir: &Path) -> KeyProtection {
     }
 }
 
-/// Run `f`, which may block, so that it doesn't stall the tokio worker it
-/// is called on: on a multi-threaded runtime the worker's other tasks move
-/// to another thread meanwhile (`block_in_place`). Elsewhere (no runtime,
-/// or a current-thread one, as in tests) `f` just runs.
-fn off_the_runtime<R>(f: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-        _ => f(),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::credential::protector::testing::{self, Behaviour};
     use std::sync::Arc;
 
-    /// A blocking save on a one-worker multi-threaded runtime: another task
-    /// goes on while it blocks. Without `block_in_place` the ticker would
-    /// stand still for the whole block.
+    /// A save and a clear that wait for the writer lock, on a one-worker
+    /// multi-threaded runtime: another task goes on meanwhile. Taking
+    /// `off_the_runtime` out of `save` or `clear` stops the ticker.
     #[test]
-    fn a_blocking_save_doesnt_stall_the_runtime() {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
-        let ticks = rt.block_on(async {
-            let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
-            let t = ticks.clone();
-            let ticker = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
+    fn a_save_or_clear_that_waits_doesnt_stall_the_runtime() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("vettid-desktop");
+        for clear in [false, true] {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+            let (ticks, got) = rt.block_on(async {
+                let ticks = Arc::new(AtomicU32::new(0));
+                let t = ticks.clone();
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        t.fetch_add(1, SeqCst);
+                    }
+                });
+                // Another writer holds the lock for 500 ms.
+                let (held_tx, held_rx) = std::sync::mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _lock = store::writer_lock();
+                    held_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                });
+                held_rx.recv().unwrap();
+                let before = ticks.load(SeqCst);
+                let d = dir.clone();
+                let got = tokio::spawn(async move {
+                    let mut store = store_for_tests(&d);
+                    if clear {
+                        store.clear()
+                    } else {
+                        store.save(b"state")
+                    }
+                })
+                .await
+                .unwrap();
+                holder.join().unwrap();
+                ticker.abort();
+                (ticks.load(SeqCst) - before, got)
             });
-            tokio::task::yield_now().await;
-            let blocked = tokio::spawn(async { off_the_runtime(|| std::thread::sleep(std::time::Duration::from_millis(400))) });
-            let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
-            blocked.await.unwrap();
-            ticker.abort();
-            ticks.load(std::sync::atomic::Ordering::SeqCst) - before
-        });
-        assert!(ticks >= 10, "the other task went on: {ticks} ticks");
-        // No runtime, and a current-thread one: it just runs.
-        assert_eq!(off_the_runtime(|| 7), 7);
+            assert_eq!(got, Ok(()), "clear {clear}");
+            assert!(ticks >= 5, "clear {clear}: the other task went on: {ticks} ticks");
+        }
+    }
+
+    #[test]
+    fn off_the_runtime_just_runs_without_a_multi_threaded_runtime() {
+        assert_eq!(store::off_the_runtime(|| 7), 7);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        assert_eq!(rt.block_on(async { off_the_runtime(|| 8) }), 8);
+        assert_eq!(rt.block_on(async { store::off_the_runtime(|| 8) }), 8);
     }
 
     /// For tests elsewhere in the crate: a store in `dir` with the test
