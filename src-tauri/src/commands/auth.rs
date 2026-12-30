@@ -711,7 +711,7 @@ pub struct SessionInfoResponse {
     /// view and in Settings, Danger zone, whatever the session's state: a
     /// conflict ([`link::VAULT_CONFLICT_NOTICE`]) before keys that can't be
     /// confirmed ([`link::VAULT_KEYS_STALE_NOTICE`]).
-    pub keys_warning: Option<String>,
+    pub keys_warning: Option<link::TitledNotice>,
     /// `keys_warning` is the conflict (the stronger tone).
     pub keys_conflict: bool,
 }
@@ -757,9 +757,9 @@ fn session_info(snap: &Snapshot, now: chrono::DateTime<chrono::Utc>) -> Result<S
         vault: snap.vault_at(now),
         seq: snap.seq,
         keys_warning: if snap.vault_conflict {
-            Some(link::VAULT_CONFLICT_NOTICE.to_string())
+            Some(link::VAULT_CONFLICT_NOTICE)
         } else {
-            snap.vault_keys_stale.then(|| link::VAULT_KEYS_STALE_NOTICE.to_string())
+            snap.vault_keys_stale.then_some(link::VAULT_KEYS_STALE_NOTICE)
         },
         keys_conflict: snap.vault_conflict,
     })
@@ -1864,9 +1864,14 @@ mod tests {
         let info = session_info(&snap, now).unwrap();
         assert_eq!((info.keys_warning, info.keys_conflict), (None, false));
         let stale = session_info(&Snapshot { vault_keys_stale: true, ..snap.clone() }, now).unwrap();
-        assert_eq!((stale.keys_warning.as_deref(), stale.keys_conflict), (Some(link::VAULT_KEYS_STALE_NOTICE), false));
+        assert_eq!((stale.keys_warning, stale.keys_conflict), (Some(link::VAULT_KEYS_STALE_NOTICE), false));
         let both = session_info(&Snapshot { vault_keys_stale: true, vault_conflict: true, ..snap }, now).unwrap();
-        assert_eq!((both.keys_warning.as_deref(), both.keys_conflict), (Some(link::VAULT_CONFLICT_NOTICE), true));
+        assert_eq!((both.keys_warning, both.keys_conflict), (Some(link::VAULT_CONFLICT_NOTICE), true));
+        // The frontend reads a title and a body apart.
+        let json = serde_json::to_value(&both).unwrap();
+        assert_eq!(json["keys_warning"]["title"], link::VAULT_CONFLICT_NOTICE.title);
+        assert_eq!(json["keys_warning"]["body"], link::VAULT_CONFLICT_NOTICE.body);
+        assert_eq!(json["keys_conflict"], true);
     }
 
     /// The session info comes from the snapshot: live up to `live_until`

@@ -13,7 +13,8 @@
 
 {#if $keysWarning}
   <div class="keys-warning" class:conflict={$keysWarning.conflict} class:inline role="alert">
-    <p>{$keysWarning.text}</p>
+    <p class="title">{$keysWarning.title}</p>
+    <p>{$keysWarning.body}</p>
   </div>
 {/if}
 
@@ -38,4 +39,5 @@
     border-color: rgba(244, 67, 54, 0.45);
   }
   .keys-warning p { margin: 0; }
+  .keys-warning p.title { font-weight: 600; margin-bottom: 4px; }
 </style>

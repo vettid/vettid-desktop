@@ -79,15 +79,29 @@ pub const CODE_RELAY_NOTICE: &str = "Couldn't reach the relay. Try again, or get
 /// AGENT-PLAN §11's "Not enough memory".
 pub const CODE_MEMORY_NOTICE: &str =
     "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.";
-/// A second successor of one of the vault's keys (§3.4.1 rule C): two
-/// copies of the vault are rotating. Lasting; it clears only by pairing
-/// again. PLACEHOLDER: the text is for the owner's approval, the same on the
-/// phones.
-pub const VAULT_CONFLICT_NOTICE: &str = "[PLACEHOLDER: vault keys conflict] Two copies of your vault may be in use. Replace your vault's keys on your phone, then pair this desktop again.";
-/// Rekeys refused for the vault's identity for a day (§3.4): this desktop
-/// can't confirm its vault's keys. Clears at the next established rekey.
-/// PLACEHOLDER: the text is for the owner's approval.
-pub const VAULT_KEYS_STALE_NOTICE: &str = "[PLACEHOLDER: vault keys stale] This desktop can't confirm your vault's keys. Pair it again: in Settings, open Danger zone and choose Log out this desktop, then pair from your phone.";
+/// A lasting warning with a title and a body, as the phones show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TitledNotice {
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+/// NEW TEXT (owner approval needed): a second successor of one of the
+/// vault's keys (§3.4.1 rule C): two copies of the vault are rotating.
+/// Lasting; it clears only by pairing again. The phone action it names is
+/// the phones' "Replace your vault's keys".
+pub const VAULT_CONFLICT_NOTICE: TitledNotice = TitledNotice {
+    title: "Another copy of your vault may be in use",
+    body: "This desktop was given two different new keys for your vault. On your phone, open Settings, Security, Credential and choose \"Replace your vault's keys\". Then log out this desktop in Settings, Danger zone, and pair it again.",
+};
+/// NEW TEXT (owner approval needed): rekeys refused for the vault's
+/// identity for a day (§3.4): this desktop can't confirm its vault's keys.
+/// "May": the old session goes on working for a while. Clears at the next
+/// established rekey.
+pub const VAULT_KEYS_STALE_NOTICE: TitledNotice = TitledNotice {
+    title: "This desktop can't confirm your vault's new keys",
+    body: "It may stop working. To fix this, log out this desktop in Settings, Danger zone, and pair it again.",
+};
 
 /// NEW TEXT (owner approval needed): pairing while already paired.
 pub const PAIR_ALREADY_NOTICE: &str = "This desktop is already paired. To pair it again, log out in Settings first.";

@@ -246,7 +246,8 @@ export function resetSession() {
  * every main view and in Settings, Danger zone; it can't be dismissed.
  */
 export interface KeysWarning {
-  text: string;
+  title: string;
+  body: string;
   conflict: boolean;
 }
 export const keysWarning = writable<KeysWarning | null>(null);
@@ -274,7 +275,7 @@ export async function refreshSessionFromBackend(): Promise<void> {
       end_notice?: string | null;
       vault?: VaultView | null;
       seq?: number;
-      keys_warning?: string | null;
+      keys_warning?: { title: string; body: string } | null;
       keys_conflict?: boolean;
     }>('get_session_info');
     // #80: from before an End session press: it would undo it.
@@ -288,7 +289,7 @@ export async function refreshSessionFromBackend(): Promise<void> {
     vaultStore.set(info.vault ?? null);
     scheduleDecayRead(info.vault ?? null);
     // The vault keys' warning, whatever the session's state.
-    keysWarning.set(info.keys_warning ? { text: info.keys_warning, conflict: !!info.keys_conflict } : null);
+    keysWarning.set(info.keys_warning ? { title: info.keys_warning.title, body: info.keys_warning.body, conflict: !!info.keys_conflict } : null);
     // Live as the backend said, and only while the vault's Open hasn't run
     // out (as the backend's vault_at).
     const live = liveAt(!!info.is_active, info.vault);
