@@ -472,6 +472,37 @@ async fn an_offer_checked_and_confirmed() {
     assert_eq!((e.error, e.again.is_none()), (CallError::NotCallable, true), "removed while it rang");
 }
 
+/// The member's own vault rotated its key while a call was being placed:
+/// its vault refused the share signed over the old key. Once the session
+/// has followed the rotation, the parties changed (the caller's key), so
+/// the call is placed again once, with the new key; not a third time.
+#[tokio::test]
+async fn a_call_refused_before_the_own_key_was_followed_is_placed_again() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store);
+    let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let old = vault.principal().ik.to_bytes();
+    let ik = key(7);
+    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let out = out.unwrap();
+    assert_eq!(*out.parties(), Parties { caller: old, callee: ik });
+
+    // The vault rotates, and the session follows its notice.
+    let link = vault.rotate(21);
+    let body = vettid_vms::strict_json::Builder::new().raw("rotation", &link.marshal()).raw("rotations", &format!("[{}]", link.marshal())).finish();
+    deposit(&mut vault, event(crate::session::IDENTITY_ROTATE, &body)).await;
+    s.poll(&mut store).await.unwrap();
+    let new = vault.principal().ik.to_bytes();
+    assert_ne!(new, old);
+    assert_eq!(s.vault_ik(), new, "followed");
+
+    let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let again = again.unwrap().expect("placed again: the caller's key changed");
+    assert_eq!(*again.parties(), Parties { caller: new, callee: ik });
+    assert!(again.after_refusal(&mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
+    assert_eq!(vault.waiting(), 0, "and nothing read for it");
+}
+
 /// A reading that fails in the session (here: unanswered, so it times out)
 /// gives the offer back, so the member can answer again while it rings.
 #[tokio::test(start_paused = true)]
