@@ -388,3 +388,133 @@ fn a_refusal_code_is_kept_printable() {
     let out = a.on_message(&refused(&id, "bad\u{1b}[2J", "{}", t(11)), t(11));
     assert!(matches!(&out[..], [Action::UpdateEvent { event: UpdateEvent::Failed { failure: UpdateFailure::Refused(c), .. }, .. }] if c == "bad[2J"), "{out:?}");
 }
+
+#[test]
+fn a_caller_whose_offer_is_not_yet_accepted_takes_the_peers() {
+    // The callee's offer reached the caller's vault first: it is forwarded
+    // before the caller's own offer is answered `busy`.
+    let w = World::new();
+    let (mut a, mut b) = connected(&w);
+    let (_, aid) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let b_offer = update_body(&b.update(&w.b_device, CALL, Media::Audio, "v=0 b", t(10)).unwrap());
+    let out = a.on_message(&relay(&w, &b_offer, false, Some((t(41), t(11))), t(11)), t(11));
+    assert_eq!(events(&out), ["Failed(1, LostGlare)".to_string(), format!("PeerOffer(1, Audio, {})", t(36))]);
+    // The later `busy` for its own matches nothing; it answers the peer.
+    assert!(a.on_message(&refused(&aid, "busy", "{}", t(12)), t(12)).is_empty());
+    assert!(a.update_answer(&w.a_device, CALL, 1, Media::Audio, "v=0 a", t(13)).is_ok());
+}
+
+#[test]
+fn an_offer_never_reported_sent_is_given_up() {
+    let w = World::new();
+    let (mut a, _) = connected(&w);
+    let _ = a.update(&w.a_device, CALL, Media::Audio, "v=0", t(10)).unwrap();
+    assert!(a.update_tick_for_test(t(39)).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(t(40))), ["Failed(1, NoResponse)"]);
+    // Never sent, so its seq counted nowhere: the next is 1 again.
+    let (next, _) = a_offers(&w, &mut a, Media::Audio, t(41));
+    assert_eq!(field_uint(&next, "seq"), 1);
+}
+
+#[test]
+fn a_peer_offer_that_expires_is_told() {
+    let w = World::new();
+    let (mut a, mut b) = connected(&w);
+    let (offer, _) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = b.on_message(&relay(&w, &offer, true, Some((t(41), t(11))), t(12)), t(12));
+    assert!(b.update_tick_for_test(t(41)).is_empty());
+    assert_eq!(events(&b.update_tick_for_test(t(42))), ["PeerOfferExpired(1)"]);
+    // An answer made but never sent is rolled back at exp.
+    let (mut a, mut b) = connected(&w);
+    let (offer, _) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = b.on_message(&relay(&w, &offer, true, Some((t(41), t(11))), t(12)), t(12));
+    let _ = b.update_answer(&w.b_device, CALL, 1, Media::Audio, "v=0", t(13)).unwrap();
+    assert_eq!(events(&b.update_tick_for_test(t(42))), ["AnswerRolledBack(1)"]);
+    assert!(b.update(&w.b_device, CALL, Media::Audio, "v=0", t(43)).is_ok());
+}
+
+#[test]
+fn highest_follows_what_the_vault_counted() {
+    let w = World::new();
+    // A glare the caller wins: the dropped offer's seq counts.
+    let (mut a, mut b) = connected(&w);
+    let (_, aid) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = a.on_message(&accepted(&aid, t(11)), t(11));
+    let _ = b.update(&w.b_device, CALL, Media::Audio, "v=0", t(10)).unwrap();
+    let mk = |seq: u64| {
+        let sig = vettid_vms::call::sign_update(&w.b_device, UpdateRole::Offer, CALL, seq, Media::Audio, &w.parties()).unwrap();
+        Builder::new().string("call_id", CALL).uint("seq", seq).string("role", "offer").string("media", "audio").string("sdp", "v=0").base64("update_sig", &sig).finish()
+    };
+    assert!(a.on_message(&relay(&w, &mk(3), false, Some((t(41), t(11))), t(12)), t(12)).is_empty());
+    let _ = a.update_tick_for_test(t(46));
+    let (next, _) = a_offers(&w, &mut a, Media::Audio, t(47));
+    assert_eq!(field_uint(&next, "seq"), 4);
+    // An answer read before the vault's response: its seq counts.
+    let (mut a, mut b) = connected(&w);
+    let (offer, _) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = b.on_message(&relay(&w, &offer, true, Some((t(41), t(11))), t(12)), t(12));
+    let answer = update_body(&b.update_answer(&w.b_device, CALL, 1, Media::Audio, "v=0", t(13)).unwrap());
+    assert_eq!(events(&a.on_message(&relay(&w, &answer, false, None, t(14)), t(14))), ["Answered(1, Audio)"]);
+    let (next, _) = a_offers(&w, &mut a, Media::Audio, t(15));
+    assert_eq!(field_uint(&next, "seq"), 2);
+    // Sent, no response: the next is above it.
+    let (mut a, _) = connected(&w);
+    let _ = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = a.update_tick_for_test(t(40));
+    let (next, _) = a_offers(&w, &mut a, Media::Audio, t(41));
+    assert_eq!(field_uint(&next, "seq"), 2);
+}
+
+#[test]
+fn only_an_accepted_unanswered_offer_is_restored_by_a_late_answer() {
+    let w = World::new();
+    let (mut a, mut b) = connected(&w);
+    let (offer, id) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = a.on_message(&accepted(&id, t(11)), t(11));
+    let _ = b.on_message(&relay(&w, &offer, true, Some((t(41), t(11))), t(12)), t(12));
+    let answer = update_body(&b.update_answer(&w.b_device, CALL, 1, Media::Audio, "v=0", t(13)).unwrap());
+    let m = relay(&w, &answer, false, None, t(14));
+    assert_eq!(events(&a.on_message(&m, t(14))), ["Answered(1, Audio)"]);
+    // The same answer again: nothing.
+    assert!(a.on_message(&m, t(15)).is_empty());
+    // An offer accepted, then given up; another refused `busy`: a late
+    // answer to the accepted one still restores.
+    let (mut a, mut b) = connected(&w);
+    let (offer, id) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let _ = a.on_message(&accepted(&id, t(11)), t(11));
+    let _ = b.on_message(&relay(&w, &offer, true, Some((t(41), t(11))), t(12)), t(12));
+    let answer = update_body(&b.update_answer(&w.b_device, CALL, 1, Media::Audio, "v=0", t(13)).unwrap());
+    let _ = a.update_tick_for_test(t(46));
+    let (_, id2) = a_offers(&w, &mut a, Media::Audio, t(47));
+    let _ = a.on_message(&refused(&id2, "busy", "{}", t(48)), t(48));
+    assert_eq!(events(&a.on_message(&relay(&w, &answer, false, None, t(49)), t(49))), ["Restore"]);
+}
+
+#[test]
+fn the_vaults_window_for_its_own_offer_is_capped_at_90_s() {
+    let w = World::new();
+    let (mut a, _) = connected(&w);
+    let (_, id) = a_offers(&w, &mut a, Media::Audio, t(10));
+    let long = reply(&id, Status::Ok, &Builder::new().string("exp", &format_ts(t(11) + TimeDelta::hours(5))).string("now", &format_ts(t(11))).finish(), t(11));
+    let _ = a.on_message(&long, t(11));
+    assert!(a.update_tick_for_test(t(105)).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(t(106))), ["Failed(1, Unanswered)"]);
+}
+
+#[test]
+fn an_update_from_another_device_of_the_peer_is_not_used() {
+    // Signed by a second device of A's member and vouched by A's vault:
+    // genuine signatures, but not the device that signed the call's offer.
+    let w = World::new();
+    let (_, mut b) = connected(&w);
+    let other = SigningKey::from_bytes(&[0x75; 32]);
+    let sig = vettid_vms::call::sign_update(&other, UpdateRole::Offer, CALL, 1, Media::Audio, &w.parties()).unwrap();
+    let body = Builder::new().string("call_id", CALL).uint("seq", 1).string("role", "offer").string("media", "audio").string("sdp", "v=0").base64("update_sig", &sig).finish();
+    let w2 = World { a_device: other, a_vault: SigningKey::from_bytes(&[0x63; 32]), b_device: SigningKey::from_bytes(&[0x62; 32]), b_vault: SigningKey::from_bytes(&[0x64; 32]) };
+    let m = relay(&w2, &body, true, Some((t(41), t(11))), t(12));
+    assert!(b.on_message(&m, t(12)).is_empty());
+    // The same, by the call's device, is used.
+    let sig = vettid_vms::call::sign_update(&w.a_device, UpdateRole::Offer, CALL, 1, Media::Audio, &w.parties()).unwrap();
+    let body = Builder::new().string("call_id", CALL).uint("seq", 1).string("role", "offer").string("media", "audio").string("sdp", "v=0").base64("update_sig", &sig).finish();
+    assert_eq!(b.on_message(&relay(&w, &body, true, Some((t(41), t(11))), t(12)), t(12)).len(), 1);
+}

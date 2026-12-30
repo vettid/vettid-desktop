@@ -83,9 +83,11 @@ pub enum UpdateEvent {
     PeerOffer { seq: u64, media: Media, sdp: Zeroizing<String>, answer_by: DateTime<Utc> },
     /// The vault accepted this device's answer: apply it now.
     AnswerAccepted { seq: u64 },
-    /// The vault refused it, or didn't respond by the offer's `exp`: roll
-    /// it back.
+    /// The vault refused it, or didn't respond by the offer's `exp`, or
+    /// it was never sent: roll it back.
     AnswerRolledBack { seq: u64 },
+    /// The peer's offer passed its `exp` with no answer made: drop it.
+    PeerOfferExpired { seq: u64 },
     /// The peer and this device may disagree (an answer to an offer
     /// already rolled back, or a late `{}` to an answer rolled back): send
     /// a fresh offer that restores the current state.
@@ -102,6 +104,7 @@ impl std::fmt::Debug for UpdateEvent {
             Self::PeerOffer { seq, media, answer_by, .. } => write!(f, "PeerOffer({seq}, {media:?}, {answer_by})"),
             Self::AnswerAccepted { seq } => write!(f, "AnswerAccepted({seq})"),
             Self::AnswerRolledBack { seq } => write!(f, "AnswerRolledBack({seq})"),
+            Self::PeerOfferExpired { seq } => write!(f, "PeerOfferExpired({seq})"),
             Self::Restore => f.write_str("Restore"),
         }
     }
@@ -110,6 +113,9 @@ impl std::fmt::Debug for UpdateEvent {
 pub(super) struct OwnOffer {
     seq: u64,
     media: Media,
+    /// When [`CallEngine::update`] made it: given up 30 s after this if
+    /// the driver never reports it sent.
+    made: DateTime<Utc>,
     /// The request's id once the driver sent it, and when.
     sent: Option<(String, DateTime<Utc>)>,
     /// From the vault's `{exp, now}`: when the answer is given up.
@@ -134,7 +140,8 @@ pub(super) struct Updates {
     /// The highest `seq` of the peer's offers seen.
     peer_highest: u64,
     own: Option<OwnOffer>,
-    /// The `seq` of this device's last offer, for a very late answer.
+    /// The `seq` of this device's last offer its vault accepted, until it
+    /// is answered: a very late answer to it asks for a restore.
     own_last: u64,
     peer: Option<PeerOffer>,
     /// An answer this device rolled back without a response: a late `{}`
@@ -173,8 +180,7 @@ impl CallEngine {
                 .base64("update_sig", &sig)
                 .finish(),
         );
-        u.own = Some(OwnOffer { seq, media, sent: None, deadline: None });
-        u.own_last = seq;
+        u.own = Some(OwnOffer { seq, media, made: now, sent: None, deadline: None });
         Ok(vec![Action::Update { call_id: call_id.to_owned(), body }])
     }
 
@@ -231,7 +237,9 @@ impl CallEngine {
                     match times {
                         Some((exp, vnow)) if exp > vnow => {
                             u.highest = u.highest.max(seq);
-                            u.own.as_mut().expect("matched").deadline = Some(now + (exp - vnow) + UPDATE_GRACE);
+                            u.own_last = seq;
+                            // At most 90 s, whatever the vault says.
+                            u.own.as_mut().expect("matched").deadline = Some(now + (exp - vnow).min(MAX_UPDATE_EXP) + UPDATE_GRACE);
                             vec![ev(&call_id, UpdateEvent::OfferAccepted { seq })]
                         }
                         // A response that can't be timed: given up, as if
@@ -322,7 +330,11 @@ impl CallEngine {
             (UpdateRole::Answer, _) => {
                 if let Some(o) = u.own.as_ref().filter(|o| o.seq == seq && o.sent.is_some()) {
                     let own_media = o.media;
+                    // Answered: the vault accepted it, whether or not its
+                    // response came first.
+                    u.highest = u.highest.max(seq);
                     u.own = None;
+                    u.own_last = 0;
                     if own_media == Media::Audio && media == Media::Video {
                         // Not used; the offerer restores its state.
                         return vec![ev(&call_id, UpdateEvent::Failed { seq, failure: UpdateFailure::Unusable }), ev(&call_id, UpdateEvent::Restore)];
@@ -343,14 +355,21 @@ impl CallEngine {
                 }
                 let mut out = Vec::new();
                 if let Some(o) = u.own.as_ref() {
-                    let within_exp = o.deadline.is_none_or(|d| now < d - UPDATE_GRACE);
-                    if side == Side::Caller && within_exp {
-                        // A glare the caller wins; its vault drops this too.
+                    // Open: accepted by its vault and within its exp. A
+                    // vault forwards no peer offer while its own device's
+                    // is open, so the caller drops one only then (a glare
+                    // it wins; its vault drops it too, and counts its seq).
+                    let open = o.deadline.is_some_and(|d| now < d - UPDATE_GRACE);
+                    if side == Side::Caller && open {
                         u.peer_highest = seq;
+                        u.highest = u.highest.max(seq);
                         return Vec::new();
                     }
-                    // The callee loses the glare, or its own offer is past
-                    // its exp: it rolls its own back first.
+                    // The callee loses the glare; or the caller's own offer
+                    // is past its exp, or not accepted (the peer's reached
+                    // the vault first: its own will be answered `busy`).
+                    // It rolls its own back first (an accepted one's seq
+                    // counted at its acceptance).
                     out.push(ev(&call_id, UpdateEvent::Failed { seq: o.seq, failure: UpdateFailure::LostGlare }));
                     u.own = None;
                 }
@@ -372,12 +391,18 @@ impl CallEngine {
         let u = &mut a.updates;
         let mut out = Vec::new();
         if let Some(o) = u.own.as_ref() {
-            let failure = match (o.deadline, &o.sent) {
-                (Some(d), _) if now >= d => Some(UpdateFailure::Unanswered),
-                (None, Some((_, at))) if now - *at >= UPDATE_NO_RESPONSE => Some(UpdateFailure::NoResponse),
+            let failure = match o.deadline {
+                Some(d) if now >= d => Some(UpdateFailure::Unanswered),
+                // No response 30 s after it was sent, or made if never sent.
+                None if now - o.sent.as_ref().map_or(o.made, |(_, at)| *at) >= UPDATE_NO_RESPONSE => Some(UpdateFailure::NoResponse),
                 _ => None,
             };
             if let Some(failure) = failure {
+                // The vault may have counted it: the next seq is above it
+                // (still within its 16).
+                if o.sent.is_some() {
+                    u.highest = u.highest.max(o.seq);
+                }
                 out.push(ev(&call_id, UpdateEvent::Failed { seq: o.seq, failure }));
                 u.own = None;
             }
@@ -393,8 +418,16 @@ impl CallEngine {
                     u.rolled_back_answer = Some(id);
                     u.peer = None;
                 }
+                // Answered but never sent: rolled back.
+                Some((_, None)) => {
+                    out.push(ev(&call_id, UpdateEvent::AnswerRolledBack { seq }));
+                    u.peer = None;
+                }
                 // Unanswered by exp: gone.
-                _ => u.peer = None,
+                None => {
+                    out.push(ev(&call_id, UpdateEvent::PeerOfferExpired { seq }));
+                    u.peer = None;
+                }
             }
         }
         out
