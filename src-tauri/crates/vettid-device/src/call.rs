@@ -1,56 +1,68 @@
 //! The parties of a call (VAULT-MESSAGING §10.10 "Form 2 names both
 //! members", "Rules for a device" rule 6, "Mixed releases"; CALLS-PLAN
-//! §14.4 DC1): what a device needs from its own vault before it can place,
-//! ring for or answer a call. The wire crypto is `vettid_vms::call`; the
-//! call engine that uses this follows.
+//! §14.2, §14.4 DC1): what a device needs from its own vault before it can
+//! place, ring for or answer a call. The wire crypto is `vettid_vms::call`;
+//! the call engine that uses this follows.
 //!
 //! - **The vault's level** ([`CallLevels`]): one `call.list` after each
-//!   unlock. `v: 2` or `v: 3` is form 2 with key confirmation; anything
-//!   else is no calls: `unsupported_type`, no `v` (a vault from before C2,
-//!   which knows only form 1, which this desktop doesn't build; Ground
-//!   Control #37507, #37508), or a `v` this build doesn't know. Nothing is
-//!   kept across an unlock: the level is kept under the vault's
-//!   `unlock_id`, and read again under another one or none.
-//! - **The peer** ([`CallPeer`]): the connection's `ik` from
-//!   `connection.get`, for an `active` connection only (rule 6: one that
-//!   is unknown, pending, stale or blocked takes no part in a call).
-//! - **The parties** ([`CallPeer::calling_parties`],
-//!   [`CallPeer::called_parties`]): both members' vault keys, from those
-//!   records only, never from a message. This device's own is the vault
-//!   `ik` it was paired with ([`Session::vault_ik`]).
-//! - **Rule 6 for an offer** ([`CallPeer::check_offer_event`]): the event's
-//!   `connection_id` is the peer's, and its `peer_ik` is the key on record.
-//!   An answer carries no `connection_id`: it is bound to the call placed,
-//!   whose parties were fixed when it was placed (`PendingCall::accept`
-//!   compares `peer_ik` with them).
+//!   unlock. Only `v: 3` is form 2 with key confirmation. No `v` and `v: 2`
+//!   are a vault that still needs form 1, which this desktop doesn't build
+//!   (CALLS-PLAN §14.2): [`CallLevel::NeedsNewerVault`], so the member can
+//!   be told. `unsupported_type`, and a `v` this build doesn't know, are no
+//!   calls. The level is kept under the vault's `unlock_id`, and only while
+//!   the vault is known to be open; it is read again under another unlock
+//!   or none.
+//! - **The other member** (read by `connection.get` each time, never
+//!   kept): an `active` connection only (rule 6: one that is unknown,
+//!   pending, stale or blocked takes no part in a call), whose `ik` is a
+//!   valid key that isn't of small order.
+//! - **The parties**: both members' vault keys, from those records only,
+//!   never from a message. This device's own is the one its session holds
+//!   ([`Session::vault_ik`]); no caller passes it in. A call placed gets
+//!   them from [`Outgoing::place`], an offer from [`Incoming::check_offer`]
+//!   (rule 6 and `vettid_vms::call::check_offer`). Nothing else builds
+//!   them.
+//! - **How long a reading counts:** one `connection.get` for each call
+//!   placed and each offer, and one more before an offer is answered
+//!   ([`Incoming::confirm`]): the contact may have been blocked or removed,
+//!   or changed its key, while the call rang. The parties stay those of
+//!   the offer.
 //!
-//! **When the vault's `ik` changes** (an `identity.rotate`, §3.4): this
-//! device doesn't follow rotations yet (session.rs, "Not yet done"; its own
-//! card), so its copy stays the paired key, and the refresh after a
-//! `bad_request` that §10.10 describes has nothing to refresh from. Every
-//! case fails closed:
-//! - a call being placed: the vault refuses a share signed over its old
-//!   key (`bad_request`), and the call ends with an internal reason; it is
-//!   not placed again;
-//! - an offer or answer the peer's device signed under the new key, or a
-//!   configuration the vault signed under it: the signatures don't verify
-//!   under the old key, so the offer doesn't ring, the answer is refused
-//!   (`not_encrypted`) and the servers aren't used;
-//! - a call already set up keeps its key: `k_call` and the parties were
-//!   fixed at its offer and answer, and nothing in a rotation changes
-//!   them. Its later `call.update`s are vouched under the new key, so they
-//!   fail their check and the call stays as it was (the engine's part).
+//! The answers' parsers rely on the session to drop an answer whose type
+//! isn't its request's (§8.1; `Session::handle_inner`): they read only the
+//! body.
 //!
-//! A refreshed key, once rotations are followed, will count only when it
-//! comes from this device's own vault through the session, never from a
+//! **When a key changes** (an `identity.rotate`, §3.4).
+//! - *The contact's key:* its vault refuses a share signed over the old
+//!   one (`bad_request`). [`Outgoing::after_refusal`] reads the connection
+//!   once more, and the call is placed again once, with a new `call_id`,
+//!   only if the key on record changed (§10.10).
+//! - *This member's own vault key:* this device doesn't follow rotations
+//!   yet (session.rs, "Not yet done"; its own card), so its copy stays the
+//!   paired key. A call being placed is refused (`bad_request`) and not
+//!   placed again: nothing here has changed. An offer or answer the
+//!   peer's device signed under the new key doesn't verify, so the offer
+//!   doesn't ring and the answer is refused. An offer already ringing
+//!   when the key changes was signed under the old key: it still verifies,
+//!   and an answer to it may go ahead or be refused by the vault, which
+//!   then ends the call. A configuration or `call.update` the vault or
+//!   either device signed before the change still verifies until it
+//!   expires; one signed after it doesn't, so the servers aren't used and
+//!   the update is refused (the call stays as it was). This device's own
+//!   `call.update` and an ICE restart in a running call are signed over the
+//!   parties fixed at its offer and answer, so the vault refuses them after
+//!   the change. A call already set up keeps `k_call`.
+//!
+//! A refreshed own key, once rotations are followed, will count only when
+//! it comes from this device's own vault through the session, never from a
 //! call message.
 
 use ed25519_dalek::VerifyingKey;
-use vettid_vms::call::{Parties, IK_SIZE};
+use vettid_vms::call::{check_offer, Media, OfferShare, Parties, VerifiedOffer, IK_SIZE};
 use vettid_vms::envelope::{Inner, Status};
 use vettid_vms::strict_json::{self, Builder};
 
-use crate::access::Access;
+use crate::access::{Access, VaultState, OWNER_CHECK_REQUIRED, STATUS_EXP_MARGIN};
 use crate::pairing::Clock;
 use crate::session::{Session, SessionError, REQUEST_TIMEOUT};
 use crate::store::Persist;
@@ -60,31 +72,37 @@ pub const TYPE_CALL_LIST: &str = "call.list";
 pub const TYPE_CONNECTION_GET: &str = "connection.get";
 /// The longest `connection_id` this device sends or accepts.
 pub const MAX_CONNECTION_ID: usize = 64;
+/// How long a request of this module may wait to be sent or answered
+/// (its `exp`): its wait, and the clock margin `vault.status` has.
+const REQUEST_TTL: chrono::TimeDelta = REQUEST_TIMEOUT.checked_add(&STATUS_EXP_MARGIN).expect("a short time");
 
-/// Why a call can't go ahead. Carries no secret; `Debug` filters the
-/// vault's code as `Display` does.
-#[derive(Clone, PartialEq, Eq)]
+/// The vault's error codes this module names; any other is "other", so
+/// nothing the vault wrote is printed.
+const KNOWN_CODES: &[&str] = &["bad_request", "busy", "expired", "forbidden", "internal", "not_found", "rate_limited", "unavailable", "unsupported_type"];
+
+/// Why a call can't go ahead. Carries no key and no id.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
     /// The session engine failed (relay, store, refused, timed out).
     Session(SessionError),
-    /// The vault's level gives no calls.
+    /// The vault's level gives no calls ([`CallLevel`] says why).
     NoCalls,
     /// The connection is unknown to the vault, or isn't `active`.
     NotCallable,
     /// A `connection_id` that is empty, too long or not printable: not
     /// sent.
     BadConnectionId,
-    /// An event that rule 6 refuses: another connection, or another key
-    /// than the one on record. It is not used.
+    /// An offer that rule 6 or its signatures refuse, or a contact whose
+    /// key changed before the answer. It is not used.
     Refused,
     /// What the vault sent doesn't check out.
     Malformed,
-    /// The vault answered with an error `code`.
-    Vault(String),
-}
-
-fn printable(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_graphic()).take(64).collect()
+    /// The vault is held (`owner_check_required`, §3.6.3). The [`Access`]
+    /// passed in has learned it already.
+    Held,
+    /// The vault answered with an error: one of a few known codes, or
+    /// "other".
+    Vault(&'static str),
 }
 
 impl std::fmt::Display for CallError {
@@ -94,23 +112,10 @@ impl std::fmt::Display for CallError {
             Self::NoCalls => f.write_str("call: the vault offers no calls this device can make"),
             Self::NotCallable => f.write_str("call: the connection can't take part in a call"),
             Self::BadConnectionId => f.write_str("call: invalid connection id"),
-            Self::Refused => f.write_str("call: the event doesn't match the connection"),
+            Self::Refused => f.write_str("call: the offer doesn't match the connection"),
             Self::Malformed => f.write_str("call: the vault's message doesn't check out"),
-            Self::Vault(code) => write!(f, "call: the vault answered {}", printable(code)),
-        }
-    }
-}
-
-impl std::fmt::Debug for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Session(e) => f.debug_tuple("Session").field(e).finish(),
-            Self::NoCalls => f.write_str("NoCalls"),
-            Self::NotCallable => f.write_str("NotCallable"),
-            Self::BadConnectionId => f.write_str("BadConnectionId"),
-            Self::Refused => f.write_str("Refused"),
-            Self::Malformed => f.write_str("Malformed"),
-            Self::Vault(code) => f.debug_tuple("Vault").field(&printable(code)).finish(),
+            Self::Held => f.write_str("call: the vault is held"),
+            Self::Vault(code) => write!(f, "call: the vault answered {code}"),
         }
     }
 }
@@ -123,6 +128,11 @@ impl From<SessionError> for CallError {
     }
 }
 
+/// An error answer's code as [`CallError::Vault`] keeps it.
+fn vault_code(code: &str) -> CallError {
+    CallError::Vault(KNOWN_CODES.iter().copied().find(|k| *k == code).unwrap_or("other"))
+}
+
 /// Whether `id` may be sent as, or accepted as, a `connection_id`.
 pub fn valid_connection_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_CONNECTION_ID && id.bytes().all(|c| c.is_ascii_graphic())
@@ -131,34 +141,52 @@ pub fn valid_connection_id(id: &str) -> bool {
 /// The vault's call level, from its `call.list` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallLevel {
-    /// No calls with this vault.
+    /// No calls with this vault: it has no calls, or a level this build
+    /// doesn't know.
     None,
-    /// Form 2 with key confirmation (`v: 2`, or `v: 3` once the vault has
-    /// retired form 1: the same for this device, which builds only form 2).
+    /// A vault that still needs form 1 (no `v`, or `v: 2`): no calls, and
+    /// the member is told the vault needs a newer release (CALLS-PLAN
+    /// §14.2).
+    NeedsNewerVault,
+    /// Form 2 with key confirmation (`v: 3`).
     Form2,
 }
 
 /// A `call.list` answer's level. `unsupported_type` is no calls; any
 /// other error is the vault's (not a level: nothing is kept). Only `v` is
 /// read: the rest of the body is the call list's, not this module's.
-pub fn parse_level(answer: &Inner) -> Result<CallLevel, CallError> {
-    match answer.response.as_ref().map(|r| &r.status) {
-        Some(Status::Ok) => {}
-        Some(Status::Error { code, .. }) if code == "unsupported_type" => return Ok(CallLevel::None),
-        Some(Status::Error { code, .. }) => return Err(CallError::Vault(code.clone())),
-        None => return Err(CallError::Malformed),
-    }
+fn parse_level(answer: &Inner) -> Result<CallLevel, CallError> {
+    status(answer)?;
     let o = strict_json::parse_object(answer.body.as_bytes()).map_err(|_| CallError::Malformed)?;
     match o.opt_uint("v", 0, u64::from(u32::MAX)).map_err(|_| CallError::Malformed)? {
-        Some(2) | Some(3) => Ok(CallLevel::Form2),
-        _ => Ok(CallLevel::None),
+        Some(3) => Ok(CallLevel::Form2),
+        None | Some(2) => Ok(CallLevel::NeedsNewerVault),
+        Some(_) => Ok(CallLevel::None),
     }
 }
 
-/// The level, kept under the `unlock_id` it was read in.
-#[derive(Debug, Default)]
+/// An answer's status: Ok, or the error it is. `unsupported_type` comes
+/// back as `Vault("unsupported_type")`.
+fn status(answer: &Inner) -> Result<(), CallError> {
+    match answer.response.as_ref().map(|r| &r.status) {
+        Some(Status::Ok) => Ok(()),
+        Some(Status::Error { code, .. }) if code == OWNER_CHECK_REQUIRED => Err(CallError::Held),
+        Some(Status::Error { code, .. }) => Err(vault_code(code)),
+        None => Err(CallError::Malformed),
+    }
+}
+
+/// The level, kept under the `unlock_id` it was read in. `Debug` shows the
+/// level only.
+#[derive(Default)]
 pub struct CallLevels {
     under: Option<(String, CallLevel)>,
+}
+
+impl std::fmt::Debug for CallLevels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallLevels").field("level", &self.under.as_ref().map(|(_, l)| l)).finish()
+    }
 }
 
 impl CallLevels {
@@ -166,10 +194,14 @@ impl CallLevels {
         Self::default()
     }
 
-    /// The level read since the vault's current unlock, if any. `None`
-    /// when no `unlock_id` is known, or the one known is not the one it was
-    /// read under: read it again.
+    /// The level read since the vault's current unlock, while the vault is
+    /// known to be open. `None` when it isn't, when no `unlock_id` is known,
+    /// or when the one known is not the one it was read under: read it
+    /// again. The app applies lock notices it holds before asking.
     pub fn known(&self, access: &Access) -> Option<CallLevel> {
+        if !matches!(access.vault(), VaultState::Open { .. }) {
+            return None;
+        }
         match (&self.under, access.unlock_id()) {
             (Some((id, level)), Some(now)) if id == now => Some(*level),
             _ => None,
@@ -178,15 +210,20 @@ impl CallLevels {
 
     /// The level: the one read since this unlock, or one `call.list` now.
     /// What is read is kept only under an `unlock_id` known when it was
-    /// asked; without one it is used once and not kept.
-    pub async fn level<T: Transport, C: Clock>(&mut self, access: &Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<CallLevel, CallError> {
+    /// asked; without one it is used once and not kept. A held vault's
+    /// answer is learned by `access`.
+    pub async fn level<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<CallLevel, CallError> {
         if let Some(level) = self.known(access) {
             return Ok(level);
         }
         let unlock_id = access.unlock_id().map(str::to_owned);
         self.under = None;
-        let answer = s.request(store, TYPE_CALL_LIST, r#"{"limit":1}"#, REQUEST_TIMEOUT).await?;
-        let level = parse_level(&answer)?;
+        let answer = s.request_expiring(store, TYPE_CALL_LIST, r#"{"limit":1}"#, REQUEST_TIMEOUT, REQUEST_TTL).await?;
+        access.learn_held_answer(&answer);
+        let level = match parse_level(&answer) {
+            Err(CallError::Vault("unsupported_type")) => CallLevel::None,
+            other => other?,
+        };
         if let Some(id) = unlock_id {
             self.under = Some((id, level));
         }
@@ -200,31 +237,30 @@ impl CallLevels {
     }
 }
 
-/// A connection that may take part in a call, with its `ik` as this
-/// device's vault has it on record.
+/// A connection as this device's vault has it on record, `active`, with a
+/// valid `ik`. Never kept: one reading per use.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CallPeer {
+struct Peer {
     connection_id: String,
     ik: [u8; IK_SIZE],
 }
 
-impl std::fmt::Debug for CallPeer {
+impl std::fmt::Debug for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CallPeer").field("connection_id", &crate::store::short_id(&self.connection_id)).finish_non_exhaustive()
+        f.write_str("Peer { .. }")
     }
 }
 
 /// A `connection.get` answer for `connection_id`, as a peer: the
 /// connection's `id` is the one asked for, its `state` is `active`, and
-/// its `ik` is a valid Ed25519 key. `not_found` (an unknown or removed
-/// connection) and any other state are [`CallError::NotCallable`]. Other
-/// members are the connection record's, not this module's.
-pub fn parse_connection(answer: &Inner, connection_id: &str) -> Result<CallPeer, CallError> {
-    match answer.response.as_ref().map(|r| &r.status) {
-        Some(Status::Ok) => {}
-        Some(Status::Error { code, .. }) if code == "not_found" => return Err(CallError::NotCallable),
-        Some(Status::Error { code, .. }) => return Err(CallError::Vault(code.clone())),
-        None => return Err(CallError::Malformed),
+/// its `ik` is a valid Ed25519 key of full order. `not_found` (an unknown
+/// or removed connection) and any other state are
+/// [`CallError::NotCallable`]. Other members are the connection record's,
+/// not this module's.
+fn parse_connection(answer: &Inner, connection_id: &str) -> Result<Peer, CallError> {
+    match status(answer) {
+        Err(CallError::Vault("not_found")) => return Err(CallError::NotCallable),
+        r => r?,
     }
     let o = strict_json::parse_object(answer.body.as_bytes()).map_err(|_| CallError::Malformed)?;
     let id = o.string("id").map_err(|_| CallError::Malformed)?;
@@ -236,51 +272,117 @@ pub fn parse_connection(answer: &Inner, connection_id: &str) -> Result<CallPeer,
     if state != "active" {
         return Err(CallError::NotCallable);
     }
-    VerifyingKey::from_bytes(&ik).map_err(|_| CallError::Malformed)?;
-    Ok(CallPeer { connection_id: id, ik })
+    if VerifyingKey::from_bytes(&ik).map_err(|_| CallError::Malformed)?.is_weak() {
+        return Err(CallError::Malformed);
+    }
+    Ok(Peer { connection_id: id, ik })
 }
 
-impl CallPeer {
-    /// Read the connection from this device's vault (`connection.get`).
-    pub async fn get<T: Transport, C: Clock>(s: &mut Session<T, C>, store: &mut impl Persist, connection_id: &str) -> Result<CallPeer, CallError> {
-        if !valid_connection_id(connection_id) {
-            return Err(CallError::BadConnectionId);
-        }
-        let body = Builder::new().string("connection_id", connection_id).finish();
-        let answer = s.request(store, TYPE_CONNECTION_GET, &body, REQUEST_TIMEOUT).await?;
-        parse_connection(&answer, connection_id)
+/// Read the connection from this device's vault (`connection.get`).
+async fn read_peer<T: Transport, C: Clock>(access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, connection_id: &str) -> Result<Peer, CallError> {
+    if !valid_connection_id(connection_id) {
+        return Err(CallError::BadConnectionId);
+    }
+    let body = Builder::new().string("connection_id", connection_id).finish();
+    let answer = s.request_expiring(store, TYPE_CONNECTION_GET, &body, REQUEST_TIMEOUT, REQUEST_TTL).await?;
+    access.learn_held_answer(&answer);
+    parse_connection(&answer, connection_id)
+}
+
+/// A call this device places: the connection, and the parties (its own
+/// vault's `ik` as caller, the connection's on record as callee). `Debug`
+/// shows neither.
+pub struct Outgoing {
+    connection_id: String,
+    parties: Parties,
+}
+
+impl std::fmt::Debug for Outgoing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Outgoing { .. }")
+    }
+}
+
+impl Outgoing {
+    /// Read the connection and name the parties of a call to it.
+    pub async fn place<T: Transport, C: Clock>(access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, connection_id: &str) -> Result<Outgoing, CallError> {
+        let peer = read_peer(access, s, store, connection_id).await?;
+        Ok(Outgoing { connection_id: peer.connection_id, parties: Parties { caller: s.vault_ik(), callee: peer.ik } })
     }
 
     pub fn connection_id(&self) -> &str {
         &self.connection_id
     }
 
-    /// The connection's `ik` on record.
-    pub fn ik(&self) -> &[u8; IK_SIZE] {
-        &self.ik
+    pub fn parties(&self) -> &Parties {
+        &self.parties
     }
 
-    /// The parties of a call this device places to the peer: its own
-    /// vault's `ik` as caller, the peer's on record as callee.
-    pub fn calling_parties(&self, own_vault_ik: &[u8; IK_SIZE]) -> Parties {
-        Parties { caller: *own_vault_ik, callee: self.ik }
+    /// After the vault refused this call's share (`bad_request`): read the
+    /// connection once more. `Some`: its key changed, and the call may be
+    /// placed again once, with these parties and a new `call_id` (§10.10).
+    /// `None`: nothing changed, and the call isn't placed again. Called at
+    /// most once per call.
+    pub async fn after_refusal<T: Transport, C: Clock>(&self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<Option<Outgoing>, CallError> {
+        let again = Outgoing::place(access, s, store, &self.connection_id).await?;
+        Ok((again.parties.callee != self.parties.callee).then_some(again))
+    }
+}
+
+/// An offer that may ring: from the connection the event named, whose key
+/// on record is the offer's `peer_ik` (rule 6), with both signatures over
+/// the parties checked. `Debug` shows nothing of it.
+pub struct Incoming {
+    connection_id: String,
+    peer_ik: [u8; IK_SIZE],
+    offer: VerifiedOffer,
+}
+
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Incoming { .. }")
+    }
+}
+
+impl Incoming {
+    /// Rule 6 and the offer's check for a `call.offer` event naming
+    /// `connection_id`: the connection is read, and the offer is checked
+    /// with its key on record as caller and this device's own vault key as
+    /// callee. Otherwise it is not used (nothing rings).
+    pub async fn check_offer<T: Transport, C: Clock>(
+        access: &mut Access,
+        s: &mut Session<T, C>,
+        store: &mut impl Persist,
+        connection_id: &str,
+        share: &OfferShare<'_>,
+    ) -> Result<Incoming, CallError> {
+        let peer = read_peer(access, s, store, connection_id).await?;
+        let offer = check_offer(share, &peer.ik, &s.vault_ik()).map_err(|_| CallError::Refused)?;
+        Ok(Incoming { connection_id: peer.connection_id, peer_ik: peer.ik, offer })
     }
 
-    /// The parties of a call from the peer: its `ik` on record as caller,
-    /// this device's own vault's as callee. (The offer's `peer_ik` has
-    /// passed [`CallPeer::check_offer_event`], so it is the same key.)
-    pub fn called_parties(&self, own_vault_ik: &[u8; IK_SIZE]) -> Parties {
-        Parties { caller: self.ik, callee: *own_vault_ik }
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
     }
 
-    /// Rule 6 for a `call.offer` event: it names this connection, and its
-    /// `peer_ik` is the key on record. Otherwise it is not used (nothing
-    /// rings).
-    pub fn check_offer_event(&self, connection_id: &str, peer_ik: &[u8]) -> Result<(), CallError> {
-        if connection_id != self.connection_id || peer_ik != self.ik {
+    pub fn call_id(&self) -> &str {
+        self.offer.call_id()
+    }
+
+    pub fn media(&self) -> Media {
+        self.offer.media()
+    }
+
+    /// Before answering: read the connection again. It must still be
+    /// `active` with the key it had at the offer, or the call isn't
+    /// answered. The offer, and its parties, are those checked at the
+    /// offer.
+    pub async fn confirm<T: Transport, C: Clock>(self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<VerifiedOffer, CallError> {
+        let now = read_peer(access, s, store, &self.connection_id).await?;
+        if now.ik != self.peer_ik {
             return Err(CallError::Refused);
         }
-        Ok(())
+        Ok(self.offer)
     }
 }
 

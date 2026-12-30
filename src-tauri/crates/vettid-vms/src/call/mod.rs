@@ -168,10 +168,17 @@ impl SuiteList {
 /// members"): the calling device its own vault's `ik` and the connection's
 /// as its vault gives it; the called device the offer's `peer_ik` and its
 /// own vault's `ik`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `Debug` shows neither key.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Parties {
     pub caller: [u8; IK_SIZE],
     pub callee: [u8; IK_SIZE],
+}
+
+impl std::fmt::Debug for Parties {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Parties { .. }")
+    }
 }
 
 /// `m2 = role || 0 || call_id || 0 || media || 0 || suites || 0 ||
