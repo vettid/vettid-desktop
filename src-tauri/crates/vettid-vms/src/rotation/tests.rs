@@ -193,7 +193,9 @@ fn a_chain_is_followed_from_the_stored_key() {
     assert_eq!(links, [a.marshal(), b.marshal(), c.marshal()]);
     // The chain since an earlier epoch: the links already followed are
     // skipped, the rest appended.
-    let (ik, links) = followed(follow(&pk(2), &[a.clone()], &[a.clone(), b.clone(), c.clone()]).unwrap());
+    let f = follow(&pk(2), &[a.clone()], &[a.clone(), b.clone(), c.clone()]).unwrap().unwrap();
+    assert!(f.kem.ct_eq(&kem(4)), "the last link's kem");
+    let (ik, links) = followed(Some(f));
     assert_eq!(ik, pk(4));
     assert_eq!(links, [b.marshal(), c.marshal()]);
     // Everything already followed: nothing to do.
@@ -259,7 +261,8 @@ fn a_second_successor_is_a_conflict_before_anything_else() {
     let mut x = Raw::of(&link(1, 5));
     x.sig_old[0] ^= 1;
     let forged = Rotation::parse(&x.json()).unwrap();
-    assert_eq!(follow(&pk(2), &[a.clone()], &[forged]).err(), Some(RotationError::Signature));
+    assert_eq!(follow(&pk(2), &[a.clone()], &[forged.clone()]).err(), Some(RotationError::Signature));
+    assert_eq!(follow(&pk(1), &[], &[a.clone(), forged]).err(), Some(RotationError::Signature), "in the same notice");
     // The same successor again is none.
     assert!(follow(&pk(2), &[a.clone()], &[a.clone()]).unwrap().is_none());
     // Nothing in the error's Debug but its kind.

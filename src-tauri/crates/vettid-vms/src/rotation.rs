@@ -18,6 +18,19 @@
 //! other refusal: two copies of the vault are rotating, and the device
 //! keeps neither (what it then does is the session's, not this module's).
 //!
+//! A [`RotationError::Body`] or [`RotationError::Chain`] is also what a
+//! notice delivered out of order gets (a later chain followed first makes
+//! an earlier notice end behind the stored `ik`): its caller drops it.
+//! Only a conflict is evidence of anything.
+//!
+//! Stricter than the vault's own reference device (`client/client.go`),
+//! as the spec's text is: a chain whose leading links weren't followed
+//! here but end at the stored `ik` is refused (that device adopts them,
+//! for devices from before it kept a chain; this one always has); a
+//! `rotations` that isn't an array, or whose last link isn't `rotation`,
+//! is refused rather than ignored; and a link back to a key already held
+//! is refused.
+//!
 //! Pure functions: nothing here stores, sends or logs. The keys are public
 //! keys; nothing here is secret.
 
