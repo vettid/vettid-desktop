@@ -153,6 +153,22 @@ async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     assert!(s.state.vault.rekey_refused_since.is_none());
 }
 
+/// A refusal time ahead of the clock (the clock set back since) is brought
+/// back to now at open, and stored: it doesn't hold the message off.
+#[tokio::test]
+async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
+    state.vault.rekey_refused_since = Some(Utc::now() + TimeDelta::days(10));
+    state.save(&mut store).unwrap();
+    let s = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(5));
+    assert!(!s.vault_keys_stale());
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    assert!(s.vault_keys_stale(), "stored at open, so 25 hours later it is stale");
+}
+
 /// Two deliveries: the first successor is seen but not followed (its
 /// notice refused for a later link), then a second successor of the same
 /// key is a conflict. The first stays, nothing moves, and the conflict is

@@ -517,9 +517,11 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // hs.resp taken out of the outbox).
         s.trim_awaiting();
         // An identity.rotate an earlier build kept in the inbox is followed
-        // now, before any rekey is judged, and taken out (stored at once;
-        // if that fails, it stays for the next open).
-        if s.follow_stored_notices() {
+        // now, before any rekey is judged, and taken out; and a refusal time
+        // ahead of the clock (set back since) is brought back to now. Both
+        // stored at once: if that fails, they are done again next open.
+        let followed = s.follow_stored_notices();
+        if followed | s.refused_since_not_ahead(now) {
             let c = s.checkpoint();
             if let Err(e) = s.save(store) {
                 s.rollback(c);
@@ -692,6 +694,20 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 }
                 self.rotation_refusals.push(refusal_code(&e));
             }
+        }
+    }
+
+    /// The first refused rekey's time, never ahead of `now` (a clock set
+    /// back must not hold the stale message off for good): the earlier of
+    /// the two. Says whether it changed.
+    fn refused_since_not_ahead(&mut self, now: DateTime<Utc>) -> bool {
+        match self.state.vault.rekey_refused_since {
+            Some(t) if t > now => {
+                self.state.vault.rekey_refused_since = Some(now);
+                self.dirty = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1868,7 +1884,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     if !by_links {
                         self.rotation_refusals.push("rotation.identity");
                     }
-                    self.state.vault.rekey_refused_since.get_or_insert(now);
+                    self.state.vault.rekey_refused_since = Some(self.state.vault.rekey_refused_since.map_or(now, |t| t.min(now)));
                     self.dirty = true;
                 }
                 return;

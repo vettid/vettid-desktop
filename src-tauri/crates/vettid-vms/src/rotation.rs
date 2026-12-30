@@ -400,7 +400,9 @@ impl VaultKeys {
     /// following any: a conflict or a fault refuses as there, otherwise
     /// `Ok(None)`; and the seen list to store if these keys stay as they
     /// are, the valid links not followed kept as seen. For links the caller
-    /// refuses after all (a rekey refused for another reason, §6.5).
+    /// refuses after all (a rekey refused for another reason, §6.5). It is
+    /// `follow`'s own code (`judge`), stopping before step 3: rule C is
+    /// written once, and the two can't drift apart.
     pub fn observe(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
         self.judge(seen, links, false)
     }
