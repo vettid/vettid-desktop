@@ -353,7 +353,10 @@ fn read_file(dir: &Path) -> Result<Option<Vec<u8>>, CredentialError> {
 
 impl Persist for DeviceStore {
     fn save(&mut self, data: &[u8]) -> Result<(), StoreError> {
-        match self.try_save(data) {
+        // A save may wait for another program to let go of the file (up to
+        // a few seconds on Windows, `winacl::rename_by_handle`): off the
+        // async worker, so the runtime's other tasks go on meanwhile.
+        match off_the_runtime(|| self.try_save(data)) {
             Ok(()) => Ok(()),
             Err(e) => {
                 log::warn!("device store: not saved: {}", e);
@@ -521,11 +524,51 @@ pub fn stored_key_protection(config_dir: &Path) -> KeyProtection {
     }
 }
 
+/// Run `f`, which may block, so that it doesn't stall the tokio worker it
+/// is called on: on a multi-threaded runtime the worker's other tasks move
+/// to another thread meanwhile (`block_in_place`). Elsewhere (no runtime,
+/// or a current-thread one, as in tests) `f` just runs.
+fn off_the_runtime<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::credential::protector::testing::{self, Behaviour};
     use std::sync::Arc;
+
+    /// A blocking save on a one-worker multi-threaded runtime: another task
+    /// goes on while it blocks. Without `block_in_place` the ticker would
+    /// stand still for the whole block.
+    #[test]
+    fn a_blocking_save_doesnt_stall_the_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+        let ticks = rt.block_on(async {
+            let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let t = ticks.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            tokio::task::yield_now().await;
+            let blocked = tokio::spawn(async { off_the_runtime(|| std::thread::sleep(std::time::Duration::from_millis(400))) });
+            let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
+            blocked.await.unwrap();
+            ticker.abort();
+            ticks.load(std::sync::atomic::Ordering::SeqCst) - before
+        });
+        assert!(ticks >= 10, "the other task went on: {ticks} ticks");
+        // No runtime, and a current-thread one: it just runs.
+        assert_eq!(off_the_runtime(|| 7), 7);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(rt.block_on(async { off_the_runtime(|| 8) }), 8);
+    }
 
     /// For tests elsewhere in the crate: a store in `dir` with the test
     /// protector (never DPAPI or the real keyring) and no log-out check.
