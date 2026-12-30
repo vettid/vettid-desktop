@@ -380,7 +380,7 @@ pub async fn start<T: Transport, C: Clock>(
             (r, registration, bundle)
         }
     };
-    let vault = VaultRecord { ik: bundle.vault.ik, kem: bundle.vault.kem.clone(), relay: bundle.vault.relay.clone() };
+    let vault = VaultRecord::paired(bundle.vault.ik, bundle.vault.kem.clone(), bundle.vault.relay.clone());
 
     let now = clock.now();
     let (standing, issued_exp) =

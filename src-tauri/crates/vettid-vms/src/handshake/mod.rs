@@ -21,7 +21,7 @@ mod schedule;
 pub use epoch::{Epoch, EpochState, Policy, Role, POLICY_VAULT_TO_DEVICE};
 pub use initiator::{Initiator, InitiatorConfig, Outcome};
 pub use keyring::{Keyring, KeyringState, MAX_RETIRED, RECEIVE_KEY_RETENTION};
-pub use responder::{answer_rekey, epoch_ctx, Established, RekeyConfig, Responder, ResponderState};
+pub use responder::{answer_rekey, answer_rekey_following, epoch_ctx, Established, RekeyConfig, Responder, ResponderState};
 pub use messages::{valid_ctx, valid_relay_url, valid_token, Fin, Init, Principal, RelayAddr, Resp};
 pub use schedule::{check_sas_commit, sas, sas_commit, sign_fin, sign_resp, th, th1, verify_fin, verify_resp, Schedule};
 
@@ -135,6 +135,10 @@ pub enum HandshakeError {
     Config,
     /// The epoch's keys are retired.
     EpochRetired,
+    /// A rekey's `rotations` (S8) can't be read: the rest of the `hs.init`
+    /// isn't judged. The caller tells this apart from [`Self::Body`]: the
+    /// vault's identity links are unreadable, not just its message.
+    Rotations,
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -155,6 +159,7 @@ impl std::fmt::Display for HandshakeError {
             Self::Done => f.write_str("handshake: handshake aborted or completed"),
             Self::Config => f.write_str("handshake: invalid configuration"),
             Self::EpochRetired => f.write_str("handshake: epoch key retired"),
+            Self::Rotations => f.write_str("handshake: a rekey's rotations can't be read"),
         }
     }
 }

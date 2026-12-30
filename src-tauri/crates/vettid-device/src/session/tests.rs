@@ -13,6 +13,8 @@ use super::*;
 use crate::store::{MemStore, Persist, StoreError};
 use crate::testutil::*;
 
+mod rotation;
+
 const DEVICE_PAIRED: &str = "device.paired";
 
 /// A store whose saves can be made to fail.
@@ -1179,14 +1181,14 @@ async fn the_inbox_is_capped() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     for n in 0..INBOX_CAP + 1 {
-        vault_deposit(&mut vault, event("identity.rotate", &format!(r#"{{"n":{n}}}"#)), None).await;
+        vault_deposit(&mut vault, event("test.inbox", &format!(r#"{{"n":{n}}}"#)), None).await;
     }
     let mut got = Vec::new();
     for _ in 0..4 {
         got.extend(s.poll(&mut store).await.unwrap());
     }
     assert_eq!((got.len(), s.state.inbox.len(), vault.device_waiting()), (INBOX_CAP, INBOX_CAP, 1));
-    assert!(!s.is_refused(), "identity.rotate doesn't refuse");
+    assert!(!s.is_refused(), "an inbox event doesn't refuse");
     s.handled(&mut store, &got[0].id).unwrap();
     let more = s.poll(&mut store).await.unwrap();
     assert_eq!((more.len(), vault.device_waiting()), (1, 0));
@@ -1207,7 +1209,7 @@ async fn unlinked_edge_cases() {
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.unlinked(), None);
     for n in 0..INBOX_CAP {
-        vault_deposit(&mut vault, event("identity.rotate", &format!(r#"{{"n":{n}}}"#)), None).await;
+        vault_deposit(&mut vault, event("test.inbox", &format!(r#"{{"n":{n}}}"#)), None).await;
     }
     poll_all(&mut s, &mut store, 3).await;
     assert_eq!(s.state.inbox.len(), INBOX_CAP);
@@ -1272,9 +1274,9 @@ async fn inbox_events_come_first() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     vault_deposit(&mut vault, event("test.before", "{}"), None).await;
-    vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
+    vault_deposit(&mut vault, event("test.inbox", "{}"), None).await;
     let got = s.poll(&mut store).await.unwrap();
-    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["identity.rotate", "test.before"]);
+    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.inbox", "test.before"]);
 }
 
 /// A deeply nested inbox body doesn't make the stored state unreadable.
@@ -1285,7 +1287,7 @@ async fn a_deep_inbox_body_still_loads() {
     let body = format!("{}{}", r#"{"a":"#.repeat(depth), "1".to_string() + &"}".repeat(depth));
     {
         let mut s = session(&relay, &faults, &mut store, Ticking::new());
-        vault_deposit(&mut vault, event("identity.rotate", &body), None).await;
+        vault_deposit(&mut vault, event("test.inbox", &body), None).await;
         assert_eq!(s.poll(&mut store).await.unwrap().len(), 1);
     }
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
@@ -1316,8 +1318,8 @@ async fn inbox_limits_and_a_removed_device() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(INBOX_MAX_BODY));
-    vault_deposit(&mut vault, event("identity.rotate", &big), None).await;
-    vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
+    vault_deposit(&mut vault, event("test.inbox", &big), None).await;
+    vault_deposit(&mut vault, event("test.inbox", "{}"), None).await;
     let got = s.poll(&mut store).await.unwrap();
     assert_eq!((got.len(), vault.device_waiting()), (1, 1), "the large one waits at the relay");
     assert_eq!(s.pending_inbox().len(), 1);
@@ -1331,7 +1333,7 @@ async fn inbox_limits_and_a_removed_device() {
     assert_eq!(vault.device_waiting(), 0, "the large rotation is acked and dropped once removed");
     let kinds: Vec<_> = s.pending_inbox().iter().map(|e| (e.kind.as_str(), e.body.as_str())).collect();
     assert_eq!(kinds, [("device.unlinked", r#"{"reason":""}"#)]);
-    vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
+    vault_deposit(&mut vault, event("test.inbox", "{}"), None).await;
     assert!(s.poll(&mut store).await.unwrap().is_empty());
     assert_eq!((vault.device_waiting(), s.pending_inbox().len()), (0, 1));
 }
@@ -1343,8 +1345,8 @@ async fn a_broken_inbox_entry_is_dropped_on_load() {
     let (relay, mut vault, faults, mut store) = paired().await;
     {
         let mut s = session(&relay, &faults, &mut store, Ticking::new());
-        vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
-        vault_deposit(&mut vault, event("identity.rotate", r#"{"n":2}"#), None).await;
+        vault_deposit(&mut vault, event("test.inbox", "{}"), None).await;
+        vault_deposit(&mut vault, event("test.inbox", r#"{"n":2}"#), None).await;
         s.poll(&mut store).await.unwrap();
         assert_eq!(s.pending_inbox().len(), 2);
     }
@@ -1888,18 +1890,18 @@ async fn an_entry_is_given_up_only_past_five_minutes_and_the_tolerance() {
 }
 
 /// tend hands on the stored inbox events not yet returned in this run: an
-/// `identity.rotate` stored before a restart comes again with no collect.
+/// An inbox event stored before a restart comes again with no collect.
 #[tokio::test]
 async fn tend_hands_on_stored_inbox_events_after_a_restart() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
-    vault_deposit(&mut vault, event("identity.rotate", "{}"), None).await;
+    vault_deposit(&mut vault, event("test.inbox", "{}"), None).await;
     assert_eq!(s.poll(&mut store).await.unwrap().len(), 1);
     drop(s);
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     faults.lock().unwrap().collects = 100;
     let got = s.tend(&mut store, None).await.unwrap();
-    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["identity.rotate"]);
+    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.inbox"]);
     assert!(s.tend(&mut store, None).await.unwrap().is_empty(), "once per run");
 }
 

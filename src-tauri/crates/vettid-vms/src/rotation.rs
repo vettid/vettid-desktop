@@ -96,6 +96,12 @@ pub struct Conflict {
     pub second: [u8; IK_SIZE],
 }
 
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conflict")
+    }
+}
+
 impl std::fmt::Debug for RotationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -254,18 +260,22 @@ pub fn parse_notice(body: &str) -> Result<Vec<Rotation>, RotationError> {
     if !o.has("rotations") {
         return Ok(vec![one]);
     }
-    let raw = o.array("rotations").map_err(|_| RotationError::Body)?;
-    if raw.is_empty() {
-        return Ok(vec![one]);
-    }
-    if raw.len() > MAX_ROTATIONS {
-        return Err(RotationError::Body);
-    }
-    let links = raw.iter().map(|r| Rotation::parse(r)).collect::<Result<Vec<_>, _>>()?;
-    if links.last().expect("not empty").marshal() != one.marshal() {
+    let links = parse_links(&o.array("rotations").map_err(|_| RotationError::Body)?)?;
+    let Some(last) = links.last() else { return Ok(vec![one]) };
+    if last.marshal() != one.marshal() {
         return Err(RotationError::Body);
     }
     Ok(links)
+}
+
+/// The statements of a `rotations` array (an `identity.rotate`'s, or a
+/// rekey `hs.init`'s, §6.2, S8): at most [`MAX_ROTATIONS`], each parsed,
+/// none verified. An empty one reads as absent.
+pub fn parse_links(raw: &[&str]) -> Result<Vec<Rotation>, RotationError> {
+    if raw.len() > MAX_ROTATIONS {
+        return Err(RotationError::Body);
+    }
+    raw.iter().map(|r| Rotation::parse(r)).collect()
 }
 
 /// The vault's keys as this device holds them: its identity key, its KEM
@@ -358,6 +368,12 @@ impl VaultKeys {
         &self.chain
     }
 
+    /// Whether `ik` is one of the vault's former keys: the one paired with
+    /// or one followed since, other than the key now.
+    pub fn is_former(&self, ik: &[u8; IK_SIZE]) -> bool {
+        ik != &self.ik && self.own().contains(&ik)
+    }
+
     /// The vault's keys: the one paired with and every one followed since.
     fn own(&self) -> Vec<&[u8; IK_SIZE]> {
         std::iter::once(&self.paired).chain(self.chain.iter().map(|l| &l.new_ik)).collect()
@@ -383,6 +399,21 @@ impl VaultKeys {
     ///    nothing. Otherwise the new ones start at `ik` and reach no key
     ///    the vault held.
     pub fn follow(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
+        self.judge(seen, links, true)
+    }
+
+    /// Rule C over `links` (step 1 and 2 of [`VaultKeys::follow`]) without
+    /// following any: a conflict or a fault refuses as there, otherwise
+    /// `Ok(None)`; and the seen list to store if these keys stay as they
+    /// are, the valid links not followed kept as seen. For links the caller
+    /// refuses after all (a rekey refused for another reason, §6.5). It is
+    /// `follow`'s own code (`judge`), stopping before step 3: rule C is
+    /// written once, and the two can't drift apart.
+    pub fn observe(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
+        self.judge(seen, links, false)
+    }
+
+    fn judge(&self, seen: &[Rotation], links: &[Rotation], follow: bool) -> Followed {
         let stored: Vec<&Rotation> = seen.iter().filter(|s| s.verify().is_ok()).collect();
         let kept = self.prune(&stored);
         if links.is_empty() || links.len() > MAX_ROTATIONS {
@@ -426,6 +457,9 @@ impl VaultKeys {
         // 2. A fault.
         if let Some(e) = fault {
             return refused(e);
+        }
+        if !follow {
+            return Followed { outcome: Ok(None), seen: self.prune(&candidates) };
         }
         // 3. Following.
         let mut keys = vec![&links[0].old_ik];
@@ -486,4 +520,4 @@ impl VaultKeys {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

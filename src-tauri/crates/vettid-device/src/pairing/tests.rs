@@ -211,8 +211,7 @@ async fn no_answer_times_out() {
     assert!(store.data.is_none());
 }
 
-#[test]
-fn stored_state_round_trips() {
+fn stored_state() -> (DeviceState, Epoch) {
     let s = Schedule::derive(&[1; 32], &[2; 32], [3; 32], [4; 32]);
     let epoch = Epoch::new(&s, Role::Initiator, 2, POLICY_VAULT_TO_DEVICE, Utc::now());
     let v = Vault::new(&Arc::new(Mutex::new(Relay::default())));
@@ -222,7 +221,7 @@ fn stored_state_round_trips() {
         kem_seed: Zeroizing::new([2; 32]),
         relay_seed: Zeroizing::new([3; 32]),
         relay_url: URL.into(),
-        vault: VaultRecord { ik: p.ik, kem: p.kem, relay: p.relay },
+        vault: VaultRecord::paired(p.ik, p.kem, p.relay),
         vault_token: Zeroizing::new("v4.public.abc".into()),
         vault_token_exp: vettid_vms::envelope::parse_ts("2026-10-31T12:00:00.000Z").unwrap(),
         issued_exp: vettid_vms::envelope::parse_ts("2026-10-31T11:59:00.000Z").unwrap(),
@@ -253,6 +252,12 @@ fn stored_state_round_trips() {
         access_end: Some(crate::store::PendingEnd { id: "01JB2Z6V9K3M4N5P6Q7R8S9T0Z".into(), session_id: Some("s-1".into()), attempts: 2 }),
         access_end_unreadable: false,
     };
+    (state, epoch)
+}
+
+#[test]
+fn stored_state_round_trips() {
+    let (state, epoch) = stored_state();
     let json = state.to_json();
     let back = DeviceState::from_json(json.as_bytes()).unwrap();
     assert_eq!(back.to_json().as_str(), json.as_str());
@@ -271,6 +276,71 @@ fn stored_state_round_trips() {
     assert_eq!(DeviceState::from_json(bad.as_bytes()).unwrap_err(), StoreError::Corrupt);
     assert_eq!(Epoch::restore(back.epoch).id(), epoch.id());
     assert_eq!(DeviceState::from_json(b"{}").unwrap_err(), StoreError::Corrupt);
+}
+
+/// The vault's identity links (§3.4) are stored with it, checked as they
+/// are read; a store from before them reads as freshly paired.
+#[test]
+fn stored_vault_links() {
+    use vettid_vms::rotation::{Conflict, Rotation, VaultKeys};
+    use vettid_vms::suite::kem::PrivateKey;
+    let (mut state, _) = stored_state();
+    let (k1, k2, k3) = (SigningKey::from_bytes(&[11; 32]), SigningKey::from_bytes(&[12; 32]), SigningKey::from_bytes(&[13; 32]));
+    let (e2, e3) = (PrivateKey::generate().unwrap(), PrivateKey::generate().unwrap());
+    let a = Rotation::create(&k1, &k2, e2.public()).unwrap();
+    let b = Rotation::create(&k2, &k3, e3.public()).unwrap();
+    let side = Rotation::create(&k3, &SigningKey::from_bytes(&[14; 32]), e2.public()).unwrap();
+    state.vault.paired_ik = k1.verifying_key().to_bytes();
+    state.vault.ik = k3.verifying_key();
+    state.vault.kem = e3.public().clone();
+    state.vault.chain = vec![a.clone(), b.clone()];
+    state.vault.seen_links = vec![side.clone()];
+    state.vault.conflict = Some(Conflict { old_ik: [1; 32], first: [2; 32], second: [3; 32] });
+    state.vault.rekey_refused_since = vettid_vms::envelope::parse_ts("2026-10-02T12:00:00.000Z");
+    let json = state.to_json();
+    let back = DeviceState::from_json(json.as_bytes()).unwrap();
+    assert_eq!(back.to_json().as_str(), json.as_str());
+    assert_eq!(back.vault.chain.len(), 2);
+    assert_eq!(back.vault.conflict, state.vault.conflict);
+    assert_eq!(back.vault.rekey_refused_since, state.vault.rekey_refused_since);
+    assert_eq!(back.vault.keys().unwrap().ik(), &k3.verifying_key().to_bytes());
+    let _: VaultKeys = back.vault.keys().unwrap();
+
+    // Version 1, from before: none of the fields, read as paired at ik.
+    let (old, _) = stored_state();
+    let v1 = old.to_json().replacen(r#""v":2"#, r#""v":1"#, 1);
+    let v1 = v1.replace(&format!(r#","paired_ik":"{}","chain":[],"seen_links":[]"#, b64(&old.vault.ik.to_bytes())), "");
+    let read = DeviceState::from_json(v1.as_bytes()).unwrap();
+    assert_eq!(read.vault.paired_ik, old.vault.ik.to_bytes());
+    assert!(read.vault.chain.is_empty() && read.vault.seen_links.is_empty() && read.vault.conflict.is_none());
+    // Version 1 with any of them: refused.
+    let v1_with = old.to_json().replacen(r#""v":2"#, r#""v":1"#, 1);
+    assert_eq!(DeviceState::from_json(v1_with.as_bytes()).unwrap_err(), StoreError::Corrupt);
+    // A version this build doesn't know.
+    let v3 = json.replacen(r#""v":2"#, r#""v":3"#, 1);
+    assert_eq!(DeviceState::from_json(v3.as_bytes()).unwrap_err(), StoreError::Corrupt);
+
+    // Version 2 without paired_ik: never read as paired.
+    let k1b64 = b64(&k1.verifying_key().to_bytes());
+    let no_paired = json.replace(&format!(r#","paired_ik":"{k1b64}""#), "");
+    assert_ne!(no_paired, json.as_str());
+    assert_eq!(DeviceState::from_json(no_paired.as_bytes()).unwrap_err(), StoreError::VaultKeys);
+    // A chain that lost its first link, or doesn't end at ik: refused.
+    let mut lost = state.clone();
+    lost.vault.chain = vec![b.clone()];
+    assert_eq!(DeviceState::from_json(lost.to_json().as_bytes()).unwrap_err(), StoreError::VaultKeys);
+    let mut short = state.clone();
+    short.vault.chain = vec![a.clone()];
+    assert_eq!(DeviceState::from_json(short.to_json().as_bytes()).unwrap_err(), StoreError::VaultKeys);
+    // A statement that doesn't parse.
+    let bad = json.replacen(r#""chain":[{"v":1"#, r#""chain":[{"v":7"#, 1);
+    assert_ne!(bad, json.as_str());
+    assert_eq!(DeviceState::from_json(bad.as_bytes()).unwrap_err(), StoreError::Corrupt);
+}
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
 }
 
 /// #106: a pairing window's end passes once its time has run as monotonic

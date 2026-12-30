@@ -4,15 +4,15 @@
 use super::*;
 use crate::suite::kem::PrivateKey as KemPrivateKey;
 
-fn ik(n: u8) -> SigningKey {
+pub(crate) fn ik(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
-fn kem(n: u8) -> KemPublicKey {
+pub(crate) fn kem(n: u8) -> KemPublicKey {
     KemPrivateKey::from_seed(&[n; 32]).unwrap().public().clone()
 }
 
-fn link(from: u8, to: u8) -> Rotation {
+pub(crate) fn link(from: u8, to: u8) -> Rotation {
     Rotation::create(&ik(from), &ik(to), &kem(to)).unwrap()
 }
 
@@ -477,6 +477,24 @@ fn a_successor_of_a_key_not_yet_the_vaults_is_not_kept() {
     assert!(f.seen.is_empty());
     let f = k.follow(&f.seen, &[link(1, 2), link(2, 4)]);
     assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(4));
+}
+
+#[test]
+fn observing_follows_nothing_and_keeps_the_links_as_seen() {
+    let k = at(1, &[]);
+    // Links follow can take are kept as seen against the keys as they are.
+    let f = k.observe(&[], &[link(1, 2), link(2, 3)]);
+    assert!(f.outcome.unwrap().is_none());
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2), link(2, 3)]));
+    // A conflict or a fault refuses as in follow.
+    let seen = f.seen;
+    assert_eq!(k.observe(&seen, &[link(1, 5)]).outcome.err(), conflict(1, 2, 5));
+    assert_eq!(k.observe(&[], &[forged(1, 2)]).outcome.err(), Some(RotationError::Signature));
+    // A late copy: nothing new to keep.
+    let k2 = at(2, &[link(1, 2)]);
+    let f = k2.observe(&[], &[link(1, 2)]);
+    assert!(f.outcome.unwrap().is_none());
+    assert!(f.seen.is_empty());
 }
 
 #[test]

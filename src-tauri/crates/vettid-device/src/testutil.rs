@@ -20,6 +20,7 @@ use vettid_vms::invite::{Bundle, Kind, Qr};
 use vettid_vms::strict_json::Builder;
 use vettid_vms::suite::aead::{fresh_nonce, seal_x};
 use vettid_vms::suite::kem::PrivateKey;
+use vettid_vms::rotation::Rotation;
 use vettid_vms::suite::kid::ANONYMOUS;
 use vettid_vms::suite::{LABEL_BUNDLE, LABEL_HS_KE, LABEL_HS_KS};
 use zeroize::Zeroizing;
@@ -400,6 +401,8 @@ pub(crate) struct Vault {
     pub(crate) old: Option<Epoch>,
     /// A hint to plant in a code bundle (a vault never sends one).
     pub(crate) code_hint: Option<String>,
+    /// The `rotations` its rekey `hs.init` carries (S8).
+    pub(crate) rotations: Vec<Rotation>,
 }
 
 impl Vault {
@@ -416,7 +419,19 @@ impl Vault {
             rekey: None,
             old: None,
             code_hint: None,
+            rotations: Vec::new(),
         }
+    }
+
+    /// Rotate this vault's identity (§3.4) to a key from `n`: returns the
+    /// link, and takes the new keys from now on.
+    pub(crate) fn rotate(&mut self, n: u8) -> Rotation {
+        let ik = SigningKey::from_bytes(&[n; 32]);
+        let kem = PrivateKey::from_seed(&[n; 32]).unwrap();
+        let link = Rotation::create(&self.ik, &ik, kem.public()).unwrap();
+        self.ik = ik;
+        self.kem = kem;
+        link
     }
 
     pub(crate) fn principal(&self) -> Principal {
@@ -596,6 +611,12 @@ impl Vault {
     /// `hs.init` of purpose rekey under the current epoch, deposited.
     /// Returns its envelope.
     pub(crate) async fn start_rekey(&mut self) -> Vec<u8> {
+        self.start_rekey_edited(|b| b).await
+    }
+
+    /// [`Vault::start_rekey`] with its `hs.init` body changed by `edit`
+    /// before it is sealed.
+    pub(crate) async fn start_rekey_edited(&mut self, edit: impl FnOnce(String) -> String) -> Vec<u8> {
         let principal = self.principal();
         let (_, epoch, _, _) = self.handshake.as_mut().unwrap();
         let ks = epoch.snapshot().rk.expect("the current epoch's rk");
@@ -610,10 +631,11 @@ impl Vault {
             suites: vec![2],
             profile: None,
             sas_commit: None,
+            rotations: self.rotations.clone(),
         }
         .marshal()
         .unwrap();
-        let env = self.seal(TYPE_INIT, body);
+        let env = self.seal(TYPE_INIT, edit(body));
         self.deposit_raw(&env).await;
         self.rekey = Some((eph, env.clone(), ks));
         env

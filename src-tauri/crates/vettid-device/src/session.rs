@@ -75,7 +75,7 @@
 //!     arrives again later is ignored.
 //!
 //! - **The stored inbox**: events that change this device's state
-//!   ([`INBOX_TYPES`]: `device.unlinked`, `identity.rotate`) are stored in
+//!   ([`INBOX_TYPES`]: `device.unlinked`) are stored in
 //!   the same batch, before their ack, and [`Session::poll`] returns each
 //!   of them (again after every restart) until the caller calls
 //!   [`Session::handled`]. At most [`INBOX_CAP`]: past it, such an event is
@@ -90,8 +90,8 @@
 //!   (nothing more is sent, the outbox is dropped and reported, waiting
 //!   rekeys end, and a [`Session::request`] in progress returns `Refused`)
 //!   and [`Session::unlinked`] says so from then on, with the reason. A
-//!   later one, and any other inbox event (`identity.rotate`, also those
-//!   already waiting), is acked and dropped: the app never acts on a
+//!   later one, any other inbox event (also those already waiting), and
+//!   any `identity.rotate`, is acked and dropped: the app never acts on a
 //!   removed device. **The reason comes from the vault: the app maps it to
 //!   the known values (none for a plain unlink, `transferred`,
 //!   `replaced`, `vault_deleted`) and never shows it raw.** The engine **doesn't erase**
@@ -101,10 +101,42 @@
 //!   after [`Session::open`]. (`token_revoked` alone only refuses: it
 //!   offers an erase, never makes one, §8.6.)
 //!
+//! - **The vault's identity rotation** (§3.4, `vettid_vms::rotation`):
+//!   - only links in a message opened under the vault's session count;
+//!   - an `identity.rotate` is followed as it arrives (not through the
+//!     inbox, whose body limit a notice of 8 links or more passes): the new
+//!     `ik`, `kem`, chain, seen links and any conflict are stored with the
+//!     batch, before its ack. One an earlier build kept in the inbox is
+//!     followed at [`Session::open`], before any rekey is judged;
+//!   - a rekey `hs.init`'s `rotations` (S8) are resolved in memory, and
+//!     the whole `hs.init` judged under the key they lead to; only then are
+//!     the keys kept, with the answer, and `from.kem` must be the last
+//!     link's KEM key. A refused one moves no key; its valid links are kept
+//!     as seen, and a conflict recorded, once the checks that don't depend
+//!     on them pass. The links are taken at the answer, not at `hs.fin`
+//!     (an `identity.rotate` with the same links is followed at once
+//!     anyway). That is safe because of the next rule;
+//!   - whenever the vault's `ik` moves, every answer waiting for its
+//!     `hs.fin` that is pinned to another key ends, with its queued
+//!     `hs.resp` (also at open, for one stored): an `hs.fin` signed by a
+//!     former key, from an old copy of the vault, never establishes;
+//!   - a conflict (rule C, between a vault and its own device: nothing
+//!     suspends) keeps the first successor and refuses the other;
+//!     [`Session::vault_conflict`] says so until the member acts;
+//!   - rekeys refused for the vault's identity, or for `rotations` that
+//!     can't be read, for 24 hours with none established:
+//!     [`Session::vault_keys_stale`]. A late `hs.init` under a former key
+//!     of the vault's own chain that leads nowhere new (its `ts` before
+//!     that of the message that moved the keys) is refused without
+//!     starting that clock; a newer one starts it. A refusal time ahead of the clock (set back)
+//!     is brought back to now at open and at each poll;
+//!   - other refusals give fixed codes ([`Session::take_rotation_refusals`]);
+//!   - a stored chain that doesn't check fails [`Session::open`]
+//!     (`StoreError::VaultKeys`): never read as freshly paired.
+//!
 //! Not yet done: `seq` gap tracking (a receiver may use `seq` to see gaps
 //! and order one sender's messages for display, §8.4; nothing reads it
-//! here yet), and following `identity.rotate` (it is only kept in the
-//! inbox for the caller).
+//! here yet).
 
 use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -113,9 +145,10 @@ use vettid_relay::client::{Message, RelayError};
 use vettid_relay::token::Token;
 use vettid_vms::envelope::{new_ulid, Envelope, EnvelopeError, Inner, Mode, Response, Status, MAX_CLOCK_SKEW_FUTURE};
 use vettid_vms::handshake::{
-    answer_rekey, HandshakeError, Keyring, KeyringState, RekeyConfig, Responder, ResponderState, POLICY_VAULT_TO_DEVICE, TYPE_FIN,
+    answer_rekey_following, HandshakeError, Keyring, KeyringState, RekeyConfig, Responder, ResponderState, POLICY_VAULT_TO_DEVICE, TYPE_FIN,
     RECEIVE_KEY_RETENTION, TYPE_INIT, TYPE_RESP,
 };
+use vettid_vms::rotation::{parse_notice, Conflict, Followed, Rotation, RotationError};
 use vettid_vms::strict_json::{self, Builder};
 use zeroize::Zeroizing;
 
@@ -207,8 +240,25 @@ pub const MEMORY_ONLY_EVENTS: &[&str] = &["call.answer"];
 pub const VAULT_LOCK_MAX_EXP: TimeDelta = TimeDelta::seconds(60);
 
 /// The event types that change this device's state: stored in the inbox
-/// until the app has handled them.
-pub const INBOX_TYPES: &[&str] = &["device.unlinked", "identity.rotate"];
+/// until the app has handled them. (`identity.rotate` is followed here, as
+/// it arrives: [`IDENTITY_ROTATE`].)
+#[cfg(not(test))]
+pub const INBOX_TYPES: &[&str] = &["device.unlinked"];
+/// In tests, also `test.inbox`: the inbox's rules (its cap, its body limit,
+/// a restart) with an event that, unlike `device.unlinked`, isn't terminal.
+#[cfg(test)]
+pub const INBOX_TYPES: &[&str] = &["device.unlinked", "test.inbox"];
+/// The vault's identity rotation (§3.4): followed as it arrives, its result
+/// stored with the batch, before its ack.
+pub const IDENTITY_ROTATE: &str = "identity.rotate";
+/// How long rekeys may keep being refused for the vault's identity or its
+/// links before [`Session::vault_keys_stale`] says so: the vault rekeys at
+/// an unlock and every 7 days, and a rekey carries the whole chain (S8),
+/// so one refused for it doesn't settle by itself.
+pub const VAULT_KEYS_STALE_AFTER: TimeDelta = TimeDelta::hours(24);
+/// At most this many refusal codes are kept until taken
+/// ([`Session::take_rotation_refusals`]).
+pub const MAX_ROTATION_REFUSALS: usize = 32;
 /// The most events the inbox holds; past it, one more is left unacked.
 pub const INBOX_CAP: usize = 64;
 /// The largest body an inbox event may have; a larger one is left unacked,
@@ -385,6 +435,9 @@ pub struct Session<T: Transport, C: Clock> {
     /// The inner id of the last [`Session::request`] or
     /// [`Session::request_again`].
     last_request: Option<String>,
+    /// Why identity links or a rekey's identity were refused, as fixed
+    /// codes with no keys, until taken ([`Session::take_rotation_refusals`]).
+    rotation_refusals: Vec<&'static str>,
 }
 
 /// How many sent requests [`Session`] tracks.
@@ -438,7 +491,9 @@ fn fit_waiting((mut r, init): (ResponderState, String), now: DateTime<Utc>) -> R
 /// What the engine keeps across an operation, to roll back if storing
 /// fails.
 struct Checkpoint {
+    dirty: bool,
     state: DeviceState,
+    rotation_refusals: usize,
     keys: KeyringState,
     awaiting: Vec<(ResponderState, String)>,
     refresh_sent: Option<tokio::time::Instant>,
@@ -490,10 +545,27 @@ impl<T: Transport, C: Clock> Session<T, C> {
             refresh_sent: None,
             tracked: Vec::new(),
             last_request: None,
+            rotation_refusals: Vec::new(),
         };
         // At most the newest MAX_AWAITING, the others aborted (their queued
         // hs.resp taken out of the outbox).
         s.trim_awaiting();
+        // An identity.rotate an earlier build kept in the inbox is followed
+        // now, before any rekey is judged, and taken out; and a refusal time
+        // ahead of the clock (set back since) is brought back to now. Both
+        // stored at once.
+        let followed = s.follow_stored_notices();
+        // A waiting answer pinned to another key than the vault's now
+        // (§3.4): its hs.fin must not establish.
+        let ik = s.state.vault.ik;
+        s.abort_waiting(|w| w.responder.verify_ik() != &ik);
+        if (followed | s.refused_since_not_ahead(now) | s.dirty) && s.save(store).is_err() {
+            // Not stored now: it stays dirty and goes with the next batch.
+            // Until then the stored inbox still holds the notices, so a
+            // restart follows them again. A refused save mustn't fail the
+            // unlock (Windows refuses one now and then).
+            s.dirty = true;
+        }
         Ok(Some(s))
     }
 
@@ -588,10 +660,132 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// The vault's identity key this device was paired with (§6.7): the key
     /// it names its own member by in a call and verifies ICE configurations
-    /// under. Rotations aren't followed yet (above), so it stays the paired
-    /// key.
+    /// under: the paired key, or the last one followed (§3.4).
     pub fn vault_ik(&self) -> [u8; 32] {
         self.state.vault.ik.to_bytes()
+    }
+
+    /// A second successor of one of the vault's keys (§3.4.1 rule C): two
+    /// copies of the vault are rotating. The first successor stays, the
+    /// other was refused. Kept across restarts; it never clears by itself.
+    /// The app shows a lasting warning ("Replace your vault's keys").
+    pub fn vault_conflict(&self) -> Option<&Conflict> {
+        self.state.vault.conflict.as_ref()
+    }
+
+    /// Rekeys have been refused for the vault's identity or its links for
+    /// [`VAULT_KEYS_STALE_AFTER`] with none established since: this device
+    /// can't confirm the vault's keys, and the app tells the member (pair
+    /// again). Judged by the clock now, so a caller asks on a timer, and
+    /// only after a collect got through since it started (a device that
+    /// reaches nothing has no rekeys to judge); an established rekey clears
+    /// it.
+    pub fn vault_keys_stale(&self) -> bool {
+        self.state.vault.rekey_refused_since.is_some_and(|t| self.clock.now() - t >= VAULT_KEYS_STALE_AFTER)
+    }
+
+    /// Why identity links, or a rekey's identity, were refused since the
+    /// last call: fixed codes (`rotation.body`, `rotation.signature`,
+    /// `rotation.chain`, `rotation.conflict`, `rotation.identity`,
+    /// `rotation.load`), with no keys, for the app's log.
+    pub fn take_rotation_refusals(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.rotation_refusals)
+    }
+
+    /// Keep a refusal code for [`Session::take_rotation_refusals`]: at most
+    /// [`MAX_ROTATION_REFUSALS`] until taken, the later ones dropped.
+    fn note_refusal(&mut self, code: &'static str) {
+        if self.rotation_refusals.len() < MAX_ROTATION_REFUSALS {
+            self.rotation_refusals.push(code);
+        }
+    }
+
+    /// Follow the links of an `identity.rotate` (§3.4) opened under the
+    /// vault's session: the new keys, chain, seen links and any conflict go
+    /// into the state, stored with the batch before the ack.
+    fn follow_notice(&mut self, body: &str, ts: DateTime<Utc>) {
+        let Ok(keys) = self.state.vault.keys() else {
+            // Checked when read; kept as it is rather than replaced.
+            self.note_refusal("rotation.load");
+            return;
+        };
+        let links = match parse_notice(body) {
+            Ok(l) => l,
+            Err(e) => {
+                self.note_refusal(refusal_code(&e));
+                return;
+            }
+        };
+        let f = keys.follow(&self.state.vault.seen_links, &links);
+        self.keep_followed(f, true, ts);
+    }
+
+    /// What [`VaultKeys::follow`](vettid_vms::rotation::VaultKeys::follow)
+    /// gave: the seen links and a conflict always; the keys only when
+    /// `take_keys` (a refused rekey moves none).
+    fn keep_followed(&mut self, f: Followed, take_keys: bool, ts: DateTime<Utc>) {
+        self.state.vault.seen_links = f.seen;
+        self.dirty = true;
+        match f.outcome {
+            Ok(Some(k)) if take_keys => {
+                // Verified in follow, so it decodes.
+                let Ok(ik) = VerifyingKey::from_bytes(k.ik()) else { return };
+                self.state.vault.ik = ik;
+                self.state.vault.kem = k.kem().clone();
+                self.state.vault.chain = k.chain().to_vec();
+                self.state.vault.keys_moved_ts = Some(ts);
+                // Every waiting answer pinned to another key ends, with its
+                // queued hs.resp: an hs.fin signed by a former key (an old
+                // copy of the vault) must not establish an epoch.
+                self.abort_waiting(|w| w.responder.verify_ik() != &ik);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if let RotationError::Conflict(c) = &e {
+                    // The first one recorded stays.
+                    self.state.vault.conflict.get_or_insert_with(|| c.clone());
+                }
+                self.note_refusal(refusal_code(&e));
+            }
+        }
+    }
+
+    /// The first refused rekey's time, never ahead of `now` (a clock set
+    /// back must not hold the stale message off for good): the earlier of
+    /// the two. Says whether it changed.
+    fn refused_since_not_ahead(&mut self, now: DateTime<Utc>) -> bool {
+        match self.state.vault.rekey_refused_since {
+            Some(t) if t > now => {
+                self.state.vault.rekey_refused_since = Some(now);
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A rekey refused for the vault's identity at `now`: the clock toward
+    /// "stale" starts, or keeps its first time, never ahead of `now`.
+    fn note_rekey_refused(&mut self, now: DateTime<Utc>) {
+        self.state.vault.rekey_refused_since = Some(self.state.vault.rekey_refused_since.map_or(now, |t| t.min(now)));
+        self.dirty = true;
+    }
+
+    /// Follow the `identity.rotate` events an earlier build kept in the
+    /// inbox, in order, and take them out. Says whether there were any.
+    fn follow_stored_notices(&mut self) -> bool {
+        let notices: Vec<Inner> = self.state.inbox.iter().filter(|e| e.kind == IDENTITY_ROTATE).cloned().collect();
+        if notices.is_empty() {
+            return false;
+        }
+        self.state.inbox.retain(|e| e.kind != IDENTITY_ROTATE);
+        if self.state.unlinked.is_none() {
+            for n in &notices {
+                self.follow_notice(&n.body, n.ts);
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     /// The device id the vault assigned.
@@ -831,6 +1025,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
             refresh_sent: self.refresh_sent,
             dropped: self.dropped.len(),
             maybe_sent: self.maybe_sent.len(),
+            rotation_refusals: self.rotation_refusals.len(),
+            dirty: self.dirty,
         }
     }
 
@@ -854,7 +1050,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.refresh_sent = c.refresh_sent;
         self.dropped.truncate(c.dropped);
         self.maybe_sent.truncate(c.maybe_sent);
-        self.dirty = false;
+        self.rotation_refusals.truncate(c.rotation_refusals);
+        // Dirty as it was before the batch: a change a failed save left
+        // unstored (at open, say) still goes with the next one.
+        self.dirty = c.dirty;
     }
 
     /// Prune what has outlived its keep, then store.
@@ -1660,6 +1859,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 // handle_fin gives an active epoch, which activate takes.
                 let activated = self.keys.activate(done.epoch, now);
                 debug_assert!(activated.is_ok(), "an established rekey activates");
+                // The vault's keys are confirmed again.
+                self.state.vault.rekey_refused_since = None;
                 // Every other waiting rekey came from the epoch just
                 // retired, which may no longer be rekeyed (§6.5): they stop
                 // waiting, and their queued answers don't go out. (A
@@ -1697,6 +1898,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if answered {
             return;
         }
+        let Ok(keys) = self.state.vault.keys() else {
+            self.note_refusal("rotation.load");
+            return;
+        };
         let cfg = RekeyConfig {
             identity: SigningKey::from_bytes(&self.state.ik_seed),
             peer_ik: self.state.vault.ik,
@@ -1707,7 +1912,82 @@ impl<T: Transport, C: Clock> Session<T, C> {
             id: None,
             now,
         };
-        let Ok((responder, resp)) = answer_rekey(raw, inner, self.keys.current(), &cfg) else { return };
+        // §3.4, S8: its rotations are followed in memory, and the whole
+        // hs.init judged under the key they lead to; only then is anything
+        // kept: the keys with the answer, in the batch that acks it. Seen
+        // links and a conflict are kept once the checks that don't depend
+        // on the links pass (only then is resolve called); a refused
+        // hs.init moves no key.
+        let (stored, seen) = (self.state.vault.ik, &self.state.vault.seen_links);
+        let mut followed: Option<(Followed, Vec<Rotation>)> = None;
+        // An hs.init under a former key of the vault's own chain that
+        // leads nowhere new, made before the message that moved the keys
+        // (its ts earlier): a late copy, refused, but no sign that this
+        // device can't confirm the vault's keys. One made after it is a
+        // vault still at that key, and starts the clock (as does any, when
+        // that time isn't stored).
+        let late = self.state.vault.keys_moved_ts.is_some_and(|t| inner.ts < t);
+        let mut former = false;
+        let answered = answer_rekey_following(raw, inner, self.keys.current(), &cfg, |links, from| {
+            let is_former = |from: &VerifyingKey| late && *from != stored && keys.is_former(from.as_bytes());
+            if links.is_empty() {
+                former = is_former(from);
+                return Ok((stored, None));
+            }
+            let f = keys.follow(seen, links);
+            let r = match &f.outcome {
+                Ok(Some(k)) => VerifyingKey::from_bytes(k.ik()).map(|ik| (ik, Some(k.kem().clone()))).map_err(|_| HandshakeError::Identity),
+                Ok(None) => {
+                    former = is_former(from);
+                    Ok((stored, Some(keys.kem().clone())))
+                }
+                Err(_) => Err(HandshakeError::Identity),
+            };
+            followed = Some((f, links.to_vec()));
+            r
+        });
+        let (responder, resp) = match answered {
+            Ok(a) => a,
+            Err(e) => {
+                let by_links = followed.as_ref().is_some_and(|(f, _)| f.outcome.is_err());
+                if let Some((f, links)) = followed {
+                    // Nothing followed: its valid links are kept as seen
+                    // against the keys as they are, a conflict recorded,
+                    // and why it was refused given.
+                    let mut kept = keys.observe(&self.state.vault.seen_links, &links);
+                    if let Err(e) = f.outcome {
+                        kept.outcome = Err(e);
+                    }
+                    self.keep_followed(kept, false, inner.ts);
+                }
+                // Refused for the vault's identity (its links, or a key
+                // this device doesn't hold): the clock toward "stale"
+                // starts, if it hasn't.
+                // A rekey whose rotations can't be read is refused for them
+                // too: this device can't follow the vault's keys.
+                let start = match e {
+                    HandshakeError::Identity if former => false,
+                    HandshakeError::Identity => {
+                        if !by_links {
+                            self.note_refusal("rotation.identity");
+                        }
+                        true
+                    }
+                    HandshakeError::Rotations => {
+                        self.note_refusal("rotation.body");
+                        true
+                    }
+                    _ => false,
+                };
+                if start {
+                    self.note_rekey_refused(now);
+                }
+                return;
+            }
+        };
+        if let Some((f, _)) = followed {
+            self.keep_followed(f, true, inner.ts);
+        }
         self.push_outbox(OutboxEntry { kind: TYPE_RESP.into(), payload: resp, created: now, exp: None, re: Some(inner.id.clone()), maybe_stored: false });
         self.awaiting.push(Waiting { responder, init: inner.id.clone() });
         self.trim_awaiting();
@@ -1757,6 +2037,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
             None => now.max(inner.ts) + SEEN_KEEP,
         };
         self.state.seen_inner.insert(inner.id.clone(), keep);
+        if inner.response.is_none() && inner.kind == IDENTITY_ROTATE {
+            // A removed device acts on nothing more.
+            if self.state.unlinked.is_none() {
+                self.follow_notice(&inner.body, inner.ts);
+            }
+            return true;
+        }
         if let Some(r) = &inner.response {
             // §8.1: a response to no pending request is dropped, and so is
             // one whose type isn't its request's (a response has its
@@ -1861,10 +2148,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// The token upkeep of §7.2, queued (stored and sent with the batch).
     fn maintain(&mut self) {
+        let now = self.clock.now();
+        // A clock set back while the app runs: a refusal time ahead of it
+        // comes back to now, as at open.
+        self.refused_since_not_ahead(now);
         if self.state.refused {
             return;
         }
-        let now = self.clock.now();
         if self.state.issued_exp - now < REISSUE_BELOW {
             if let Some(body) = self.mint_body(now) {
                 if let Ok(i) = self.inner(None, RELAY_TOKEN_ISSUED, body, None, None) {
@@ -1884,6 +2174,16 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 }
             }
         }
+    }
+}
+
+/// The fixed log code of a refusal of identity links.
+fn refusal_code(e: &RotationError) -> &'static str {
+    match e {
+        RotationError::Body => "rotation.body",
+        RotationError::Signature => "rotation.signature",
+        RotationError::Chain => "rotation.chain",
+        RotationError::Conflict(_) => "rotation.conflict",
     }
 }
 
