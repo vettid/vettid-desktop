@@ -14,9 +14,11 @@
 //!   them once, from memory. Nor do the [`memory_only`] types:
 //!   `message.send`, whose body is message plaintext, which the desktop
 //!   plan keeps off disk and out of `device.enc` (DESKTOP-REWORK-PLAN
-//!   Phase 5, 5.1), and `call.start` and `call.answer`, which carry a
-//!   call's SDP (VAULT-MESSAGING §10.10). A `call.answer` (an event) goes
-//!   with [`Session::send_once`]. A memory-only request is
+//!   Phase 5, 5.1), and `call.start`, `call.update` and `call.answer`,
+//!   which carry a call's SDP (CALLS-PLAN §14.5, exit test DT21 "Nothing
+//!   stored": no SDP in the app's data folder). A `call.answer` (an event)
+//!   goes with [`Session::send_once`]. A response to any of them (a
+//!   `reply_unsupported`) carries no SDP and goes as usual. A memory-only request is
 //!   deposited once from memory, as VAULT-MESSAGING §8.6 has a device
 //!   deposit a request (the `quota_exceeded` row of its error table, the
 //!   paragraph "A device" (0.88.8): "a request (§8.1) ... deposited once,
@@ -190,13 +192,15 @@ pub fn memory_only(kind: &str) -> bool {
     MEMORY_ONLY_REQUESTS.contains(&kind) || MEMORY_ONLY_EVENTS.contains(&kind)
 }
 
-/// The [`memory_only`] requests: `message.send` (message plaintext) and
-/// `call.start` (a call's SDP, §10.10: "from memory only").
-pub const MEMORY_ONLY_REQUESTS: &[&str] = &["message.send", "call.start"];
+/// The [`memory_only`] requests: `message.send` (message plaintext),
+/// `call.start` and `call.update` (a call's SDP; CALLS-PLAN §14.5, DT21).
+pub const MEMORY_ONLY_REQUESTS: &[&str] = &["message.send", "call.start", "call.update"];
 
 /// The [`memory_only`] events: `call.answer` (a call's SDP). Deposited
 /// once from memory by [`Session::send_once`]; a durable type, so its
-/// `exp` is optional.
+/// `exp` is optional. One that may have arrived (`MaybeSent`) is never
+/// sent again: a repeat has a new id, and the vault would end the call
+/// for this device (`unavailable`).
 pub const MEMORY_ONLY_EVENTS: &[&str] = &["call.answer"];
 
 /// The longest `exp` ahead of now a `vault.lock` may carry (§8.6).
@@ -925,7 +929,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if self.state.refused {
             return Err(SessionError::Refused);
         }
-        if !outbox_allowed(&inner.kind) {
+        // A response to a memory-only type carries no SDP: it goes as
+        // usual.
+        if !outbox_allowed(&inner.kind) && !(inner.response.is_some() && memory_only(&inner.kind)) {
             if request && MEMORY_ONLY_REQUESTS.contains(&inner.kind.as_str()) {
                 return self.request_once(store, inner).await;
             }
@@ -1051,7 +1057,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// `seq` is stored first. Only those types: an ephemeral type needs an `exp` in the
     /// future (§8.5), `vault.lock` one at most 60 seconds ahead (§8.6), and
     /// a memory-only event none or one in the future; they are checked
-    /// before anything is sealed.
+    /// before anything is sealed. A memory-only event that may have
+    /// arrived (`MaybeSent`) counts as sent: never send it again, as a
+    /// repeat goes under a new id ([`MEMORY_ONLY_EVENTS`]).
     pub async fn send_once(&mut self, store: &mut impl Persist, kind: &str, body: &str, exp: Option<DateTime<Utc>>) -> Result<String, SessionError> {
         if self.state.refused {
             return Err(SessionError::Refused);
