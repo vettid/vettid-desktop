@@ -41,10 +41,12 @@
 //!   with a new `call_id`, only if the parties changed (§10.10). In a
 //!   running call, the updates signed after the change fail their check
 //!   both ways.
-//! - *This member's own vault key:* this device doesn't follow rotations
-//!   yet (session.rs, "Not yet done"; its own card), so its copy stays the
-//!   paired key. A call being placed is refused (`bad_request`) and not
-//!   placed again: nothing here has changed. An offer or answer the
+//! - *This member's own vault key:* the session follows it
+//!   ([`Session::vault_ik`] is then the new key), only from this device's
+//!   own vault through the session, never from a call message. Until it
+//!   has, a call being placed is refused (`bad_request`); once it has,
+//!   [`Outgoing::after_refusal`] finds the parties changed and the call is
+//!   placed again once, with a new `call_id`. An offer or answer the
 //!   peer's device signed under the new key doesn't verify, so the offer
 //!   doesn't ring and the answer is refused. An offer already ringing
 //!   when the key changes was signed under the old key: it still verifies
@@ -56,10 +58,6 @@
 //!   `call.update` and an ICE restart in a running call are signed over the
 //!   parties fixed at its offer and answer, so the vault refuses them after
 //!   the change. A call already set up keeps `k_call`.
-//!
-//! A refreshed own key, once rotations are followed, will count only when
-//! it comes from this device's own vault through the session, never from a
-//! call message.
 
 use ed25519_dalek::VerifyingKey;
 use vettid_vms::call::{check_offer, Media, OfferShare, Parties, VerifiedOffer, IK_SIZE};
