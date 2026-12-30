@@ -79,7 +79,6 @@ pub const CODE_RELAY_NOTICE: &str = "Couldn't reach the relay. Try again, or get
 /// AGENT-PLAN §11's "Not enough memory".
 pub const CODE_MEMORY_NOTICE: &str =
     "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.";
-/// NEW TEXT (owner approval needed): pairing while already paired.
 /// A second successor of one of the vault's keys (§3.4.1 rule C): two
 /// copies of the vault are rotating. Lasting; it clears only by pairing
 /// again. PLACEHOLDER: the text is for the owner's approval, the same on the
@@ -90,6 +89,7 @@ pub const VAULT_CONFLICT_NOTICE: &str = "[PLACEHOLDER: vault keys conflict] Two 
 /// PLACEHOLDER: the text is for the owner's approval.
 pub const VAULT_KEYS_STALE_NOTICE: &str = "[PLACEHOLDER: vault keys stale] This desktop can't confirm your vault's keys. Pair it again: in Settings, open Danger zone and choose Log out this desktop, then pair from your phone.";
 
+/// NEW TEXT (owner approval needed): pairing while already paired.
 pub const PAIR_ALREADY_NOTICE: &str = "This desktop is already paired. To pair it again, log out in Settings first.";
 /// NEW TEXT (owner approval needed): the pairing failed for any other
 /// reason (the relay, the handshake, the vault's answer).
