@@ -80,6 +80,9 @@ pub struct RekeyConfig {
     pub policy: Policy,
     /// The `hs.resp` inner id; `None` generates one.
     pub id: Option<String>,
+    /// (§10.8) The `hs.resp` inner `features`: this side's capability
+    /// names, or `None` for none.
+    pub features: Option<Vec<String>>,
     pub now: DateTime<Utc>,
 }
 
@@ -265,7 +268,7 @@ fn answer_rekey_resolving(
         seq: None,
         response: None,
         exp: None,
-        features: None,
+        features: cfg.features.clone(),
         body: Zeroizing::new(resp.marshal(Purpose::Rekey)?),
     };
     let padded = Zeroizing::new(resp_inner.encode(Mode::Sealed)?);
@@ -383,7 +386,7 @@ impl Responder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake::{Keyring, KeyringState, POLICY_VAULT_TO_DEVICE, RECEIVE_KEY_RETENTION};
+    use crate::handshake::{EpochState, Keyring, KeyringState, Under, CONFIRMED_KEEP, POLICY_VAULT_TO_DEVICE, RECEIVE_KEY_RETENTION};
     use crate::suite::hpke::tests::{setup_sender_with, FixedRng};
     use crate::suite::kem::{PrivateKey, PublicKey};
     use crate::suite::sign::identity_from_seed;
@@ -474,6 +477,7 @@ mod tests {
             pinned_suite: 2,
             policy: POLICY_VAULT_TO_DEVICE,
             id: Some(inputs["resp_id"].as_str().unwrap().into()),
+            features: None,
             now,
         };
         let rng = Fixed(vectors::hex(&inputs["resp_encapsulation_randomness_hex"]));
@@ -536,28 +540,43 @@ mod tests {
         assert_eq!(r.handle_fin(&env(&s, "fin"), &s.vault_relay, s.now).unwrap_err(), HandshakeError::Done);
     }
 
-    /// The keyring: activating the new epoch retires the old one's send
-    /// key and rk, keeps its receive key 16 days, and routes by kid.
+    /// The keyring (§6.5, §6.3.1): activating the new epoch deletes the
+    /// old one's send key; the old one was confirmed, so it stays the
+    /// confirmed epoch, with its rk and receive key, until a message other
+    /// than hs.fin opens under the new one; then it is retired: its rk
+    /// goes, its receive key 16 days later. Messages route by kid.
     #[test]
     fn keyring_after_the_rekey() {
         let mut s = setup();
         let (raw, _) = open_init(&mut s);
         let mut ring = Keyring::new(epoch(&s.v["old_epoch"], Role::Initiator, true, s.now - TimeDelta::days(1)));
-        let (inner, current) = ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap();
-        assert!(current, "the hs.init opened under the current epoch");
-        let (mut r, _) = answer_rekey_with(&raw, &inner, ring.current(), &s.cfg, &mut s.rng).unwrap();
+        assert!(ring.current_confirmed(), "a pairing's epoch is confirmed");
+        let (inner, under) = ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap();
+        assert_eq!(under, Under::Current, "the hs.init opened under the current epoch");
+        let (mut r, _) = answer_rekey_with(&raw, &inner, ring.rekey_base(under).unwrap(), &s.cfg, &mut s.rng).unwrap();
         // Before hs.fin, the early message has no epoch in the ring.
         let early = Envelope::parse(&env(&s, "message_i2r")).unwrap();
         assert_eq!(ring.open(&early, s.now).unwrap_err(), HandshakeError::Envelope(EnvelopeError::Kid));
         let done = r.handle_fin(&env(&s, "fin"), &s.vault_relay, s.now).unwrap();
         ring.activate(done.epoch, s.now).unwrap();
         assert_eq!(ring.current().id().to_vec(), vectors::hex(&s.v["new_epoch"]["epoch_id_hex"]));
-        assert!(ring.open(&early, s.now).unwrap().1, "the new epoch is current");
-        // A late message of the old epoch still opens, as retired.
-        let (_, current) = ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap();
-        assert!(!current);
-        // The old epoch can't send or start a rekey any more.
+        assert!(!ring.current_confirmed());
+        // The old epoch is the confirmed one: no send key, its rk kept, a
+        // late message of it opens, and a rekey under it has a base.
         let snap = ring.snapshot();
+        let (old, since) = snap.confirmed.as_ref().unwrap();
+        assert!(old.send.is_none() && old.rk.is_some() && *since == s.now && snap.retired.is_empty());
+        assert_eq!(ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap().1, Under::Confirmed);
+        assert_eq!(ring.rekey_base(Under::Confirmed).unwrap().id().to_vec(), vectors::hex(&s.v["old_epoch"]["epoch_id_hex"]));
+        assert!(ring.rekey_base(Under::Retired).is_none());
+        // The vault's message under the new epoch confirms it.
+        assert_eq!(ring.open(&early, s.now).unwrap().1, Under::Current);
+        assert!(ring.confirm(s.now));
+        assert!(!ring.confirm(s.now), "once");
+        // Now the old epoch is retired: it can't send or start a rekey.
+        assert_eq!(ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap().1, Under::Retired);
+        let snap = ring.snapshot();
+        assert!(snap.current_confirmed && snap.confirmed.is_none());
         assert_eq!(snap.retired.len(), 1);
         assert!(snap.retired[0].0.send.is_none() && snap.retired[0].0.rk.is_none());
         // The receive key goes after 16 days.
@@ -566,6 +585,58 @@ mod tests {
         assert!(ring.open(&Envelope::parse(&raw).unwrap(), s.now + TimeDelta::days(16)).is_ok());
         assert_eq!(ring.open(&Envelope::parse(&raw).unwrap(), later).unwrap_err(), HandshakeError::Envelope(EnvelopeError::Kid));
         assert!(ring.snapshot().retired.is_empty(), "open prunes");
+    }
+
+    /// §6.3.1: while the current epoch is unconfirmed, the confirmed one
+    /// stays through further rekeys (the unconfirmed one they replace is
+    /// retired), a rekey under it is answered, and it never moves back: a
+    /// message under a retired or the confirmed epoch confirms nothing.
+    /// Its keys go 48 days after it was first superseded.
+    #[test]
+    fn keyring_confirmed_epoch() {
+        let mut s = setup();
+        let (raw, _) = open_init(&mut s);
+        let e0 = vectors::hex(&s.v["old_epoch"]["epoch_id_hex"]);
+        let e1 = || epoch(&s.v["new_epoch"], Role::Responder, true, s.now);
+        let mut ring = Keyring::new(epoch(&s.v["old_epoch"], Role::Initiator, true, s.now));
+        ring.activate(e1(), s.now).unwrap();
+        // E1 is never confirmed; the vault rekeys from E0 and establishes
+        // E2 (here a copy of E1's keys, enough for the ring).
+        let (inner, under) = ring.open(&Envelope::parse(&raw).unwrap(), s.now).unwrap();
+        assert_eq!(under, Under::Confirmed);
+        assert!(answer_rekey_with(&raw, &inner, ring.rekey_base(under).unwrap(), &s.cfg, &mut s.rng).is_ok(), "answered from the confirmed epoch");
+        let later = s.now + TimeDelta::days(30);
+        ring.activate(e1(), later).unwrap();
+        let snap = ring.snapshot();
+        assert_eq!(snap.confirmed.as_ref().map(|(e, since)| (e.id.to_vec(), *since)), Some((e0.clone(), s.now)), "E0 stays, first superseded at s.now");
+        assert_eq!(snap.retired.len(), 1, "E1 retired");
+        assert!(snap.retired[0].0.rk.is_none());
+        assert!(!snap.current_confirmed);
+        // A message under the confirmed epoch confirms nothing.
+        assert_eq!(ring.open(&Envelope::parse(&raw).unwrap(), later).unwrap().1, Under::Confirmed);
+        assert!(!ring.current_confirmed());
+        // 48 days after it was first superseded, its keys are gone.
+        assert!(ring.open(&Envelope::parse(&raw).unwrap(), s.now + CONFIRMED_KEEP).is_ok());
+        assert_eq!(ring.open(&Envelope::parse(&raw).unwrap(), s.now + CONFIRMED_KEEP + TimeDelta::seconds(1)).unwrap_err(), HandshakeError::Envelope(EnvelopeError::Kid));
+        assert!(ring.confirmed().is_none() && !ring.current_confirmed());
+        // Its id stays the confirmed one (§6.3.1), stored so, until the
+        // current epoch is confirmed.
+        assert_eq!(ring.confirmed_id().map(|i| i.to_vec()), Some(e0.clone()));
+        assert_eq!(ring.snapshot().confirmed_gone.map(|i| i.to_vec()), Some(e0.clone()));
+        assert!(ring.rekey_base(Under::Confirmed).is_none(), "nothing is answered from it");
+        assert!(ring.confirm(later + CONFIRMED_KEEP));
+        assert!(ring.confirmed_id().is_none() && ring.snapshot().confirmed_gone.is_none());
+        // A confirmed current epoch that is replaced becomes the confirmed
+        // one, and the older confirmed one is retired.
+        let mut ring = Keyring::new(epoch(&s.v["old_epoch"], Role::Initiator, true, s.now));
+        ring.activate(e1(), s.now).unwrap();
+        assert!(ring.confirm(s.now));
+        let next = s.now + TimeDelta::days(1);
+        ring.activate(e1(), next).unwrap();
+        let snap = ring.snapshot();
+        assert_eq!(snap.confirmed.as_ref().map(|(e, since)| (e.id.to_vec(), *since)), Some((e1().id().to_vec(), next)));
+        assert_eq!(snap.retired.len(), 1);
+        assert_eq!(snap.retired[0].0.id.to_vec(), e0);
     }
 
     /// Only an active epoch is installed; the retired list is capped, and
@@ -580,6 +651,8 @@ mod tests {
         assert_eq!(ring.activate(Epoch::restore(pending), s.now).unwrap_err(), HandshakeError::Inactive);
         assert_eq!(ring.current().id().to_vec(), vectors::hex(&s.v["old_epoch"]["epoch_id_hex"]), "nothing changed");
         assert!(ring.snapshot().retired.is_empty());
+        // Unconfirmed, each activation retires the one it replaces (the
+        // first goes to the confirmed slot).
         for _ in 0..MAX_RETIRED + 3 {
             ring.activate(epoch(&s.v["new_epoch"], Role::Responder, true, s.now), s.now).unwrap();
         }
@@ -618,14 +691,41 @@ mod tests {
         let old = |rk: bool| epoch(&s.v["old_epoch"], Role::Initiator, rk, s.now).snapshot();
         let mut no_send = old(false);
         no_send.send = None;
-        let ok = KeyringState { current: current.clone(), retired: vec![(no_send.clone(), s.now + RECEIVE_KEY_RETENTION)] };
+        let ok = KeyringState { current: current.clone(), current_confirmed: true, confirmed: None, confirmed_gone: None, retired: vec![(no_send.clone(), s.now + RECEIVE_KEY_RETENTION)] };
         assert!(Keyring::restore(ok, s.now).is_ok());
         for (why, retired) in [
             ("send key", (old(false), s.now + TimeDelta::days(1))),
             ("rk", ({ let mut e = old(true); e.send = None; e }, s.now + TimeDelta::days(1))),
-            ("too long", (no_send, s.now + RECEIVE_KEY_RETENTION + TimeDelta::minutes(6))),
+            ("too long", (no_send.clone(), s.now + RECEIVE_KEY_RETENTION + TimeDelta::minutes(6))),
         ] {
-            let st = KeyringState { current: current.clone(), retired: vec![retired] };
+            let st = KeyringState { current: current.clone(), current_confirmed: true, confirmed: None, confirmed_gone: None, retired: vec![retired] };
+            assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
+        }
+        // The confirmed epoch: only beside an unconfirmed current one, with
+        // its rk and without its send key, superseded no later than now
+        // (plus the clock skew).
+        let with_rk = || {
+            let mut e = old(true);
+            e.send = None;
+            e
+        };
+        let ring = |current_confirmed: bool, confirmed: EpochState, since: DateTime<Utc>| KeyringState { current: current.clone(), current_confirmed, confirmed: Some((confirmed, since)), confirmed_gone: None, retired: vec![] };
+        assert!(Keyring::restore(ring(false, with_rk(), s.now + crate::envelope::MAX_CLOCK_SKEW_FUTURE), s.now).is_ok());
+        for (why, st) in [
+            ("beside a confirmed current", ring(true, with_rk(), s.now)),
+            ("send key", ring(false, old(true), s.now)),
+            ("no rk", ring(false, no_send.clone(), s.now)),
+            ("ahead", ring(false, with_rk(), s.now + crate::envelope::MAX_CLOCK_SKEW_FUTURE + TimeDelta::seconds(1))),
+        ] {
+            assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
+        }
+        // A kept confirmed id (its keys deleted): only beside an
+        // unconfirmed current epoch and no confirmed one.
+        let gone = |current_confirmed: bool, confirmed: Option<(EpochState, DateTime<Utc>)>| KeyringState { current: current.clone(), current_confirmed, confirmed, confirmed_gone: Some([7; crate::handshake::EPOCH_ID_SIZE]), retired: vec![] };
+        let ring = Keyring::restore(gone(false, None), s.now).unwrap();
+        assert_eq!(ring.confirmed_id(), Some([7; crate::handshake::EPOCH_ID_SIZE]));
+        assert!(ring.confirmed().is_none());
+        for (why, st) in [("beside a confirmed current", gone(true, None)), ("beside a confirmed epoch", gone(false, Some((with_rk(), s.now))))] {
             assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
         }
     }

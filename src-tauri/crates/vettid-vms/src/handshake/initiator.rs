@@ -50,6 +50,9 @@ pub struct InitiatorConfig {
     /// Inner ids and time; `None` ids are generated.
     pub id: Option<String>,
     pub fin_id: Option<String>,
+    /// (§10.8) The inner `features` of `hs.init` and `hs.fin`: this
+    /// side's capability names, or `None` for none.
+    pub features: Option<Vec<String>>,
     pub now: DateTime<Utc>,
 }
 
@@ -186,7 +189,7 @@ impl Initiator {
             seq: None,
             response: None,
             exp: None,
-            features: None,
+            features: cfg.features.clone(),
             body: Zeroizing::new(body.marshal()?),
         };
         let padded = Zeroizing::new(inner.encode(Mode::Sealed)?);
@@ -314,7 +317,7 @@ impl Initiator {
             seq: None,
             response: None,
             exp: None,
-            features: None,
+            features: self.cfg.features.clone(),
             body: Zeroizing::new(fin_body),
         };
         let fin = epoch.seal_with(&mut fin_inner, &rng.session_nonce()?)?;
@@ -399,6 +402,7 @@ mod tests {
             policy: POLICY_VAULT_TO_DEVICE,
             id: Some(inputs["init_id"].as_str().unwrap().into()),
             fin_id: Some(inputs["fin_id"].as_str().unwrap().into()),
+            features: None,
             now,
         };
         let fixed = Fixed {

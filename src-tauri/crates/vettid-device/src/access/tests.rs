@@ -21,6 +21,7 @@ async fn paired() -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, MemStore) {
     let body = vault.paired_body(&vault.device_relay_key());
     vault.send("device.paired", body).await;
     pairing.wait_for_approval(&mut store).await.unwrap();
+    features_sent(&mut store);
     (relay, vault, faults, store)
 }
 

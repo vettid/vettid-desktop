@@ -13,6 +13,7 @@ use super::*;
 use crate::store::{MemStore, Persist, StoreError};
 use crate::testutil::*;
 
+mod confirm;
 mod rotation;
 
 const DEVICE_PAIRED: &str = "device.paired";
@@ -47,6 +48,7 @@ async fn paired() -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, Flaky) {
     let body = vault.paired_body(&vault.device_relay_key());
     vault.send(DEVICE_PAIRED, body).await;
     pairing.wait_for_approval(&mut store).await.unwrap();
+    features_sent(&mut store);
     (relay, vault, faults, store)
 }
 
@@ -82,7 +84,7 @@ async fn sends_and_receives() {
     let id = s.send(&mut store, "test.ping", r#"{"n":1}"#, false).await.unwrap();
     let got = vault_receive(&mut vault).await;
     assert_eq!((got.id.as_str(), got.kind.as_str(), got.body.as_str()), (id.as_str(), "test.ping", r#"{"n":1}"#));
-    assert_eq!(got.seq, Some(2), "after hs.fin's seq 1");
+    assert_eq!(got.seq, Some(3), "after hs.fin's seq 1 and device.features' 2");
     assert_eq!(s.outbox_len(), 0);
     vault_deposit(&mut vault, event("test.event", r#"{"x":true}"#), None).await;
     let events = s.poll(&mut store).await.unwrap();
@@ -91,7 +93,7 @@ async fn sends_and_receives() {
     // The stored state carries on: a reopened session continues the seq.
     let mut again = session(&relay, &faults, &mut store, Ticking::new());
     again.send(&mut store, "test.ping", "{}", false).await.unwrap();
-    assert_eq!(vault_receive(&mut vault).await.seq, Some(3));
+    assert_eq!(vault_receive(&mut vault).await.seq, Some(4));
 }
 
 #[tokio::test]
@@ -740,10 +742,12 @@ async fn a_vault_rekey_and_its_early_message() {
     assert_ne!(s.keys.current().id(), old_id, "the new epoch is current");
     assert_eq!(s.keys.snapshot().retired.len(), 1);
 
-    // The desktop sends in the new epoch (its first message there).
+    // The desktop sends in the new epoch: first its hs.confirm and
+    // device.features (§6.3.1, §10.2), queued at hs.fin.
     s.send(&mut store, "test.after", "{}", false).await.unwrap();
     let m = vault_receive(&mut vault).await;
-    assert_eq!((m.kind.as_str(), m.seq), ("test.after", Some(1)));
+    assert_eq!((m.kind.as_str(), m.seq), ("test.after", Some(3)));
+    assert_eq!(vault.take_upkeep(), [HS_CONFIRM, DEVICE_FEATURES]);
 
     // A late message of the old epoch still opens.
     let mut late = event("test.late", "{}");
@@ -1064,6 +1068,11 @@ async fn no_rekey_from_a_retired_epoch() {
     let fin = vault.finish_rekey().await;
     vault.deposit_raw(&fin).await;
     s.poll(&mut store).await.unwrap();
+    // The vault uses the new epoch: it is confirmed, and the old one
+    // retired (§6.3.1).
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.keys.current_confirmed() && s.keys.confirmed().is_none());
     // The vault's old epoch starts another rekey.
     let current = vault.handshake.as_mut().unwrap().1.snapshot();
     let old = vault.old.take().unwrap();

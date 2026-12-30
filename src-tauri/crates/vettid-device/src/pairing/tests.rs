@@ -230,6 +230,10 @@ fn stored_state() -> (DeviceState, Epoch) {
         device_id: None,
         vault_id: Some("vault-1".into()),
         epoch: epoch.snapshot(),
+        epoch_confirmed: true,
+        confirmed: None,
+        confirmed_gone: None,
+        confirm_queued_at: None,
         retired: vec![({
             let mut old = epoch.snapshot();
             old.send = None;
@@ -278,6 +282,61 @@ fn stored_state_round_trips() {
     assert_eq!(DeviceState::from_json(b"{}").unwrap_err(), StoreError::Corrupt);
 }
 
+/// (§6.3.1) Version 3 stores the current epoch's confirmation, the
+/// confirmed epoch, when hs.confirm was last queued, and each waiting
+/// rekey's base. A version 2 store reads unconfirmed, with none of them and
+/// every waiting rekey based on the current epoch; with any of them, or
+/// version 3 without the confirmation, it is refused.
+#[test]
+fn stored_confirmation() {
+    use vettid_vms::handshake::ResponderState;
+    let (mut state, epoch) = stored_state();
+    let mut confirmed = epoch.snapshot();
+    confirmed.send = None;
+    let at = |t: &str| vettid_vms::envelope::parse_ts(t).unwrap();
+    state.epoch_confirmed = false;
+    state.confirmed = Some((confirmed, at("2026-10-01T12:00:00.000Z")));
+    state.confirm_queued_at = Some(at("2026-10-01T12:00:01.000Z"));
+    let waiting = |since| ResponderState {
+        pending: { let mut p = epoch.snapshot(); p.active = false; p },
+        th: Zeroizing::new([5; 32]),
+        verify_ik: SigningKey::from_bytes(&[6; 32]).verifying_key(),
+        sender: SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        since,
+    };
+    state.awaiting = vec![(waiting(at("2026-10-01T12:00:02.000Z")), "01JB2Z6V9K3M4N5P6Q7R8S9T0V".into(), [9; 16])];
+    let json = state.to_json();
+    let back = DeviceState::from_json(json.as_bytes()).unwrap();
+    assert_eq!(back.to_json().as_str(), json.as_str());
+    assert!(!back.epoch_confirmed);
+    assert_eq!(back.confirm_queued_at, state.confirm_queued_at);
+    let (c, since) = back.confirmed.as_ref().unwrap();
+    assert!(c.send.is_none() && c.rk.is_some() && *since == at("2026-10-01T12:00:00.000Z"));
+    assert_eq!(back.awaiting[0].2, [9; 16]);
+    // Version 3 without the confirmation: refused.
+    let no_flag = json.replacen(r#","epoch_confirmed":false"#, "", 1);
+    assert_ne!(no_flag, json.as_str());
+    assert_eq!(DeviceState::from_json(no_flag.as_bytes()).unwrap_err(), StoreError::Corrupt);
+
+    // Version 2: what an earlier build wrote.
+    let (mut old, _) = stored_state();
+    old.awaiting = vec![(waiting(at("2026-10-01T12:00:02.000Z")), "01JB2Z6V9K3M4N5P6Q7R8S9T0V".into(), [9; 16])];
+    let v3 = old.to_json();
+    let v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1);
+    assert_eq!(v2.matches("epoch_confirmed").count() + v2.matches(r#""base""#).count(), 0);
+    let read = DeviceState::from_json(v2.as_bytes()).unwrap();
+    assert!(!read.epoch_confirmed && read.confirmed.is_none() && read.confirm_queued_at.is_none());
+    assert_eq!(read.awaiting[0].2, old.epoch.id, "based on the current epoch");
+    // Version 2 with any of version 3's fields: refused.
+    for with in [
+        v3.replacen(r#""v":3"#, r#""v":2"#, 1),
+        v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1),
+        json.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":false"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1),
+    ] {
+        assert_eq!(DeviceState::from_json(with.as_bytes()).unwrap_err(), StoreError::Corrupt);
+    }
+}
+
 /// The vault's identity links (§3.4) are stored with it, checked as they
 /// are read; a store from before them reads as freshly paired.
 #[test]
@@ -308,17 +367,17 @@ fn stored_vault_links() {
 
     // Version 1, from before: none of the fields, read as paired at ik.
     let (old, _) = stored_state();
-    let v1 = old.to_json().replacen(r#""v":2"#, r#""v":1"#, 1);
+    let v1 = old.to_json().replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     let v1 = v1.replace(&format!(r#","paired_ik":"{}","chain":[],"seen_links":[]"#, b64(&old.vault.ik.to_bytes())), "");
     let read = DeviceState::from_json(v1.as_bytes()).unwrap();
     assert_eq!(read.vault.paired_ik, old.vault.ik.to_bytes());
     assert!(read.vault.chain.is_empty() && read.vault.seen_links.is_empty() && read.vault.conflict.is_none());
     // Version 1 with any of them: refused.
-    let v1_with = old.to_json().replacen(r#""v":2"#, r#""v":1"#, 1);
+    let v1_with = old.to_json().replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     assert_eq!(DeviceState::from_json(v1_with.as_bytes()).unwrap_err(), StoreError::Corrupt);
     // A version this build doesn't know.
-    let v3 = json.replacen(r#""v":2"#, r#""v":3"#, 1);
-    assert_eq!(DeviceState::from_json(v3.as_bytes()).unwrap_err(), StoreError::Corrupt);
+    let v4 = json.replacen(r#""v":3"#, r#""v":4"#, 1);
+    assert_eq!(DeviceState::from_json(v4.as_bytes()).unwrap_err(), StoreError::Corrupt);
 
     // Version 2 without paired_ik: never read as paired.
     let k1b64 = b64(&k1.verifying_key().to_bytes());
