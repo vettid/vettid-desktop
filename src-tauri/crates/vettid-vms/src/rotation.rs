@@ -393,6 +393,19 @@ impl VaultKeys {
     ///    nothing. Otherwise the new ones start at `ik` and reach no key
     ///    the vault held.
     pub fn follow(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
+        self.judge(seen, links, true)
+    }
+
+    /// Rule C over `links` (step 1 and 2 of [`VaultKeys::follow`]) without
+    /// following any: a conflict or a fault refuses as there, otherwise
+    /// `Ok(None)`; and the seen list to store if these keys stay as they
+    /// are, the valid links not followed kept as seen. For links the caller
+    /// refuses after all (a rekey refused for another reason, §6.5).
+    pub fn observe(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
+        self.judge(seen, links, false)
+    }
+
+    fn judge(&self, seen: &[Rotation], links: &[Rotation], follow: bool) -> Followed {
         let stored: Vec<&Rotation> = seen.iter().filter(|s| s.verify().is_ok()).collect();
         let kept = self.prune(&stored);
         if links.is_empty() || links.len() > MAX_ROTATIONS {
@@ -436,6 +449,9 @@ impl VaultKeys {
         // 2. A fault.
         if let Some(e) = fault {
             return refused(e);
+        }
+        if !follow {
+            return Followed { outcome: Ok(None), seen: self.prune(&candidates) };
         }
         // 3. Following.
         let mut keys = vec![&links[0].old_ik];
