@@ -1532,6 +1532,77 @@ async fn message_plaintext_never_reaches_the_store() {
     assert_eq!(s.outbox_len(), 0);
 }
 
+const START_SDP: &str = "v=0 o=- start-sdp-61";
+const ANSWER_SDP: &str = "v=0 o=- answer-sdp-62";
+const UPDATE_SDP: &str = "v=0 o=- update-sdp-63";
+
+/// A call's SDP never reaches the store: `call.start` goes only as a
+/// request from memory, `call.answer` only by `send_once`, and neither is
+/// in any state saved.
+#[tokio::test]
+async fn a_calls_sdp_never_reaches_the_store() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut rec = Recording { inner: &mut store, saves: Vec::new() };
+    for kind in ["call.start", "call.update", "call.answer"] {
+        assert!(!outbox_allowed(kind) && memory_only(kind), "{kind}");
+        assert_eq!(s.send(&mut rec, kind, "{}", false).await.unwrap_err(), SessionError::NotQueueable, "{kind}");
+    }
+    assert_eq!(s.send(&mut rec, "call.answer", "{}", true).await.unwrap_err(), SessionError::NotQueueable, "an event");
+    assert_eq!(s.send_once(&mut rec, "call.start", "{}", None).await.unwrap_err(), SessionError::BadExp, "a request");
+    assert_eq!(s.send_once(&mut rec, "call.answer", "{}", Some(Utc::now() - TimeDelta::seconds(1))).await.unwrap_err(), SessionError::BadExp, "past");
+    let start = format!(r#"{{"call_id":"c-1","sdp":"{START_SDP}"}}"#);
+    let answer = async {
+        let req = vault_receive(&mut vault).await;
+        assert_eq!(req.kind, "call.start");
+        assert!(req.body.contains(START_SDP), "the vault gets the SDP");
+        let mut resp = event("call.start", r#"{"call_id":"c-1"}"#);
+        resp.response = Some(Response { re: req.id.clone(), status: Status::Ok });
+        vault_deposit(&mut vault, resp, None).await;
+        req.id
+    };
+    let (got, id) = tokio::join!(s.request(&mut rec, "call.start", &start, TimeDelta::seconds(30)), answer);
+    assert_eq!(got.unwrap().response.unwrap().re, id);
+    let update = format!(r#"{{"call_id":"c-1","seq":1,"sdp":"{UPDATE_SDP}"}}"#);
+    let answer = async {
+        let req = vault_receive(&mut vault).await;
+        assert!(req.kind == "call.update" && req.body.contains(UPDATE_SDP));
+        let mut resp = event("call.update", "{}");
+        resp.response = Some(Response { re: req.id.clone(), status: Status::Ok });
+        vault_deposit(&mut vault, resp, None).await;
+    };
+    let (got, ()) = tokio::join!(s.request(&mut rec, "call.update", &update, TimeDelta::seconds(30)), answer);
+    got.unwrap();
+    // call.answer with no exp, and with one in the future.
+    for exp in [None, Some(Utc::now() + TimeDelta::minutes(1))] {
+        s.send_once(&mut rec, "call.answer", &format!(r#"{{"call_id":"c-2","sdp":"{ANSWER_SDP}"}}"#), exp).await.unwrap();
+        let got = vault_receive(&mut vault).await;
+        assert!(got.kind == "call.answer" && got.body.contains(ANSWER_SDP), "{exp:?}");
+        assert_eq!(got.exp.map(|e| e.timestamp_millis()), exp.map(|e| e.timestamp_millis()), "{exp:?}");
+    }
+    assert!(!rec.saves.is_empty());
+    for (i, bytes) in rec.saves.iter().enumerate() {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(START_SDP) && !text.contains(ANSWER_SDP) && !text.contains(UPDATE_SDP), "save {i}");
+        let state = crate::store::DeviceState::from_json(bytes).unwrap();
+        assert!(state.outbox.iter().all(|o| !memory_only(&o.kind)), "save {i}");
+    }
+    assert_eq!(s.outbox_len(), 0);
+}
+
+/// A response to a memory-only type (here `reply_unsupported` to a
+/// `call.answer` sent as a request) goes as usual: it carries no SDP.
+#[tokio::test]
+async fn a_reply_to_a_memory_only_type_goes() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let to = event("call.answer", "{}");
+    s.reply_unsupported(&mut store, &to).await.unwrap();
+    let got = vault_receive(&mut vault).await;
+    assert_eq!(got.kind, "call.answer");
+    assert!(matches!(got.response, Some(Response { ref re, status: Status::Error { ref code, .. } }) if *re == to.id && code == "unsupported_type"), "{got:?}");
+}
+
 /// A send the relay certainly didn't take leaves nothing: not stored, not
 /// the last request (nothing to retry under its id), and the vault never
 /// sees it.
