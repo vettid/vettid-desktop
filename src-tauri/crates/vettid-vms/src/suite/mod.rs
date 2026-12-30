@@ -57,6 +57,7 @@ pub const LABEL_SIG_FIN: &str = "vettid/vms/2/sig-fin";
 pub const LABEL_SAS: &str = "vettid/vms/2/sas";
 pub const LABEL_SAS_COMMIT: &str = "vettid/vms/2/sas-commit";
 pub const LABEL_BUNDLE: &str = "vettid/vms/2/bundle";
+pub const LABEL_ROTATE: &str = "vettid/vms/2/rotate";
 
 /// Why a primitive refused. No variant carries key or message material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub(crate) mod vectors {
             "rekey" => include_str!("../../tests/vectors/rekey.json"),
             "pair-code" => include_str!("../../tests/vectors/pair-code.json"),
             "calls" => include_str!("../../tests/vectors/calls.json"),
+            "identity_rotate" => include_str!("../../tests/vectors/identity_rotate.json"),
             _ => panic!("no vector file {name}"),
         };
         serde_json::from_str(text).expect("vector JSON")
@@ -206,6 +208,7 @@ mod vendored {
             ("rekey.json", include_bytes!("../../tests/vectors/rekey.json").as_slice()),
             ("pair-code.json", include_bytes!("../../tests/vectors/pair-code.json").as_slice()),
             ("calls.json", include_bytes!("../../tests/vectors/calls.json").as_slice()),
+            ("identity_rotate.json", include_bytes!("../../tests/vectors/identity_rotate.json").as_slice()),
         ] {
             assert!(!text.contains(&b'\r'), "{name}: LF line endings, as in the vault");
             let hash = hex::encode(Sha256::digest(text));

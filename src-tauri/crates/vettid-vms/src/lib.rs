@@ -6,8 +6,9 @@
 //! padding and the inner plaintext, read with [`strict_json`].
 //! [`handshake`] is the session handshake's initiator side (§6.1–§6.3).
 //! [`invite`] reads invitations and pairing codes (§6.4). [`call`] is the
-//! wire crypto of call signalling, form 2 (§10.10). The device engine
-//! follows in its own module.
+//! wire crypto of call signalling, form 2 (§10.10). [`rotation`] follows
+//! the vault's identity rotations (§3.4). The device engine follows in
+//! its own module.
 //!
 //! Nothing here logs. Secret types print nothing in `Debug` and are wiped
 //! when dropped.
@@ -25,5 +26,6 @@ pub mod envelope;
 pub mod handshake;
 pub mod invite;
 pub mod paircode;
+pub mod rotation;
 pub mod strict_json;
 pub mod suite;
