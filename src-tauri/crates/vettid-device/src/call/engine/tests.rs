@@ -205,7 +205,7 @@ fn end(call_id: &str, reason: &str, ts: DateTime<Utc>) -> Inner {
 /// A places the call and the vault takes it; returns the start body and
 /// the request id.
 fn placed(w: &World, a: &mut CallEngine) -> (String, String) {
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 6 * 3600), t0() + secs(1)), t0() + secs(1));
@@ -266,9 +266,9 @@ fn a_call_set_up_end_to_end() {
 fn call_start_is_sent_again_at_10_and_20_s_and_given_up_at_30() {
     let w = World::new();
     let mut a = w.a();
-    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
-    // Nothing is timed before the driver reports it sent.
-    assert!(a.tick(t0() + secs(60)).is_empty());
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
+    // Nothing is sent again before the driver reports it sent.
+    assert!(a.tick(t0() + secs(5)).is_empty());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     assert!(a.tick(t0() + secs(9)).is_empty());
@@ -290,14 +290,14 @@ fn a_refused_call_start_ends_with_the_code_and_is_not_sent_again() {
     let w = World::new();
     for code in ["bad_request", "busy", "calls_off"] {
         let mut a = w.a();
-        let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+        let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
         let id = new_ulid(t0()).unwrap();
         a.started(CALL, &id, t0());
         let out = a.on_message(&reply(&id, Status::Error { code: code.into(), message: None }, "{}", t0() + secs(1)), t0() + secs(1));
         assert!(matches!(&out[..], [Action::Ended { cause: Cause::Refused(c), .. }] if c == code), "{out:?}");
         assert!(a.tick(t0() + secs(10)).is_empty() && a.tick(t0() + secs(30)).is_empty());
         // The call_id is spent.
-        assert_eq!(a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).err(), Some(CallError::Invalid));
+        assert_eq!(a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).err(), Some(CallError::Invalid));
     }
 }
 
@@ -316,7 +316,7 @@ fn a_start_answer_that_does_not_check_out_ends_the_call() {
     ];
     for (i, body) in cases.iter().enumerate() {
         let mut a = w.a();
-        let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+        let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
         let id = new_ulid(t0()).unwrap();
         a.started(CALL, &id, t0());
         let out = a.on_message(&reply(&id, Status::Ok, body, t0() + secs(1)), t0() + secs(1));
@@ -325,7 +325,7 @@ fn a_start_answer_that_does_not_check_out_ends_the_call() {
     }
     // A withheld copy is used, and says so.
     let mut a = w.a();
-    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let body = start_answer_body(&w.a_vault, CALL, exp).replacen('{', r#"{"withheld":true,"#, 1);
@@ -336,7 +336,7 @@ fn a_start_answer_that_does_not_check_out_ends_the_call() {
 fn messages_before_the_start_answer_are_kept_and_used_once_it_comes() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let (answer, _) = rung_and_answered(&w, &mut b, &start);
@@ -351,22 +351,27 @@ fn messages_before_the_start_answer_are_kept_and_used_once_it_comes() {
 fn an_end_before_the_start_answer_ends_the_call_and_nothing_after_it_is_used() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let (answer, _) = rung_and_answered(&w, &mut b, &start);
-    assert!(a.on_message(&end(CALL, "decline", t0() + secs(6)), t0() + secs(6)).is_empty());
+    let out = a.on_message(&end(CALL, "decline", t0() + secs(6)), t0() + secs(6));
+    // Ended at once, with nothing sent and no retransmission after it.
+    assert!(matches!(&out[..], [Action::Ended { cause: Cause::Peer(Reason::Decline), .. }]), "{out:?}");
+    assert_eq!((a.outgoing(), a.active()), (None, None));
+    assert!(a.tick(t0() + secs(10)).is_empty() && a.tick(t0() + secs(30)).is_empty());
     assert!(a.on_message(&answer_from(&w, &answer, t0() + secs(7)), t0() + secs(7)).is_empty());
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(8)), t0() + secs(8));
-    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Ended { cause: Cause::Peer(Reason::Decline), .. }]), "{out:?}");
-    assert_eq!((a.outgoing(), a.active()), (None, None));
+    assert!(out.is_empty(), "{out:?}");
+    // The call_id is spent.
+    assert_eq!(a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).err(), Some(CallError::Invalid));
 }
 
 #[test]
 fn messages_before_the_start_answer_are_kept_30_s_only() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let (answer, _) = rung_and_answered(&w, &mut b, &start);
@@ -416,7 +421,7 @@ fn an_answer_that_does_not_check_out_ends_the_call_not_encrypted() {
 fn an_offer_rings_only_when_everything_checks_out() {
     let w = World::new();
     let mut a = w.a();
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let good = offer_from(&w, &start, t0(), t0() + secs(45));
     let alter = |body: String| inner(TYPE_OFFER, &body, t0());
     let g = good.body.as_str();
@@ -427,13 +432,13 @@ fn an_offer_rings_only_when_everything_checks_out() {
         ("another connection_id", alter(with(g, "connection_id", "\"other\""))),
         ("form 1 (no suites)", alter(without(g, "suites"))),
         ("suites changed", alter(with(g, "suites", "[2,1]"))),
-        ("no suite in common", alter(with(g, "suites", "[7]"))),
+        ("suites replaced (signed)", alter(with(g, "suites", "[7]"))),
         ("vault_sig2", alter(with(g, "vault_sig2", &format!("\"{}\"", b64(&[0u8; 64]))))),
         ("ice by the caller's vault", alter(with(&with(g, "ice_config", &format!("\"{bad_ice}\"")), "ice_sig", &format!("\"{bad_sig}\"")))),
         ("no ice_sig", alter(without(g, "ice_sig"))),
         ("exp passed", alter(with(g, "exp", &format!("\"{}\"", format_ts(t0()))))),
         ("not a ulid", alter(with(g, "call_id", "\"call-1\""))),
-        ("video claimed", alter(with(g, "media", "\"video\""))),
+        ("media changed (signed)", alter(with(g, "media", "\"video\""))),
     ];
     for (name, m) in cases {
         let mut b = w.b();
@@ -474,7 +479,7 @@ fn an_offer_with_no_suite_in_common_does_not_ring() {
 fn ringing_is_capped_and_ends_at_exp() {
     let w = World::new();
     let mut a = w.a();
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let mut b = w.b();
     let out = b.on_offer(&offer_from(&w, &start, t0(), t0() + secs(600)), &w.peer_at_b(), t0());
     assert!(matches!(&out[..], [Action::Ring { until, .. }] if *until == t0() + MAX_RING), "{out:?}");
@@ -492,7 +497,7 @@ fn ringing_is_capped_and_ends_at_exp() {
 fn an_offer_repeated_or_already_ended_does_not_ring() {
     let w = World::new();
     let mut a = w.a();
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let offer = offer_from(&w, &start, t0(), t0() + secs(45));
     let mut b = w.b();
     assert_eq!(b.on_offer(&offer, &w.peer_at_b(), t0()).len(), 1);
@@ -507,7 +512,7 @@ fn an_offer_repeated_or_already_ended_does_not_ring() {
 fn ringing_ends_with_the_callers_end_or_a_decline() {
     let w = World::new();
     let mut a = w.a();
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let offer = offer_from(&w, &start, t0(), t0() + secs(45));
     let mut b = w.b();
     let _ = b.on_offer(&offer, &w.peer_at_b(), t0());
@@ -533,23 +538,23 @@ fn one_call_at_a_time() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
     let (start, _) = placed(&w, &mut a);
-    assert_eq!(a.place(&w.a_device, &w.peer_at_a(), "01JB2Z6V9K3M4N5P6Q7R8S9T52", Media::Audio, SDP_A).err(), Some(CallError::Busy));
+    assert_eq!(a.place(&w.a_device, &w.peer_at_a(), "01JB2Z6V9K3M4N5P6Q7R8S9T52", Media::Audio, SDP_A, t0()).err(), Some(CallError::Busy));
     // While placing, A doesn't answer another call: it rings, but the
     // answer sends nothing.
     let other = SigningKey::from_bytes(&[0x71; 32]);
     let w2 = World { a_device: other, a_vault: SigningKey::from_bytes(&[0x64; 32]), b_device: SigningKey::from_bytes(&[0x72; 32]), b_vault: SigningKey::from_bytes(&[0x63; 32]) };
     let mut c = w2.a();
-    let c_start = start_body_any(&c.place(&w2.a_device, &w2.peer_at_a(), CALL2, Media::Audio, SDP_A).unwrap());
+    let c_start = start_body_any(&c.place(&w2.a_device, &w2.peer_at_a(), CALL2, Media::Audio, SDP_A, t0()).unwrap());
     assert_eq!(a.on_offer(&offer_from(&w2, &c_start, t0(), t0() + secs(45)), &w2.peer_at_b(), t0()).len(), 1);
     assert!(a.answer(&w.a_device, CALL2, SDP_A, t0()).is_empty());
     assert_eq!(a.ringing().count(), 1);
     let (_answer, _) = rung_and_answered(&w, &mut b, &start);
-    assert_eq!(b.place(&w.b_device, &w.peer_at_b(), "01JB2Z6V9K3M4N5P6Q7R8S9T52", Media::Audio, SDP_B).err(), Some(CallError::Busy));
+    assert_eq!(b.place(&w.b_device, &w.peer_at_b(), "01JB2Z6V9K3M4N5P6Q7R8S9T52", Media::Audio, SDP_B, t0()).err(), Some(CallError::Busy));
     // Bad arguments send nothing.
     let mut c = w.a();
-    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), "not-a-ulid", Media::Audio, SDP_A).err(), Some(CallError::Invalid));
-    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, "").err(), Some(CallError::Invalid));
-    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, &"x".repeat(MAX_SDP + 1)).err(), Some(CallError::Invalid));
+    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), "not-a-ulid", Media::Audio, SDP_A, t0()).err(), Some(CallError::Invalid));
+    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, "", t0()).err(), Some(CallError::Invalid));
+    assert_eq!(c.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, &"x".repeat(MAX_SDP + 1), t0()).err(), Some(CallError::Invalid));
     assert_eq!(c.outgoing(), None);
 }
 
@@ -577,7 +582,7 @@ fn a_call_that_is_set_up_ends_by_either_side() {
 fn a_response_to_another_request_is_not_the_start_answer() {
     let w = World::new();
     let mut a = w.a();
-    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
     a.started(CALL, &new_ulid(t0()).unwrap(), t0());
     let other = reply(&new_ulid(t0()).unwrap(), Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0());
     assert!(a.on_message(&other, t0()).is_empty());
@@ -588,7 +593,7 @@ fn a_response_to_another_request_is_not_the_start_answer() {
 fn nothing_secret_is_printed() {
     let w = World::new();
     let (mut a, mut b) = (w.a(), w.b());
-    let out = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+    let out = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
     let printed = format!("{out:?} {a:?}");
     assert!(!printed.contains("caller") && !printed.contains("ek"), "{printed}");
     let start = start_body(&out);
@@ -605,7 +610,7 @@ fn nothing_secret_is_printed() {
 fn a_start_answer_after_30_s_is_not_used_even_before_the_tick() {
     let w = World::new();
     let mut a = w.a();
-    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let late = reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(30));
@@ -619,7 +624,7 @@ fn a_start_answer_after_30_s_is_not_used_even_before_the_tick() {
 fn an_answer_needs_a_ringing_call_and_an_sdp() {
     let w = World::new();
     let mut a = w.a();
-    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
     let mut b = w.b();
     let _ = b.on_offer(&offer_from(&w, &start, t0(), t0() + secs(45)), &w.peer_at_b(), t0());
     assert!(b.answer(&w.b_device, CALL, "", t0()).is_empty());
@@ -638,7 +643,7 @@ fn at_most_4_calls_ring_at_once() {
     for n in 0..=MAX_RINGING {
         let id = format!("01JB2Z6V9K3M4N5P6Q7R8S9T{:02}", 60 + n);
         let mut a = w.a();
-        let start = start_body_any(&a.place(&w.a_device, &w.peer_at_a(), &id, Media::Audio, SDP_A).unwrap());
+        let start = start_body_any(&a.place(&w.a_device, &w.peer_at_a(), &id, Media::Audio, SDP_A, t0()).unwrap());
         let out = b.on_offer(&offer_from(&w, &start, t0(), t0() + secs(45)), &w.peer_at_b(), t0());
         assert_eq!(out.len(), usize::from(n < MAX_RINGING), "{n}");
     }
@@ -649,7 +654,7 @@ fn at_most_4_calls_ring_at_once() {
 fn at_most_32_messages_are_kept_before_the_start_answer() {
     let w = World::new();
     let mut a = w.a();
-    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A).unwrap();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, t0());
     let ice_msg = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}"}}"#), t0());
@@ -663,4 +668,137 @@ fn at_most_32_messages_are_kept_before_the_start_answer() {
     assert!(!out.iter().any(|x| matches!(x, Action::PeerRinging { .. })));
     // After the answer, call.ringing is passed on.
     assert!(matches!(&a.on_message(&ring, t0() + secs(2))[..], [Action::PeerRinging { .. }]));
+}
+
+#[test]
+fn an_end_while_placing_is_not_lost_behind_the_cap() {
+    let w = World::new();
+    let (mut a, mut b) = (w.a(), w.b());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let id = new_ulid(t0()).unwrap();
+    a.started(CALL, &id, t0());
+    let (answer, _) = rung_and_answered(&w, &mut b, &start);
+    let ice_msg = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}"}}"#), t0());
+    for _ in 0..EARLY_CAP {
+        assert!(a.on_message(&ice_msg, t0()).is_empty());
+    }
+    // The answer and the end still count, the cap full.
+    assert!(a.on_message(&answer_from(&w, &answer, t0() + secs(6)), t0() + secs(6)).is_empty());
+    let out = a.on_message(&end(CALL, "hangup", t0() + secs(7)), t0() + secs(7));
+    assert!(matches!(&out[..], [Action::Ended { cause: Cause::Peer(Reason::Hangup), .. }]), "{out:?}");
+}
+
+#[test]
+fn the_answer_is_kept_outside_the_cap() {
+    let w = World::new();
+    let (mut a, mut b) = (w.a(), w.b());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let id = new_ulid(t0()).unwrap();
+    a.started(CALL, &id, t0());
+    let (answer, _) = rung_and_answered(&w, &mut b, &start);
+    let ice_msg = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}"}}"#), t0());
+    for _ in 0..EARLY_CAP + 3 {
+        let _ = a.on_message(&ice_msg, t0());
+    }
+    let _ = a.on_message(&answer_from(&w, &answer, t0() + secs(6)), t0() + secs(6));
+    let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(7)), t0() + secs(7));
+    assert!(matches!(out.last(), Some(Action::Connected { .. })), "{out:?}");
+}
+
+#[test]
+fn a_placed_call_ends_at_the_start_answers_exp() {
+    let w = World::new();
+    let mut a = w.a();
+    // Placed at t0 + 1 s; the answer's exp is t0 + 45 s, its ts t0 + 1 s.
+    let _ = placed(&w, &mut a);
+    assert!(a.tick(t0() + secs(44)).is_empty());
+    let out = a.tick(t0() + secs(45));
+    let (sent, cause) = ended_with(&out).unwrap();
+    assert_eq!((reason_of(sent).as_deref(), cause), (Some("timeout"), &Cause::Local(Reason::Timeout)));
+    assert_eq!(a.outgoing(), None);
+    // A start answer without exp, or one already passed, doesn't place it.
+    for body in [without(&start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), "exp"), with(&start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), "exp", &format!("\"{}\"", format_ts(t0())))] {
+        let mut a = w.a();
+        let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
+        let id = new_ulid(t0()).unwrap();
+        a.started(CALL, &id, t0());
+        let out = a.on_message(&reply(&id, Status::Ok, &body, t0() + secs(1)), t0() + secs(1));
+        assert!(matches!(ended_with(&out), Some((_, Cause::BadStartAnswer))), "{out:?}");
+    }
+}
+
+#[test]
+fn a_call_start_never_reported_sent_is_given_up_too() {
+    let w = World::new();
+    let mut a = w.a();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
+    assert!(a.tick(t0() + secs(10)).is_empty(), "no id to send again under");
+    let out = a.tick(t0() + secs(30));
+    assert!(matches!(ended_with(&out), Some((_, Cause::NotPlaced))), "{out:?}");
+    assert!(a.place(&w.a_device, &w.peer_at_a(), CALL2, Media::Audio, SDP_A, t0() + secs(31)).is_ok());
+}
+
+#[test]
+fn a_late_tick_sends_one_retransmission() {
+    let w = World::new();
+    let mut a = w.a();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
+    a.started(CALL, &new_ulid(t0()).unwrap(), t0());
+    assert_eq!(a.tick(t0() + secs(25)).len(), 1);
+    assert!(a.tick(t0() + secs(26)).is_empty());
+}
+
+#[test]
+fn an_offer_for_the_call_in_progress_does_not_ring() {
+    let w = World::new();
+    let (mut a, mut b) = (w.a(), w.b());
+    let (start, _) = placed(&w, &mut a);
+    let _ = rung_and_answered(&w, &mut b, &start);
+    assert!(b.on_offer(&offer_from(&w, &start, t0() + secs(6), t0() + secs(46)), &w.peer_at_b(), t0() + secs(6)).is_empty());
+    assert_eq!(b.ringing().count(), 0);
+}
+
+#[test]
+fn the_callers_candidates_while_ringing_come_after_the_answer() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let mut b = w.b();
+    let _ = b.on_offer(&offer_from(&w, &start, t0(), t0() + secs(45)), &w.peer_at_b(), t0());
+    let ice_msg = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}","n":1}}"#), t0());
+    for _ in 0..EARLY_CAP + 2 {
+        assert!(b.on_message(&ice_msg, t0()).is_empty());
+    }
+    let out = b.answer(&w.b_device, CALL, SDP_B, t0() + secs(2));
+    assert!(matches!(&out[..3], [Action::StopRinging { .. }, Action::Send { kind: TYPE_ANSWER, .. }, Action::Connected { .. }]), "{out:?}");
+    assert_eq!(out[3..].iter().filter(|x| matches!(x, Action::Candidates { .. })).count(), EARLY_CAP);
+    assert_eq!(out.len(), 3 + EARLY_CAP);
+}
+
+#[test]
+fn a_refusal_code_prints_filtered() {
+    let w = World::new();
+    let mut a = w.a();
+    let _ = a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap();
+    let id = new_ulid(t0()).unwrap();
+    a.started(CALL, &id, t0());
+    let out = a.on_message(&reply(&id, Status::Error { code: "bad\u{1b}[2J".into(), message: None }, "{}", t0()), t0());
+    let [Action::Ended { cause: Cause::Refused(code), .. }] = &out[..] else { panic!("{out:?}") };
+    assert!(code.starts_with("bad") && !code.chars().any(char::is_control), "{out:?}");
+}
+
+#[test]
+fn the_first_answer_before_the_start_answer_is_the_one_used() {
+    let w = World::new();
+    let (mut a, mut b) = (w.a(), w.b());
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let id = new_ulid(t0()).unwrap();
+    a.started(CALL, &id, t0());
+    let (answer, _) = rung_and_answered(&w, &mut b, &start);
+    let genuine = answer_from(&w, &answer, t0() + secs(6));
+    let forged = inner(TYPE_ANSWER, &with(&genuine.body, "confirm", &format!("\"{}\"", b64(&[0u8; 32]))), t0() + secs(6));
+    let _ = a.on_message(&genuine, t0() + secs(6));
+    let _ = a.on_message(&forged, t0() + secs(6));
+    let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(7)), t0() + secs(7));
+    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Connected { .. }]), "{out:?}");
 }

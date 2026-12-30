@@ -13,18 +13,23 @@
 //!
 //! - **Placing.** `call.start` goes as a request, from memory only (its
 //!   SDP is never stored); with no answer it is sent again under the same
-//!   `id` 10 s and 20 s after the first, and 30 s after the first the call
-//!   ends with `call.end{hangup}` (could not be placed). The answer's ICE
+//!   `id` 10 s and 20 s after the first (once however late the tick), and
+//!   30 s after the first (or after [`CallEngine::place`], if the driver
+//!   never reports it sent) the call ends with `call.end{hangup}` (could
+//!   not be placed). Once placed, it rings at the peer until the start
+//!   answer's `exp` (minus its `ts`, at most 90 s), then ends with
+//!   `call.end{timeout}`, the caller's side of the ring timer. The answer's ICE
 //!   configuration must verify under this device's vault `ik`, for this
 //!   call, before its `exp`; otherwise the call ends `hangup`, as for an
 //!   answer that does not verify. A vault's refusal ends it with the
 //!   vault's code and nothing more: in particular `bad_request` (which
 //!   after a rotation of the vault's key it would be) does not place it
 //!   again.
-//! - **The 30 s buffer.** A `call.answer`, `call.ice` or `call.end` for the
-//!   call that arrives before the `call.start` answer is kept, at most
-//!   30 s, and used once that answer has come; a `call.end` among them
-//!   ends the call, and nothing after it is used.
+//! - **Before the start answer.** A `call.end` for the call ends it at
+//!   once (nothing is sent, and a later answer to the `call.start` matches
+//!   nothing). The first `call.answer`, and the `call.ice` and
+//!   `call.ringing` (at most 32), are kept, at most 30 s, and used once
+//!   that answer has come, the `call.answer` last.
 //! - **The answer.** [`vettid_vms::call::PendingCall::accept`]: any failure
 //!   ends the call `not_encrypted`. The caller gets its key and the peer's
 //!   SDP only from [`Action::Connected`], after `confirm` has verified.
@@ -32,8 +37,9 @@
 //!   verify, a suite is in common (chosen before it rings), and its ICE
 //!   configuration verifies; otherwise nothing is sent. It rings for the
 //!   offer's `exp` minus its `ts` (both the vault's clock), at most 90 s.
-//!   An offer for a call that ended here, or that rings already, is
-//!   ignored.
+//!   An offer for a call that ended here, rings already, or is in
+//!   progress here, is ignored. The caller's `call.ice` while it rings is
+//!   kept (at most 32), unused, and passed on after the answer.
 //! - **Answering.** The callee's key ([`vettid_vms::call::AnswerKey`]) and
 //!   the caller's SDP come with [`Action::Connected`]; if the answer can't
 //!   be made, the device sends `call.end{not_encrypted}` instead.
@@ -200,8 +206,9 @@ impl std::fmt::Debug for Action {
 enum OutState {
     /// `call.start` sent (or about to be), unanswered.
     Starting,
-    /// The vault placed it; waiting for the answer.
-    Ringing,
+    /// The vault placed it; waiting for the answer until `until` (the
+    /// start answer's `exp`, by the vault's clock).
+    Ringing { until: DateTime<Utc> },
 }
 
 struct Outgoing {
@@ -209,10 +216,16 @@ struct Outgoing {
     pending: PendingCall,
     state: OutState,
     body: Zeroizing<String>,
+    /// When [`CallEngine::place`] made it: the 30 s run from here until
+    /// the driver reports the request sent.
+    placed_at: DateTime<Utc>,
     /// The request's inner id and when it was first sent.
     request: Option<(String, DateTime<Utc>)>,
     retries: usize,
-    /// Messages for the call that came before the `call.start` answer.
+    /// The first `call.answer` that came before the `call.start` answer.
+    early_answer: Option<(DateTime<Utc>, Inner)>,
+    /// The `call.ice` and `call.ringing` that came before it (at most
+    /// [`EARLY_CAP`]).
     early: Vec<(DateTime<Utc>, Inner)>,
 }
 
@@ -223,6 +236,9 @@ struct Incoming {
     ice: wire::IceConfig,
     peer_sdp: Zeroizing<String>,
     peer_device_ik: [u8; IK_SIZE],
+    /// The caller's `call.ice` while it rings, unused until the member
+    /// answers (at most [`EARLY_CAP`]).
+    candidates: Vec<Inner>,
 }
 
 /// The calls of one device: at most one placed or set up here
@@ -313,7 +329,7 @@ impl CallEngine {
     /// Place a call to `peer` (an active connection, read just now), with a
     /// fresh `call_id` (a ULID) and this device's `sdp`. One call at a
     /// time: [`CallError::Busy`] while one is placed or answered here.
-    pub fn place(&mut self, device: &SigningKey, peer: &CallPeer, call_id: &str, media: Media, sdp: &str) -> Result<Vec<Action>, CallError> {
+    pub fn place(&mut self, device: &SigningKey, peer: &CallPeer, call_id: &str, media: Media, sdp: &str, now: DateTime<Utc>) -> Result<Vec<Action>, CallError> {
         if self.busy() {
             return Err(CallError::Busy);
         }
@@ -335,7 +351,17 @@ impl CallEngine {
                 .bool("keepalive", true)
                 .finish(),
         );
-        self.outgoing = Some(Outgoing { call_id: call_id.to_owned(), pending, state: OutState::Starting, body: body.clone(), request: None, retries: 0, early: Vec::new() });
+        self.outgoing = Some(Outgoing {
+            call_id: call_id.to_owned(),
+            pending,
+            state: OutState::Starting,
+            body: body.clone(),
+            placed_at: now,
+            request: None,
+            retries: 0,
+            early_answer: None,
+            early: Vec::new(),
+        });
         Ok(vec![Action::Start { call_id: call_id.to_owned(), body }])
     }
 
@@ -355,7 +381,7 @@ impl CallEngine {
             Some(Status::Error { code, .. }) => {
                 self.outgoing = None;
                 self.remember_ended(&call_id);
-                return vec![Action::Ended { call_id, cause: Cause::Refused(code.clone()) }];
+                return vec![Action::Ended { call_id, cause: Cause::Refused(super::printable(code)) }];
             }
             None => return Vec::new(),
         }
@@ -371,16 +397,24 @@ impl CallEngine {
                 Some(_) => b.bool("withheld").ok()?,
             };
             let ice = wire::verify_ice(&self.own_vault_ik, &config, &sig, &call_id, u64::try_from(now.timestamp()).ok()?).ok()?;
-            Some((ice, withheld))
+            // It rings at the peer until `exp`, by the vault's clock.
+            let exp = vettid_vms::envelope::parse_ts(&b.string("exp").ok()?)?;
+            let ring = (exp - answer.ts).min(MAX_RING);
+            if ring <= TimeDelta::zero() {
+                return None;
+            }
+            Some((ice, withheld, now + ring))
         })();
-        let Some((ice, withheld)) = checked else {
+        let Some((ice, withheld, until)) = checked else {
             self.outgoing = None;
             self.remember_ended(&call_id);
             return vec![send_end(&call_id, Reason::Hangup), Action::Ended { call_id, cause: Cause::BadStartAnswer }];
         };
         let o = self.outgoing.as_mut().expect("checked above");
-        o.state = OutState::Ringing;
-        let early = std::mem::take(&mut o.early);
+        o.state = OutState::Ringing { until };
+        let mut early = std::mem::take(&mut o.early);
+        // The answer last, after the candidates that came with it.
+        early.extend(o.early_answer.take());
         let mut out = vec![Action::Placed { call_id: call_id.clone(), ice, withheld }];
         for (at, m) in early {
             if now - at > EARLY_KEEP {
@@ -397,10 +431,23 @@ impl CallEngine {
         let Some(o) = self.outgoing.as_mut() else { return Vec::new() };
         let call_id = o.call_id.clone();
         if let OutState::Starting = o.state {
-            if o.early.len() < EARLY_CAP {
-                o.early.push((now, m.clone()));
+            match m.kind.as_str() {
+                // An end ends the pending call at once; nothing is sent,
+                // and a later answer to the call.start matches nothing.
+                TYPE_END => {}
+                TYPE_ANSWER => {
+                    if o.early_answer.is_none() {
+                        o.early_answer = Some((now, m.clone()));
+                    }
+                    return Vec::new();
+                }
+                _ => {
+                    if o.early.len() < EARLY_CAP {
+                        o.early.push((now, m.clone()));
+                    }
+                    return Vec::new();
+                }
             }
-            return Vec::new();
         }
         match m.kind.as_str() {
             TYPE_END => {
@@ -468,11 +515,11 @@ impl CallEngine {
     /// [`CallEngine::on_offer`].
     pub fn on_message(&mut self, m: &Inner, now: DateTime<Utc>) -> Vec<Action> {
         if let (Some(r), Some(o)) = (&m.response, &self.outgoing) {
-            if let (Some((id, first)), OutState::Starting) = (&o.request, &o.state) {
+            if let (Some((id, _)), OutState::Starting) = (&o.request, &o.state) {
                 if *id == r.re {
                     // Past its 30 s the call is given up, whether or not
                     // the tick came first: a later answer matches nothing.
-                    if now - *first >= START_GIVE_UP {
+                    if now - o.request.as_ref().map_or(o.placed_at, |r| r.1) >= START_GIVE_UP {
                         return self.tick(now);
                     }
                     return self.start_answer(m, now);
@@ -512,7 +559,15 @@ impl CallEngine {
                 self.remember_ended(&call_id);
                 vec![Action::StopRinging { call_id: call_id.clone() }, Action::Ended { call_id, cause: Cause::Peer(Self::end_reason(m)) }]
             }
-            // The callee uses nothing of the caller's before it answers.
+            // Kept, unused, until the member answers: the callee uses
+            // nothing of the caller's before that.
+            TYPE_ICE => {
+                let c = &mut self.incoming[i];
+                if c.candidates.len() < EARLY_CAP {
+                    c.candidates.push(m.clone());
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -523,18 +578,35 @@ impl CallEngine {
         let mut out = Vec::new();
         if let Some(o) = self.outgoing.as_mut() {
             o.early.retain(|(at, _)| now - *at <= EARLY_KEEP);
-            if let (OutState::Starting, Some((id, first))) = (&o.state, &o.request) {
-                let since = now - *first;
-                if since >= START_GIVE_UP {
+            match o.state {
+                OutState::Starting => {
+                    let since = now - o.request.as_ref().map_or(o.placed_at, |r| r.1);
+                    if since >= START_GIVE_UP {
+                        let call_id = o.call_id.clone();
+                        self.outgoing = None;
+                        self.remember_ended(&call_id);
+                        out.push(send_end(&call_id, Reason::Hangup));
+                        out.push(Action::Ended { call_id, cause: Cause::NotPlaced });
+                    } else if let Some((id, _)) = &o.request {
+                        // One retransmission however late the tick: the
+                        // times already passed count as done.
+                        let due = RETRY_AT.iter().filter(|t| since >= **t).count();
+                        if due > o.retries {
+                            o.retries = due;
+                            out.push(Action::Retransmit { id: id.clone(), body: o.body.clone() });
+                        }
+                    }
+                }
+                OutState::Ringing { until } if now >= until => {
+                    // The caller's side of the ring timer (§10.10): the
+                    // vault's own `call.end{timeout}` may come later.
                     let call_id = o.call_id.clone();
                     self.outgoing = None;
                     self.remember_ended(&call_id);
-                    out.push(send_end(&call_id, Reason::Hangup));
-                    out.push(Action::Ended { call_id, cause: Cause::NotPlaced });
-                } else if o.retries < RETRY_AT.len() && since >= RETRY_AT[o.retries] {
-                    o.retries += 1;
-                    out.push(Action::Retransmit { id: id.clone(), body: o.body.clone() });
+                    out.push(send_end(&call_id, Reason::Timeout));
+                    out.push(Action::Ended { call_id, cause: Cause::Local(Reason::Timeout) });
                 }
+                OutState::Ringing { .. } => {}
             }
         }
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.incoming).into_iter().partition(|c| now >= c.until);
@@ -560,7 +632,9 @@ impl CallEngine {
         let rung = (|| {
             let b = strict_json::parse_object(m.body.as_bytes()).ok()?;
             let call_id = b.string("call_id").ok()?;
-            if !valid_ulid(&call_id) || self.is_ended(&call_id) || self.incoming.iter().any(|c| c.call_id == call_id) || self.outgoing.as_ref().is_some_and(|o| o.call_id == call_id) {
+            if !valid_ulid(&call_id) || self.is_ended(&call_id) || self.incoming.iter().any(|c| c.call_id == call_id) || self.outgoing.as_ref().is_some_and(|o| o.call_id == call_id)
+                || self.active.as_deref() == Some(call_id.as_str())
+            {
                 return None;
             }
             let connection_id = b.string("connection_id").ok()?;
@@ -590,7 +664,7 @@ impl CallEngine {
                 return None;
             }
             let peer_device_ik = *offer.peer_device_ik();
-            Some(Incoming { call_id, offer, until: now + ring, ice, peer_sdp: sdp, peer_device_ik })
+            Some(Incoming { call_id, offer, until: now + ring, ice, peer_sdp: sdp, peer_device_ik, candidates: Vec::new() })
         })();
         let Some(c) = rung else { return Vec::new() };
         let action = Action::Ring { call_id: c.call_id.clone(), media: c.offer.media(), until: c.until };
@@ -624,14 +698,16 @@ impl CallEngine {
                         .finish(),
                 );
                 self.active = Some(call_id.to_owned());
-                vec![
+                let mut actions = vec![
                     Action::StopRinging { call_id: call_id.to_owned() },
                     Action::Send { kind: TYPE_ANSWER, body },
                     Action::Connected {
                         call_id: call_id.to_owned(),
                         established: Established::Callee { key, suite: out.suite, peer_device_ik: c.peer_device_ik, peer_sdp: c.peer_sdp, ice: c.ice },
                     },
-                ]
+                ];
+                actions.extend(c.candidates.into_iter().map(|m| Action::Candidates { call_id: call_id.to_owned(), body: m.body }));
+                actions
             }
             Err(_) => {
                 self.remember_ended(call_id);
