@@ -206,6 +206,18 @@ impl State {
 }
 
 /// The fake vault, shared with its transport.
+impl<T: Transport, C: vettid_device::pairing::Clock> Link<T, C> {
+    /// A test's own `vault.status` read: on a failure, says the read's
+    /// error and the store's own (a save that failed, and why), so a
+    /// failure on a busy machine tells what it was.
+    pub(crate) async fn read_status_in_test(&mut self) {
+        let started = std::time::Instant::now();
+        if let Err(e) = self.read_status().await {
+            panic!("vault.status: {e:?} after {:?}; the store's error: {:?}", started.elapsed(), self.store.take_failure());
+        }
+    }
+}
+
 /// How long a link over the fake vault waits for an answer (the app: 30 s).
 /// A request the vault leaves unanswered on purpose (an end it ignores)
 /// waits this long; one it answers must be answered within it even on a

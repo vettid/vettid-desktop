@@ -11,7 +11,7 @@ fn any(v: &serde_json::Value) -> Result<serde_json::Value, BadShape> {
 async fn live(dir: &std::path::Path) -> (FakeVault, Link<FakeVault, SystemClock>) {
     let (vault, mut link) = FakeVault::paired(dir);
     vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
     (vault, link)
 }
@@ -82,7 +82,7 @@ async fn nothing_is_sent_without_a_live_session() {
     let (k, b) = read("connection.list");
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = FakeVault::paired(dir.path());
-    link.read_status().await.unwrap();
+    link.read_status_in_test().await;
     assert_eq!(link.op(&k, &b, any, false).await, Err(OpError::NoSession));
     assert_eq!(sent(&vault, &k), 0);
 

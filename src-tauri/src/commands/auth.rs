@@ -1744,7 +1744,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         live(&vault);
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         vault.revoke(false);
         let r = l.end().await;
         assert!(r.is_err());
@@ -1753,14 +1753,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         live(&vault);
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         let r = l.end().await;
         assert_eq!(end_notice(&r, &mut l), None, "Ended: the frontend says Session ended.");
 
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         live(&vault);
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         vault.end_mode(EndMode::Replace("s-2".into(), chrono::Utc::now() + chrono::TimeDelta::hours(1)));
         let r = l.end().await;
         assert_eq!(end_notice(&r, &mut l).as_deref(), Some(link::END_REPLACED_NOTICE));
@@ -1768,7 +1768,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         live(&vault);
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         vault.end_mode(EndMode::Silent);
         vault.absent_session_member();
         let r = l.end().await;
@@ -1784,14 +1784,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", chrono::Utc::now() + chrono::TimeDelta::hours(1))));
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         assert_eq!(end_for_logout(&mut l, deadline()).await, LogoutEnd::Ended);
         assert_eq!(logout_end_notice(LogoutEnd::Ended, true), Some(ACCESS_ENDED_LOGOUT_NOTICE));
 
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut l) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", chrono::Utc::now() + chrono::TimeDelta::hours(1))));
-        l.read_status().await.unwrap();
+        l.read_status_in_test().await;
         vault.end_mode(EndMode::Silent);
         let short = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
         assert_eq!(end_for_logout(&mut l, short).await, LogoutEnd::NotConfirmed, "cut short by the bound");
