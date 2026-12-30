@@ -99,12 +99,21 @@
 //!   call ends, nothing is sent. `started` for a call that ended meanwhile
 //!   gives `call.end{hangup}` to send (the start may reach the vault after
 //!   the end did); a second `started`, or one for another call, does
-//!   nothing.
+//!   nothing. [`crate::session::Session::request`] returns at once when
+//!   the deposit's answer is lost, so the sends again at 10 s and 20 s
+//!   ([`Action::Retransmit`]) are the driver's, under the same id
+//!   ([`crate::session::Session::request_again`]). The driver passes every
+//!   start answer on, however late: one after the 30 s is not used (the
+//!   engine gives the call up first).
 //! - **`call.answer`.** [`Action::Send`] of a `call.answer` is sent from
-//!   memory only. If it surely never went, the driver calls
-//!   [`CallEngine::answer_failed`]: the call ends with `call.end{failed}`
-//!   (§10.10 keeps connectivity failures `failed`, as Android sends it). [`CallEngine::answer`] says why it did
-//!   nothing ([`NotAnswered`]).
+//!   memory only ([`crate::session::Session::send_once`]). If it surely
+//!   never went, the driver calls [`CallEngine::answer_failed`]: the call
+//!   ends with `call.end{failed}` (§10.10 keeps connectivity failures
+//!   `failed`, as Android sends it). One that may have arrived
+//!   (`MaybeSent`) counts as sent and is never sent again: a repeat has a
+//!   new id, and the vault would end the call for this device
+//!   (`unavailable`). [`CallEngine::answer`] says why it did nothing
+//!   ([`NotAnswered`]).
 //! - **A refused `call.start`.** [`Cause::Held`] (`owner_check_required`):
 //!   the driver passes the same answer to [`crate::access::Access`]
 //!   (`learn_held_answer`) as for any other request. [`Cause::Refused`]
@@ -261,7 +270,7 @@ pub enum Cause {
     /// `call.start` had no answer in 30 s: the call could not be placed.
     NotPlaced,
     /// The vault refused `call.start` with this code (one of
-    /// [`START_CODES`], or "other").
+    /// §10.10's `call.start` codes, or "other").
     Refused(&'static str),
     /// The vault refused `call.start`: it is held (`owner_check_required`).
     Held,
