@@ -186,6 +186,7 @@ impl Initiator {
             seq: None,
             response: None,
             exp: None,
+            features: None,
             body: Zeroizing::new(body.marshal()?),
         };
         let padded = Zeroizing::new(inner.encode(Mode::Sealed)?);
@@ -313,6 +314,7 @@ impl Initiator {
             seq: None,
             response: None,
             exp: None,
+            features: None,
             body: Zeroizing::new(fin_body),
         };
         let fin = epoch.seal_with(&mut fin_inner, &rng.session_nonce()?)?;
@@ -546,6 +548,7 @@ mod tests {
             seq: None,
             response: None,
             exp: None,
+            features: None,
             body: Zeroizing::new(resp.marshal(Purpose::Desktop).unwrap()),
         };
         let env_resp = sealer.seal(&resp_inner.encode(Mode::Sealed).unwrap()).unwrap();

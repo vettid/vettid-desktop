@@ -265,6 +265,7 @@ fn answer_rekey_resolving(
         seq: None,
         response: None,
         exp: None,
+        features: None,
         body: Zeroizing::new(resp.marshal(Purpose::Rekey)?),
     };
     let padded = Zeroizing::new(resp_inner.encode(Mode::Sealed)?);
@@ -792,7 +793,7 @@ mod tests {
         // An hs.fin of the new epoch whose sig_I doesn't verify.
         let mut vault_side = epoch(&s.v["new_epoch"], Role::Initiator, true, s.now);
         let forged_body = Fin { sig: [1; 64], sas_nonce: None }.marshal(Purpose::Rekey).unwrap();
-        let mut forged = Inner { id: new_ulid(s.now).unwrap(), kind: TYPE_FIN.into(), ts: s.now, seq: None, response: None, exp: None, body: Zeroizing::new(forged_body) };
+        let mut forged = Inner { id: new_ulid(s.now).unwrap(), kind: TYPE_FIN.into(), ts: s.now, seq: None, response: None, exp: None, features: None, body: Zeroizing::new(forged_body) };
         let forged = vault_side.seal(&mut forged).unwrap();
         assert_eq!(r.handle_fin(&forged, &s.vault_relay, s.now).unwrap_err(), HandshakeError::SigFin);
         // The vector's hs.fin, too late.

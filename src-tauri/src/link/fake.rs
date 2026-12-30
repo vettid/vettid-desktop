@@ -180,7 +180,7 @@ impl State {
     }
 
     fn inner_at(kind: &str, response: Option<Response>, body: String, ts: DateTime<Utc>) -> Inner {
-        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, body: Zeroizing::new(body) }
+        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, features: None, body: Zeroizing::new(body) }
     }
 
     fn session_body(id: &str, exp: DateTime<Utc>) -> String {

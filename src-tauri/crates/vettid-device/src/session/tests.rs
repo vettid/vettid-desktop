@@ -61,7 +61,7 @@ async fn vault_receive(vault: &mut Vault) -> Inner {
 }
 
 fn event(kind: &str, body: &str) -> Inner {
-    Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body.into()) }
+    Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body.into()) }
 }
 
 /// Seal `inner` as the vault, and deposit it from `from` (the vault's own

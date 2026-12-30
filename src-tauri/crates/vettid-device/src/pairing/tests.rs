@@ -43,7 +43,7 @@ async fn pairs_end_to_end() {
     assert!(!format!("{stored:?}").contains("seed"));
     // The stored epoch talks to the vault.
     let mut epoch = Epoch::restore(stored.epoch);
-    let mut ping = Inner { id: new_ulid(Utc::now()).unwrap(), kind: "test.ping".into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new("{}".into()) };
+    let mut ping = Inner { id: new_ulid(Utc::now()).unwrap(), kind: "test.ping".into(), ts: Utc::now(), seq: None, response: None, exp: None, features: None, body: Zeroizing::new("{}".into()) };
     let env = Envelope::parse(&epoch.seal(&mut ping).unwrap()).unwrap();
     assert_eq!(vault.handshake.as_mut().unwrap().1.open(&env).unwrap().kind, "test.ping");
     // Everything collected was acked.

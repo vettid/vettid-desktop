@@ -1104,7 +1104,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             Some(id) => id.to_string(),
             None => new_ulid(now).map_err(|e| SessionError::Seal(HandshakeError::Suite(e)))?,
         };
-        Ok(Inner { id, kind: kind.into(), ts: now, seq: None, response, exp, body: Zeroizing::new(body) })
+        Ok(Inner { id, kind: kind.into(), ts: now, seq: None, response, exp, features: None, body: Zeroizing::new(body) })
     }
 
     /// Arm a request's id for its response, until the earlier of

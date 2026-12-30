@@ -15,8 +15,8 @@ mod seal;
 mod ulid;
 
 pub use inner::{
-    format_ts, parse_ts, valid_type, Inner, Response, Status, INNER_VERSION, MAX_CLOCK_SKEW_FUTURE, MAX_DURABLE_AGE,
-    MAX_ERROR_CODE_LEN, MAX_ERROR_MESSAGE_LEN, MAX_TYPE_LEN,
+    format_ts, parse_ts, valid_features, valid_type, Inner, Response, Status, INNER_VERSION, MAX_CLOCK_SKEW_FUTURE,
+    MAX_DURABLE_AGE, MAX_ERROR_CODE_LEN, MAX_ERROR_MESSAGE_LEN, MAX_FEATURES, MAX_FEATURE_LEN, MAX_TYPE_LEN,
 };
 pub use padding::{pad, pad_fixed, padded_len, unpad, unpad_fixed, valid_padded_len};
 pub use seal::{open_sealed, open_session, seal_sealed, seal_session, Sealer};

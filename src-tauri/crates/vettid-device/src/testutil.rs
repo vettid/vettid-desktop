@@ -547,6 +547,7 @@ impl Vault {
             seq: None,
             response: None,
             exp: None,
+            features: None,
             body: Zeroizing::new(resp.marshal(Purpose::Desktop).unwrap()),
         };
         let out = sealer.seal(&inner.encode(Mode::Sealed).unwrap()).unwrap();
@@ -572,7 +573,7 @@ impl Vault {
     pub(crate) fn seal(&mut self, kind: &str, body: String) -> Vec<u8> {
         let (_, epoch, _, _) = self.handshake.as_mut().unwrap();
         epoch.activate(Utc::now());
-        let mut inner = Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body) };
+        let mut inner = Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body) };
         epoch.seal(&mut inner).unwrap()
     }
 
@@ -661,7 +662,7 @@ impl Vault {
         let mut epoch = Epoch::new(&sched, Role::Initiator, 2, POLICY_VAULT_TO_DEVICE, Utc::now());
         epoch.activate(Utc::now());
         let body = Fin { sig: sign_fin(&self.ik, &t), sas_nonce: None }.marshal(Purpose::Rekey).unwrap();
-        let mut fin = Inner { id: new_ulid(Utc::now()).unwrap(), kind: TYPE_FIN.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body) };
+        let mut fin = Inner { id: new_ulid(Utc::now()).unwrap(), kind: TYPE_FIN.into(), ts: Utc::now(), seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body) };
         let out = epoch.seal(&mut fin).unwrap();
         let old = std::mem::replace(&mut self.handshake.as_mut().unwrap().1, epoch);
         self.old = Some(old);
