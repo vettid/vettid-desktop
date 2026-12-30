@@ -40,6 +40,12 @@
 //!   An offer for a call that ended here, rings already, or is in
 //!   progress here, is ignored. The caller's `call.ice` while it rings is
 //!   kept (at most 32), unused, and passed on after the answer.
+//! - **The SDP.** The check of the peer's SDP ([`SdpCheck`], exactly one
+//!   Opus audio section) comes with DC3's SDP code. Until then the only
+//!   one outside tests, [`no_sdp_yet`], refuses every SDP: no call rings
+//!   and no answer is used. It runs after the signatures and the suite,
+//!   before a call rings or an answer's key is used; a refusal sends
+//!   nothing for an offer and `call.end{not_encrypted}` for an answer.
 //! - **Answering.** The callee's key ([`vettid_vms::call::AnswerKey`]) and
 //!   the caller's SDP come with [`Action::Connected`]; if the answer can't
 //!   be made, the device sends `call.end{not_encrypted}` instead.
@@ -89,6 +95,20 @@ pub const MAX_RINGING: usize = 4;
 pub const ENDED_KEEP: usize = 64;
 /// `sdp` is 1 byte to 32 KiB.
 pub const MAX_SDP: usize = 32 * 1024;
+
+/// The check of a peer's SDP that §10.10 asks before a call rings or an
+/// answer is used: exactly one Opus audio section, with the media the
+/// call names ("What a callee's device does with an offer it cannot
+/// use"). `true`: the SDP may be used. It comes with the SDP code of DC3;
+/// [`CallEngine::new`] can't be called without one.
+pub type SdpCheck = fn(media: Media, sdp: &str) -> bool;
+
+/// The only [`SdpCheck`] outside tests until DC3 brings the real one: it
+/// refuses every SDP, so no call rings and no answer is used. A missing
+/// check means "doesn't ring", never "rings unchecked".
+pub fn no_sdp_yet(_media: Media, _sdp: &str) -> bool {
+    false
+}
 
 /// A `call.end` reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +233,7 @@ enum OutState {
 
 struct Outgoing {
     call_id: String,
+    media: Media,
     pending: PendingCall,
     state: OutState,
     body: Zeroizing<String>,
@@ -245,6 +266,7 @@ struct Incoming {
 /// (`outgoing` or `active`), and the incoming ones that ring.
 pub struct CallEngine {
     own_vault_ik: [u8; IK_SIZE],
+    sdp_ok: SdpCheck,
     outgoing: Option<Outgoing>,
     /// The call that is set up here, placed or answered: its `call_id`.
     active: Option<String>,
@@ -286,9 +308,10 @@ fn call_id_of(body: &str) -> Option<String> {
 
 impl CallEngine {
     /// `own_vault_ik`: the vault `ik` this device was paired with
-    /// ([`crate::session::Session::vault_ik`]).
-    pub fn new(own_vault_ik: [u8; IK_SIZE]) -> Self {
-        CallEngine { own_vault_ik, outgoing: None, active: None, incoming: Vec::new(), ended: VecDeque::new() }
+    /// ([`crate::session::Session::vault_ik`]); `sdp_ok`: the check of the
+    /// peer's SDP ([`no_sdp_yet`] until DC3).
+    pub fn new(own_vault_ik: [u8; IK_SIZE], sdp_ok: SdpCheck) -> Self {
+        CallEngine { own_vault_ik, sdp_ok, outgoing: None, active: None, incoming: Vec::new(), ended: VecDeque::new() }
     }
 
     fn remember_ended(&mut self, call_id: &str) {
@@ -353,6 +376,7 @@ impl CallEngine {
         );
         self.outgoing = Some(Outgoing {
             call_id: call_id.to_owned(),
+            media,
             pending,
             state: OutState::Starting,
             body: body.clone(),
@@ -476,7 +500,7 @@ impl CallEngine {
     /// consumed by it.
     fn accept(&mut self, m: &Inner) -> Vec<Action> {
         let Some(o) = self.outgoing.take() else { return Vec::new() };
-        let call_id = o.call_id.clone();
+        let (call_id, media) = (o.call_id.clone(), o.media);
         self.remember_ended(&call_id);
         let accepted = (|| {
             let b = strict_json::parse_object(m.body.as_bytes()).ok()?;
@@ -495,6 +519,11 @@ impl CallEngine {
             let peer_ik = b.base64("peer_ik", Some(IK_SIZE)).ok()?;
             let share = AnswerShare { suite, offered: &offered, confirm: &confirm, enc: &enc, device_ik: &device_ik, device_sig: &device_sig, vault_sig: &vault_sig, peer_ik: &peer_ik };
             let a = o.pending.accept(&share, SUPPORTED).ok()?;
+            // After every check of the share; the key is dropped if the
+            // SDP can't be used.
+            if !(self.sdp_ok)(media, &sdp) {
+                return None;
+            }
             Some(Established::Caller { key: a.key, suite: a.suite, peer_device_ik: a.peer_device_ik, peer_sdp: sdp })
         })();
         match accepted {
@@ -655,6 +684,10 @@ impl CallEngine {
             let offer = wire::check_offer(&share, peer.ik(), &self.own_vault_ik).ok()?;
             // The suite is fixed before it rings.
             offer.choose(SUPPORTED)?;
+            // The SDP last of the offer's own checks, before it rings.
+            if !(self.sdp_ok)(offer.media(), &sdp) {
+                return None;
+            }
             let config = Zeroizing::new(strict_json::decode_std(&b.string("ice_config").ok()?, None).ok()?);
             let sig = b.base64("ice_sig", Some(64)).ok()?;
             let ice = wire::verify_ice(&self.own_vault_ik, &config, &sig, &call_id, u64::try_from(now.timestamp()).ok()?).ok()?;

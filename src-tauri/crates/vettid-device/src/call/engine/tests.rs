@@ -62,11 +62,11 @@ impl World {
     }
 
     fn a(&self) -> CallEngine {
-        CallEngine::new(self.a_vault.verifying_key().to_bytes())
+        CallEngine::new(self.a_vault.verifying_key().to_bytes(), sdp_any)
     }
 
     fn b(&self) -> CallEngine {
-        CallEngine::new(self.b_vault.verifying_key().to_bytes())
+        CallEngine::new(self.b_vault.verifying_key().to_bytes(), sdp_any)
     }
 
     /// A's record of B, and B's of A.
@@ -81,6 +81,21 @@ impl World {
     fn parties(&self) -> vettid_vms::call::Parties {
         self.peer_at_a().calling_parties(&self.a_vault.verifying_key().to_bytes())
     }
+}
+
+/// The tests' SDP check: any SDP (DC3 brings the real one).
+fn sdp_any(_: Media, _: &str) -> bool {
+    true
+}
+
+thread_local! {
+    static SDP_SEEN: std::cell::RefCell<Vec<(Media, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An SDP check that records what it saw and refuses it.
+fn sdp_refuse_and_record(media: Media, sdp: &str) -> bool {
+    SDP_SEEN.with(|s| s.borrow_mut().push((media, sdp.to_owned())));
+    false
 }
 
 /// A canonical ICE configuration and its `ice_sig` by `vault`.
@@ -801,4 +816,67 @@ fn the_first_answer_before_the_start_answer_is_the_one_used() {
     let _ = a.on_message(&forged, t0() + secs(6));
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(7)), t0() + secs(7));
     assert!(matches!(&out[..], [Action::Placed { .. }, Action::Connected { .. }]), "{out:?}");
+}
+
+#[test]
+fn without_the_sdp_check_of_dc3_nothing_rings_and_no_answer_is_used() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let offer = offer_from(&w, &start, t0(), t0() + secs(45));
+    // The only check outside tests in this part refuses: the genuine offer
+    // doesn't ring and nothing is sent.
+    let mut b = CallEngine::new(w.b_vault.verifying_key().to_bytes(), no_sdp_yet);
+    assert!(b.on_offer(&offer, &w.peer_at_b(), t0()).is_empty());
+    assert_eq!(b.ringing().count(), 0);
+    // And a caller with it ends a genuine answer not_encrypted, the
+    // answer to this very call (it would connect with an SDP check).
+    let mut a = CallEngine::new(w.a_vault.verifying_key().to_bytes(), no_sdp_yet);
+    let (start, _) = placed(&w, &mut a);
+    let mut b = w.b();
+    let (answer, _) = rung_and_answered(&w, &mut b, &start);
+    let out = a.on_message(&answer_from(&w, &answer, t0() + secs(6)), t0() + secs(6));
+    let (sent, cause) = ended_with(&out).unwrap();
+    assert_eq!((reason_of(sent).as_deref(), cause), (Some("not_encrypted"), &Cause::NotEncrypted));
+    assert!(!out.iter().any(|x| matches!(x, Action::Connected { .. })));
+}
+
+#[test]
+fn the_sdp_check_runs_after_the_signatures_and_the_suite() {
+    let w = World::new();
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.peer_at_a(), CALL, Media::Audio, SDP_A, t0()).unwrap());
+    let good = offer_from(&w, &start, t0(), t0() + secs(45));
+    let seen = || SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let mut b = CallEngine::new(w.b_vault.verifying_key().to_bytes(), sdp_refuse_and_record);
+    let _ = seen();
+    // A forged vouch, another connection, an offer without suites: not
+    // asked.
+    for bad in [
+        with(&good.body, "vault_sig2", &format!("\"{}\"", b64(&[0u8; 64]))),
+        with(&good.body, "connection_id", "\"other\""),
+        without(&good.body, "suites"),
+    ] {
+        assert!(b.on_offer(&inner(TYPE_OFFER, &bad, t0()), &w.peer_at_b(), t0()).is_empty());
+    }
+    assert!(seen().is_empty());
+    // The genuine offer: asked, with the caller's SDP and the call's
+    // media; refused, it doesn't ring and sends nothing.
+    assert!(b.on_offer(&good, &w.peer_at_b(), t0()).is_empty());
+    assert_eq!(seen(), vec![(Media::Audio, SDP_A.to_owned())]);
+    assert_eq!(b.ringing().count(), 0);
+    // As caller: a forged answer isn't asked; the genuine one is, with
+    // the callee's SDP.
+    for forged in [true, false] {
+        let mut a = CallEngine::new(w.a_vault.verifying_key().to_bytes(), sdp_refuse_and_record);
+        let (start, _) = placed(&w, &mut a);
+        let mut b2 = w.b();
+        let (answer, _) = rung_and_answered(&w, &mut b2, &start);
+        let genuine = answer_from(&w, &answer, t0() + secs(6));
+        let m = if forged { inner(TYPE_ANSWER, &with(&genuine.body, "confirm", &format!("\"{}\"", b64(&[0u8; 32]))), t0() + secs(6)) } else { genuine };
+        let out = a.on_message(&m, t0() + secs(6));
+        assert!(matches!(ended_with(&out), Some((_, Cause::NotEncrypted))), "{out:?}");
+        let want = if forged { vec![] } else { vec![(Media::Audio, SDP_B.to_owned())] };
+        assert_eq!(seen(), want, "forged: {forged}");
+    }
 }
