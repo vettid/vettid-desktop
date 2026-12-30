@@ -59,7 +59,7 @@ fn verified(v: &serde_json::Value) -> VerifiedOffer {
 }
 
 /// The vector's answer, made with its fixed encapsulation randomness.
-fn answered(v: &serde_json::Value) -> (AnswerOut, CallKey) {
+fn answered(v: &serde_json::Value) -> (AnswerOut, AnswerKey) {
     let offer = verified(v);
     let pk = PublicKey::parse(&vectors::b64(&v["ek_b64"])).unwrap();
     let mut rng = FixedRng(vectors::hex(&v["answer_randomness_hex"]), 0);
@@ -181,6 +181,10 @@ fn the_answer_is_the_vectors() {
     assert_eq!(hex::encode(&k_confirm(key.expose(), v["call_id"].as_str().unwrap())[..]), v["k_confirm_hex"].as_str().unwrap());
     let dik = key32(vectors::b64(&v["callee"]["device_ik_b64"]));
     assert_eq!(verify_vouched(&parties(&v).callee, &dik, &m, &out.enc_sig, &vectors::b64(&a["vault_sig_b64"])), Ok(()));
+    let mut vouched = dik.to_vec();
+    vouched.extend_from_slice(&m);
+    assert_eq!(vouched, vectors::b64(&a["vouch_message_b64"]), "the vouch message");
+    assert_eq!(format!("{key:?}"), "AnswerKey(..)");
 }
 
 /// The exporter secret is the vector's (both sides).
@@ -244,7 +248,7 @@ fn the_vectors_wrong_confirms_are_refused() {
     let relay = key32(vectors::b64(&v["relay_vault_ik_b64"]));
     assert_eq!(hex::encode(relay), "88df556413538b002015e9619b01bdb5cc48c7215645792563f5460f7307a763");
     let k = Zeroizing::new(key32(vectors::hex(&v["exporter_hex"])));
-    let theirs = k_call2(k, v["call_id"].as_str().unwrap(), &Parties { caller: relay, callee: parties(&v).callee });
+    let theirs = k_call2(&k, v["call_id"].as_str().unwrap(), &Parties { caller: relay, callee: parties(&v).callee });
     assert_eq!(hex::encode(&theirs[..]), v["k_call2_relayed_callee_hex"].as_str().unwrap());
 }
 
@@ -433,7 +437,7 @@ fn an_altered_offer_is_refused() {
 fn answering_with_a_suite_not_offered_is_invalid() {
     let v = v();
     let offer = verified(&v);
-    assert_eq!(offer.answer(&ik(&v["callee"]["device_ik_seed_hex"]), 3).unwrap_err(), CallError::Invalid);
+    assert_eq!(offer.answer(&ik(&v["callee"]["device_ik_seed_hex"]), &[3]).unwrap_err(), CallError::Invalid);
 }
 
 /// A whole call with fresh keys: both sides get the same `k_call`; a
@@ -463,7 +467,7 @@ fn a_fresh_call_agrees_on_one_key() {
             peer_ik: &p.caller,
         };
         let verified = check_offer(&share, &p.caller, &p.callee).unwrap();
-        let (out, key) = verified.answer(&callee_device, 1).unwrap();
+        let (out, key) = verified.answer(&callee_device, &[1]).unwrap();
         let m = answer_message2(id, 1, &out.offered, &p, &out.enc[..]);
         let mut vouched = callee_device.verifying_key().to_bytes().to_vec();
         vouched.extend_from_slice(&m);
@@ -525,11 +529,21 @@ fn the_update_vectors() {
         let dik = key32(vectors::b64(&v[side]["device_ik_b64"]));
         let vik = key32(vectors::b64(&v[side]["vault_ik_b64"]));
         let vs = vectors::b64(&c["vault_sig_b64"]);
-        assert_eq!(verify_update(&vik, &dik, &dik, role, id, seq, media, &p, &sig, &vs), Ok(()), "{name}");
+        let mut vouched = dik.to_vec();
+        vouched.extend_from_slice(&update_message(role, id, seq, media, &p).unwrap());
+        assert_eq!(vouched, vectors::b64(&c["vouch_message_b64"]), "{name} vouch message");
+        assert_eq!(verify_vouched(&vik, &dik, &vouched[32..], &sig, &vs), Ok(()), "{name} vault_sig");
+        // The device receiving it is on the other side.
+        let own = if side == "caller" { Side::Callee } else { Side::Caller };
+        assert_eq!(verify_update(own, &dik, &dik, role, id, seq, media, &p, &sig, &vs), Ok(()), "{name}");
         // From another device than the call's: refused, whatever it signed.
         let mut other = dik;
         other[0] ^= 1;
-        assert_eq!(verify_update(&vik, &other, &dik, role, id, seq, media, &p, &sig, &vs), Err(CallError::Refused), "{name}: not the call's device");
+        assert_eq!(verify_update(own, &other, &dik, role, id, seq, media, &p, &sig, &vs), Err(CallError::Refused), "{name}: not the call's device");
+        // Checked as if this device were the sender's side: the vouch is
+        // then looked for under its own vault's key, and fails.
+        let same = if own == Side::Caller { Side::Callee } else { Side::Caller };
+        assert_eq!(verify_update(same, &dik, &dik, role, id, seq, media, &p, &sig, &vs), Err(CallError::Refused), "{name}: under the own vault's key");
     }
     // §16's printed bytes for the first one.
     assert_eq!(
@@ -557,11 +571,14 @@ fn the_update_negatives() {
         assert_eq!(r, Err(CallError::Refused), "{}", c["case"]);
     }
     let sig = |name: &str| (vectors::b64(&u[name]["device_sig_b64"]), vectors::b64(&u[name]["vault_sig_b64"]));
-    let caller = (key32(vectors::b64(&v["caller"]["vault_ik_b64"])), key32(vectors::b64(&v["caller"]["device_ik_b64"])));
-    let callee = (key32(vectors::b64(&v["callee"]["vault_ik_b64"])), key32(vectors::b64(&v["callee"]["device_ik_b64"])));
-    let check = |who: ([u8; 32], [u8; 32]), role, seq, media, p: &Parties, s: &(Vec<u8>, Vec<u8>)| {
-        verify_update(&who.0, &who.1, &who.1, role, id, seq, media, p, &s.0, &s.1)
+    let (caller, callee) = (Side::Caller, Side::Callee);
+    let device = |from: Side| key32(vectors::b64(&v[if from == Side::Caller { "caller" } else { "callee" }]["device_ik_b64"]));
+    // An update from `from`'s device, checked by the other side's.
+    let check = |from: Side, role, seq, media, p: &Parties, s: &(Vec<u8>, Vec<u8>)| {
+        let own = if from == Side::Caller { Side::Callee } else { Side::Caller };
+        verify_update(own, &device(from), &device(from), role, id, seq, media, p, &s.0, &s.1)
     };
+    assert!(check(caller, UpdateRole::Offer, 1, Media::Video, &p, &sig("offer")).is_ok(), "the control");
     assert!(check(caller, UpdateRole::Answer, 1, Media::Video, &p, &sig("offer")).is_err(), "the offer's as an answer's");
     assert!(check(callee, UpdateRole::Offer, 1, Media::Video, &p, &sig("answer")).is_err(), "the answer's as an offer's");
     assert!(check(caller, UpdateRole::Offer, 1, Media::Video, &p, &sig("offer_seq2")).is_err(), "seq 2 for 1");
@@ -595,15 +612,17 @@ fn the_ice_vectors_verify() {
         let bytes = vectors::b64(&c["ice_config_b64"]);
         assert_eq!(bytes, c["config"].as_str().unwrap().as_bytes(), "{name}");
         let got = verify_ice(&vik, &bytes, &vectors::b64(&c["ice_sig_b64"]), id, NOW).unwrap();
-        assert_eq!(got.call_id, id);
-        assert_eq!(got.exp, v["ice_exp"].as_u64().unwrap());
+        assert_eq!(got.call_id(), id);
+        assert_eq!(got.exp(), v["ice_exp"].as_u64().unwrap());
         assert_eq!(super::ice::marshal_for_test(&got).unwrap().as_bytes(), &bytes[..], "{name} re-marshals to its bytes");
         if name == "ice_no_servers" {
-            assert!(got.servers.is_empty());
+            assert!(got.servers().is_empty());
         } else {
-            assert!(!got.servers.is_empty());
-            let s = &got.servers[0];
-            assert!(s.username.is_some() == s.credential.is_some());
+            assert!(!got.servers().is_empty());
+            let s = &got.servers()[0];
+            assert!(s.username().is_some() == s.credential().is_some());
+            assert!(s.urls().iter().all(|u| u.starts_with("stun:") || u.starts_with("turn:") || u.starts_with("turns:")));
+            assert_eq!(format!("{s:?}"), format!("IceServer {{ urls: {}, .. }}", s.urls().len()));
             assert!(!format!("{got:?}").contains("turn:") && !format!("{s:?}").contains("stun:"), "no server in Debug");
         }
     }
@@ -769,8 +788,9 @@ fn an_offer_from_another_vault_than_the_connection_is_refused() {
 
 /// A `call.update` from another device of the same peer vault, validly
 /// vouched, is refused: it must come from the device that signed the
-/// call's offer or answer. And one whose `peer_ik` is no party of the
-/// call is refused, even when signed in full by that vault.
+/// call's offer or answer. And one vouched by the receiving device's own
+/// vault, or by a vault outside the call, is refused even when signed in
+/// full: the vouch is checked under the other member's key only.
 #[test]
 fn an_update_from_another_device_or_vault_is_refused() {
     let v = v();
@@ -782,12 +802,12 @@ fn an_update_from_another_device_or_vault_is_refused() {
     let mu = update_message(UpdateRole::Offer, id, 1, Media::Video, &p).unwrap();
     let (ds, vs) = (sign_update(&second, UpdateRole::Offer, id, 1, Media::Video, &p).unwrap(), vouch(&vault, &second, &mu));
     let sik = second.verifying_key().to_bytes();
-    assert_eq!(verify_update(&p.caller, &sik, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs), Ok(()), "the control: had it been the call's device");
-    assert_eq!(verify_update(&p.caller, &call_device, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs), Err(CallError::Refused));
-    let stranger = identity_from_seed(&[0x73; 32]);
-    let vs2 = vouch(&stranger, &second, &mu);
-    let st = stranger.verifying_key().to_bytes();
-    assert_eq!(verify_update(&st, &sik, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs2), Err(CallError::Refused), "a vault outside the call");
+    assert_eq!(verify_update(Side::Callee, &sik, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs), Ok(()), "the control: had it been the call's device");
+    assert_eq!(verify_update(Side::Callee, &call_device, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs), Err(CallError::Refused));
+    for (name, vault) in [("the receiver's own vault", ik(&v["callee"]["vault_ik_seed_hex"])), ("a vault outside the call", identity_from_seed(&[0x73; 32]))] {
+        let vs2 = vouch(&vault, &second, &mu);
+        assert_eq!(verify_update(Side::Callee, &sik, &sik, UpdateRole::Offer, id, 1, Media::Video, &p, &ds, &vs2), Err(CallError::Refused), "{name}");
+    }
 }
 
 /// The ICE limits on `call_id` (64 bytes) and on a username or credential
@@ -806,4 +826,102 @@ fn the_ice_field_limits() {
     assert_eq!(check(&"A".repeat(65), "u").unwrap_err(), CallError::Refused, "a call_id of 65 bytes");
     assert!(check("A", &"u".repeat(512)).is_ok());
     assert_eq!(check("A", &"u".repeat(513)).unwrap_err(), CallError::Refused, "a username of 513 bytes");
+}
+
+/// A call between one member and itself: this side's error when placing
+/// it, and refused when checking one, even when signed in full.
+#[test]
+fn a_call_between_one_member_is_refused() {
+    let v = v();
+    let own = parties(&v).callee;
+    let same = Parties { caller: own, callee: own };
+    let device = ik(&v["caller"]["device_ik_seed_hex"]);
+    assert_eq!(place(&device, v["call_id"].as_str().unwrap(), Media::Audio, SuiteList::new(&[1]).unwrap(), same).unwrap_err(), CallError::Invalid);
+    let vault = ik(&v["callee"]["vault_ik_seed_hex"]);
+    let ek = vectors::b64(&v["ek_b64"]);
+    let id = v["call_id"].as_str().unwrap();
+    let m = offer_message2(id, Media::Audio, &SuiteList::new(&[1]).unwrap(), &same, &ek);
+    let (ds, vs) = (sign::sign(&device, LABEL_SHARE, &m), vouch(&vault, &device, &m));
+    let dik = device.verifying_key().to_bytes();
+    let share = OfferShare { call_id: id, media: "audio", suites: &[1], ek: &ek, device_ik: &dik, device_sig2: &ds, vault_sig2: &vs, peer_ik: &own };
+    assert_eq!(check_offer(&share, &own, &own).unwrap_err(), CallError::Refused);
+}
+
+/// An offer whose `ek` has a low-order X25519 half doesn't ring, even when
+/// signed in full: nothing could be encapsulated to it.
+#[test]
+fn an_offer_with_a_low_order_ek_is_refused() {
+    let v = v();
+    let p = parties(&v);
+    let device = ik(&v["caller"]["device_ik_seed_hex"]);
+    let vault = ik(&v["caller"]["vault_ik_seed_hex"]);
+    let dik = device.verifying_key().to_bytes();
+    let id = v["call_id"].as_str().unwrap();
+    let good = vectors::b64(&v["ek_b64"]);
+    for (name, x, ok) in [("the vector's", None, true), ("u = 0", Some([0u8; 32]), false), ("u = 1", Some({ let mut one = [0u8; 32]; one[0] = 1; one }), false)] {
+        let mut ek = good.clone();
+        if let Some(u) = x {
+            ek[EK_SIZE - 32..].copy_from_slice(&u);
+        }
+        let m = offer_message2(id, Media::Audio, &SuiteList::new(&[1]).unwrap(), &p, &ek);
+        let (ds, vs) = (sign::sign(&device, LABEL_SHARE, &m), vouch(&vault, &device, &m));
+        let share = OfferShare { call_id: id, media: "audio", suites: &[1], ek: &ek, device_ik: &dik, device_sig2: &ds, vault_sig2: &vs, peer_ik: &p.caller };
+        assert_eq!(check_offer(&share, &p.caller, &p.callee).is_ok(), ok, "{name}");
+    }
+}
+
+/// `answer` picks the suite from what this device supports, in the
+/// offer's order; with none in common it answers nothing.
+#[test]
+fn answer_picks_the_suite() {
+    let v = v();
+    let device = ik(&v["callee"]["device_ik_seed_hex"]);
+    for (supported, want) in [(&[1u16][..], Some(1)), (&[2][..], Some(2)), (&[1, 2][..], Some(2)), (&[3][..], None), (&[][..], None)] {
+        let got = verified(&v).answer(&device, supported);
+        match want {
+            Some(s) => assert_eq!(got.unwrap().0.suite, s, "{supported:?}"),
+            None => assert_eq!(got.unwrap_err(), CallError::Invalid, "{supported:?}"),
+        }
+    }
+    let (_, pending) = placed(&v);
+    assert_eq!(format!("{pending:?}"), "PendingCall(..)");
+}
+
+/// The rest of the ICE limits, each with everything else valid and signed:
+/// the 8,192-byte size, non-ASCII and DEL in a URL, DEL in a field, the
+/// credential's length, an empty credential, `exp` past 2^40, an empty
+/// `call_id`.
+#[test]
+fn the_other_ice_limits() {
+    let v = v();
+    let vault = ik(&v["caller"]["vault_ik_seed_hex"]);
+    let vik = vault.verifying_key().to_bytes();
+    let signed = |s: &str, id: &str, now: u64| verify_ice(&vik, s.as_bytes(), &sign::sign(&vault, LABEL_ICE, s.as_bytes()), id, now);
+    let config = |id: &str, exp: u64, servers: &str| format!(r#"{{"v":1,"call_id":"{id}","exp":{exp},"ice_servers":[{servers}]}}"#);
+    let one = |server: &str| config("A", 1_800_000_000, server);
+    // The size: eight servers of four URLs, just over and just under.
+    let big = |n: usize| {
+        let url = format!(r#""stun:{}""#, "a".repeat(n));
+        let server = format!(r#"{{"urls":[{url},{url},{url},{url}]}}"#);
+        config("A", 1_800_000_000, &std::iter::repeat_n(server, 8).collect::<Vec<_>>().join(","))
+    };
+    let (over, under) = (big(244), big(243));
+    assert!(over.len() > MAX_ICE_CONFIG && under.len() <= MAX_ICE_CONFIG, "{} {}", over.len(), under.len());
+    assert!(signed(&under, "A", NOW).is_ok(), "just under 8,192 bytes");
+    assert_eq!(signed(&over, "A", NOW).unwrap_err(), CallError::Refused, "over 8,192 bytes");
+    let cases = [
+        ("non-ASCII in a URL", one(r#"{"urls":["stun:é"]}"#)),
+        ("DEL in a URL", one("{\"urls\":[\"stun:a\u{7f}\"]}")),
+        ("DEL in a username", one("{\"urls\":[\"turn:t\"],\"username\":\"u\u{7f}\",\"credential\":\"c\"}")),
+        ("DEL in a credential", one("{\"urls\":[\"turn:t\"],\"username\":\"u\",\"credential\":\"c\u{7f}\"}")),
+        ("a credential of 513 bytes", one(&format!(r#"{{"urls":["turn:t"],"username":"u","credential":"{}"}}"#, "c".repeat(513)))),
+        ("an empty credential", one(r#"{"urls":["turn:t"],"username":"u","credential":""}"#)),
+        ("exp past 2^40", config("A", (1 << 40) + 1, "")),
+    ];
+    for (name, text) in &cases {
+        assert_eq!(signed(text, "A", NOW).unwrap_err(), CallError::Refused, "{name}");
+    }
+    assert!(signed(&one(&format!(r#"{{"urls":["turn:t"],"username":"u","credential":"{}"}}"#, "c".repeat(512))), "A", NOW).is_ok(), "a credential of 512 bytes");
+    assert!(signed(&config("A", 1 << 40, ""), "A", NOW).is_ok(), "exp at 2^40");
+    assert_eq!(signed(&config("", 1_800_000_000, ""), "", NOW).unwrap_err(), CallError::Refused, "an empty call_id");
 }

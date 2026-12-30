@@ -3,6 +3,7 @@
 //! another.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
 use super::SuiteError;
 
@@ -11,8 +12,10 @@ pub fn identity_from_seed(seed: &[u8; 32]) -> SigningKey {
     SigningKey::from_bytes(seed)
 }
 
-fn labelled(label: &str, msg: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(label.len() + msg.len());
+/// `label ‖ msg`, in a buffer of its final size that is wiped when dropped
+/// (`msg` can hold a secret, such as an ICE configuration's credentials).
+fn labelled(label: &str, msg: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut m = Zeroizing::new(Vec::with_capacity(label.len() + msg.len()));
     m.extend_from_slice(label.as_bytes());
     m.extend_from_slice(msg);
     m

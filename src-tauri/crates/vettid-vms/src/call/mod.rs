@@ -7,9 +7,12 @@
 //! ([`place`]); the answering device encapsulates to it and proves that it
 //! holds the call key with `confirm` ([`VerifiedOffer::answer`]); the
 //! calling device gets the call key only once `confirm` has verified
-//! ([`PendingCall::accept`]). The call key ([`CallKey`]) is a type that
-//! only those two functions make, so no code can reach a key that hasn't
-//! passed every check.
+//! ([`PendingCall::accept`]). Each side's key has a type of its own that
+//! only that function makes, so no code can reach a key that hasn't passed
+//! every check: [`CallKey`], the caller's, confirmed; [`AnswerKey`], the
+//! callee's, which the caller hasn't confirmed yet (the callee sends
+//! nothing under it before a frame from the caller decrypts, §10.10 "Key
+//! confirmation").
 //!
 //! **Form 1 is not built** (the lead's word, Ground Control #37507): no
 //! form 1 `k_call` and no signature over form 1's `m`. A form 1 share
@@ -267,23 +270,32 @@ fn call_info(call_id: &str) -> Vec<u8> {
     info
 }
 
-/// From the HPKE exporter secret `K` (wiped here): form 2's
+/// A 32-byte secret: on the heap, so moving it copies no bytes, and wiped
+/// when dropped. (What `hkdf` and `hmac` keep inside while they run is the
+/// libraries': they wipe nothing; that is their limit, not this module's.)
+type Secret32 = Box<Zeroizing<[u8; 32]>>;
+
+fn secret32() -> Secret32 {
+    Box::new(Zeroizing::new([0u8; 32]))
+}
+
+/// From the HPKE exporter secret `K`: form 2's
 /// `k_call = HKDF-SHA-256(ikm = K, salt = "vettid-call-v1", info = call_id
 /// || caller_ik || callee_ik, L = 32)`.
-fn k_call2(k: Zeroizing<[u8; 32]>, call_id: &str, p: &Parties) -> Zeroizing<[u8; 32]> {
+fn k_call2(k: &[u8; 32], call_id: &str, p: &Parties) -> Secret32 {
     let mut info = Vec::with_capacity(call_id.len() + 2 * IK_SIZE);
     info.extend_from_slice(call_id.as_bytes());
     info.extend_from_slice(&p.caller);
     info.extend_from_slice(&p.callee);
-    let mut out = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(MEDIA_SALT.as_bytes()), &k[..]).expand(&info, &mut out[..]).expect("32 bytes is a valid HKDF length");
+    let mut out = secret32();
+    Hkdf::<Sha256>::new(Some(MEDIA_SALT.as_bytes()), k).expand(&info, &mut out[..]).expect("32 bytes is a valid HKDF length");
     out
 }
 
 /// `k_confirm = HKDF-SHA-256(ikm = k_call, salt =
 /// "vettid/vms/2/call-confirm", info = call_id, L = 32)`.
-fn k_confirm(k_call: &[u8; 32], call_id: &str) -> Zeroizing<[u8; 32]> {
-    let mut out = Zeroizing::new([0u8; 32]);
+fn k_confirm(k_call: &[u8; 32], call_id: &str) -> Secret32 {
+    let mut out = secret32();
     Hkdf::<Sha256>::new(Some(LABEL_CONFIRM.as_bytes()), k_call)
         .expand(call_id.as_bytes(), &mut out[..])
         .expect("32 bytes is a valid HKDF length");
@@ -300,11 +312,33 @@ fn confirm(k_confirm: &[u8; 32], chosen: u16, offered: &SuiteList, call_id: &str
     mac.finalize().into_bytes().into()
 }
 
-/// A call's key, `k_call` (form 2): the media keys come from it (DC3).
-/// Only [`PendingCall::accept`] and [`VerifiedOffer::answer`] make one,
-/// each after every check of the other side. Wiped when dropped; prints
+/// The calling device's key for a call, `k_call` (form 2), once the
+/// answer's `confirm` has verified: the media keys come from it (DC3).
+/// Only [`PendingCall::accept`] makes one, after every check of the
+/// answer. Wiped when dropped; prints nothing.
+pub struct CallKey(Secret32);
+
+/// The answering device's key for a call, `k_call` (form 2). The caller
+/// hasn't confirmed it yet: the answering device receives under it at
+/// once, but sends nothing (no microphone, no camera) before a frame from
+/// the caller has decrypted under it (§10.10 "Key confirmation"). Only
+/// [`VerifiedOffer::answer`] makes one. Wiped when dropped; prints
 /// nothing.
-pub struct CallKey(Zeroizing<[u8; 32]>);
+pub struct AnswerKey(Secret32);
+
+impl AnswerKey {
+    /// The key's bytes, for deriving the media keys (VAULT-MESSAGING
+    /// §10.10 "Media suites and keys"). Never stored, sent or logged.
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AnswerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerKey(..)")
+    }
+}
 
 impl CallKey {
     /// The key's bytes, for deriving the media keys (VAULT-MESSAGING
@@ -362,7 +396,7 @@ pub fn place(device: &SigningKey, call_id: &str, media: Media, offered: SuiteLis
 }
 
 fn place_with(device: &SigningKey, call_id: &str, media: Media, offered: SuiteList, parties: Parties, sk: PrivateKey) -> Result<(Offer, PendingCall), CallError> {
-    if !valid_ulid(call_id) {
+    if !valid_ulid(call_id) || parties.caller == parties.callee {
         return Err(CallError::Invalid);
     }
     let ek = Box::new(*sk.public().as_bytes());
@@ -436,9 +470,10 @@ impl PendingCall {
         verify_vouched(&peer_ik, &device_ik, &m, a.device_sig, a.vault_sig)?;
 
         let r = hpke::setup_recipient(a.enc, &self.sk, &call_info(&self.call_id)).map_err(|_| CallError::Refused)?;
-        let mut k = Zeroizing::new([0u8; 32]);
+        let mut k = secret32();
         r.export(LABEL_CALL_KEY.as_bytes(), &mut k[..]).map_err(|_| CallError::Refused)?;
-        let k_call = k_call2(k, &self.call_id, &self.parties);
+        let k_call = k_call2(&k, &self.call_id, &self.parties);
+        drop(k);
         let want = Zeroizing::new(confirm(&k_confirm(&k_call, &self.call_id), suite, &self.offered, &self.call_id, &self.parties));
         if !ct_eq(&want[..], a.confirm) {
             return Err(CallError::Refused);
@@ -490,7 +525,7 @@ impl std::fmt::Debug for VerifiedOffer {
 /// doesn't ring.
 pub fn check_offer(o: &OfferShare<'_>, connection_ik: &[u8; IK_SIZE], own_vault_ik: &[u8; IK_SIZE]) -> Result<VerifiedOffer, CallError> {
     let peer_ik: [u8; IK_SIZE] = o.peer_ik.try_into().map_err(|_| CallError::Refused)?;
-    if peer_ik != *connection_ik {
+    if peer_ik != *connection_ik || peer_ik == *own_vault_ik {
         return Err(CallError::Refused);
     }
     let device_ik: [u8; IK_SIZE] = o.device_ik.try_into().map_err(|_| CallError::Refused)?;
@@ -500,6 +535,11 @@ pub fn check_offer(o: &OfferShare<'_>, connection_ik: &[u8; IK_SIZE], own_vault_
     let media = Media::parse(o.media).ok_or(CallError::Refused)?;
     let suites = SuiteList::new(o.suites).ok_or(CallError::Refused)?;
     let ek = PublicKey::parse(o.ek).map_err(|_| CallError::Refused)?;
+    // A low-order X25519 half: nothing could be encapsulated to it, so the
+    // call would ring and then fail when answered. It doesn't ring.
+    if ek.x25519_low_order() {
+        return Err(CallError::Refused);
+    }
     let parties = Parties { caller: peer_ik, callee: *own_vault_ik };
     let m = offer_message2(o.call_id, media, &suites, &parties, o.ek);
     verify_vouched(&peer_ik, &device_ik, &m, o.device_sig2, o.vault_sig2)?;
@@ -548,26 +588,25 @@ impl VerifiedOffer {
         self.suites.as_slice().iter().copied().find(|s| supported.contains(s))
     }
 
-    /// Answer in form 2 with `chosen` (one of the offer's suites):
-    /// encapsulate to `ek`, derive `k_call` and `k_confirm`, compute
-    /// `confirm`, and sign the answer's `m2`. Returns what the
-    /// `call.answer` carries and the call's key. ([`CallError::Invalid`]:
-    /// `chosen` isn't in the offer.)
-    pub fn answer(self, device: &SigningKey, chosen: u16) -> Result<(AnswerOut, CallKey), CallError> {
-        if !self.suites.contains(chosen) {
-            return Err(CallError::Invalid);
-        }
+    /// Answer in form 2 with the first of the offer's suites that this
+    /// device supports ([`VerifiedOffer::choose`]): encapsulate to `ek`,
+    /// derive `k_call` and `k_confirm`, compute `confirm`, and sign the
+    /// answer's `m2`. Returns what the `call.answer` carries and the call's
+    /// key. ([`CallError::Invalid`]: no suite in common.)
+    pub fn answer(self, device: &SigningKey, supported: &[u16]) -> Result<(AnswerOut, AnswerKey), CallError> {
+        let chosen = self.choose(supported).ok_or(CallError::Invalid)?;
         let (enc, sender) = hpke::setup_sender(&self.ek, &call_info(&self.call_id)).map_err(|_| CallError::Refused)?;
         self.finish_answer(device, chosen, enc, &sender)
     }
 
-    fn finish_answer(self, device: &SigningKey, chosen: u16, enc: [u8; ENC_SIZE], sender: &Sender) -> Result<(AnswerOut, CallKey), CallError> {
-        let mut k = Zeroizing::new([0u8; 32]);
+    fn finish_answer(self, device: &SigningKey, chosen: u16, enc: [u8; ENC_SIZE], sender: &Sender) -> Result<(AnswerOut, AnswerKey), CallError> {
+        let mut k = secret32();
         sender.export(LABEL_CALL_KEY.as_bytes(), &mut k[..]).map_err(|_| CallError::Refused)?;
-        let k_call = k_call2(k, &self.call_id, &self.parties);
+        let k_call = k_call2(&k, &self.call_id, &self.parties);
+        drop(k);
         let confirm = confirm(&k_confirm(&k_call, &self.call_id), chosen, &self.suites, &self.call_id, &self.parties);
         let enc_sig = sign_share(device, &answer_message2(&self.call_id, chosen, &self.suites, &self.parties, &enc));
-        Ok((AnswerOut { enc: Box::new(enc), enc_sig, suite: chosen, offered: self.suites, confirm }, CallKey(k_call)))
+        Ok((AnswerOut { enc: Box::new(enc), enc_sig, suite: chosen, offered: self.suites, confirm }, AnswerKey(k_call)))
     }
 }
 
@@ -580,17 +619,36 @@ pub fn sign_update(device: &SigningKey, role: UpdateRole, call_id: &str, seq: u6
     Ok(sign_share(device, &mu))
 }
 
+/// Which member of a call this device's is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Caller,
+    Callee,
+}
+
+impl Parties {
+    /// The other member's vault `ik`, for a device on `own` side.
+    pub fn peer(&self, own: Side) -> &[u8; IK_SIZE] {
+        match own {
+            Side::Caller => &self.callee,
+            Side::Callee => &self.caller,
+        }
+    }
+}
+
 /// A peer's `call.update` event (§10.10 "Changing a call", the peer's
 /// device): its `device_sig` under `device_ik`, which MUST be the `ik`
 /// that signed the call's offer or answer (`call_device_ik`, kept from
-/// [`Accepted`] or [`VerifiedOffer`]), and its `vault_sig` under
-/// `peer_ik`, which must be one of the call's parties, over this device's
-/// own `mu` with the call's parties. Whether
-/// `seq` is the expected one is the caller's to judge; it is in `mu`, so a
-/// replayed or moved update fails here.
+/// [`Accepted`] or [`VerifiedOffer`]), and its `vault_sig` under the
+/// other member's vault `ik` (for a device on `own` side, from the call's
+/// parties, never from the event), over this device's own `mu` with the
+/// call's parties. An update its own vault vouched for fails here.
+/// Whether `seq` is the next one is not judged here: that is the call
+/// engine's (a repeated or older `seq` verifies here, since its signature
+/// is genuine); a `seq`, role or media other than the signed one fails.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_update(
-    peer_ik: &[u8; IK_SIZE],
+    own: Side,
     call_device_ik: &[u8; IK_SIZE],
     device_ik: &[u8],
     role: UpdateRole,
@@ -602,9 +660,9 @@ pub fn verify_update(
     vault_sig: &[u8],
 ) -> Result<(), CallError> {
     let device_ik: [u8; IK_SIZE] = device_ik.try_into().map_err(|_| CallError::Refused)?;
-    if device_ik != *call_device_ik || (*peer_ik != parties.caller && *peer_ik != parties.callee) {
+    if device_ik != *call_device_ik {
         return Err(CallError::Refused);
     }
     let mu = update_message(role, call_id, seq, media, parties).ok_or(CallError::Refused)?;
-    verify_vouched(peer_ik, &device_ik, &mu, device_sig, vault_sig)
+    verify_vouched(parties.peer(own), &device_ik, &mu, device_sig, vault_sig)
 }

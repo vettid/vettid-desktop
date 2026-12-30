@@ -32,9 +32,25 @@ const FORMAT: u64 = 1;
 /// neither). The credential is secret: it goes to the media stack and
 /// nowhere else; it is wiped when dropped and never printed.
 pub struct IceServer {
-    pub urls: Vec<String>,
-    pub username: Option<Zeroizing<String>>,
-    pub credential: Option<Zeroizing<String>>,
+    urls: Vec<String>,
+    username: Option<Zeroizing<String>>,
+    credential: Option<Zeroizing<String>>,
+}
+
+impl IceServer {
+    pub fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    /// The username, when the server has one (both or neither).
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref().map(String::as_str)
+    }
+
+    /// The credential, for the media stack only.
+    pub fn credential(&self) -> Option<&str> {
+        self.credential.as_deref().map(String::as_str)
+    }
 }
 
 impl std::fmt::Debug for IceServer {
@@ -45,13 +61,27 @@ impl std::fmt::Debug for IceServer {
     }
 }
 
-/// A verified configuration.
+/// A verified configuration: only [`verify_ice`] makes one.
 #[derive(Debug)]
 pub struct IceConfig {
-    pub call_id: String,
+    call_id: String,
+    exp: u64,
+    servers: Vec<IceServer>,
+}
+
+impl IceConfig {
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
     /// Unix seconds.
-    pub exp: u64,
-    pub servers: Vec<IceServer>,
+    pub fn exp(&self) -> u64 {
+        self.exp
+    }
+
+    pub fn servers(&self) -> &[IceServer] {
+        &self.servers
+    }
 }
 
 /// A `stun:`, `stuns:`, `turn:` or `turns:` URL of at most 512 bytes, with
@@ -157,6 +187,11 @@ fn parse(b: &[u8]) -> Option<IceConfig> {
 /// decoded bytes of `ice_config`. Any failure is [`CallError::Refused`]: the
 /// configuration is not used, and no server comes from anywhere else.
 pub fn verify_ice(vault_ik: &[u8; IK_SIZE], config: &[u8], sig: &[u8], call_id: &str, now: u64) -> Result<IceConfig, CallError> {
+    // The size first: the signature check copies the bytes (into a
+    // buffer that is wiped), and nothing larger is ever accepted.
+    if config.len() > MAX_ICE_CONFIG {
+        return Err(CallError::Refused);
+    }
     let vault = VerifyingKey::from_bytes(vault_ik).map_err(|_| CallError::Refused)?;
     sign::verify(&vault, LABEL_ICE, config, sig).map_err(|_| CallError::Refused)?;
     let c = parse(config).ok_or(CallError::Refused)?;
