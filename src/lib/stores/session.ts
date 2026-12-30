@@ -1,3 +1,4 @@
+import { keysWarningFrom } from '../keysWarning.js';
 import { get, writable } from 'svelte/store';
 import { afterRead, afterEnd, readIsStale } from '../endState.js';
 import { notLiveState, liveAt, msUntilOpenRunsOut, type VaultView } from '../vaultState.js';
@@ -289,7 +290,7 @@ export async function refreshSessionFromBackend(): Promise<void> {
     vaultStore.set(info.vault ?? null);
     scheduleDecayRead(info.vault ?? null);
     // The vault keys' warning, whatever the session's state.
-    keysWarning.set(info.keys_warning ? { title: info.keys_warning.title, body: info.keys_warning.body, conflict: !!info.keys_conflict } : null);
+    keysWarning.set(keysWarningFrom(info));
     // Live as the backend said, and only while the vault's Open hasn't run
     // out (as the backend's vault_at).
     const live = liveAt(!!info.is_active, info.vault);
@@ -341,8 +342,9 @@ export async function refreshSessionFromBackend(): Promise<void> {
     // vault state; the screen is the one the app always showed there.
     vaultStore.set(null);
     scheduleDecayRead(null);
-    // No link open: nothing is known of the vault's keys.
-    keysWarning.set(null);
+    // The vault keys' warning stays as last read: a failed read shows no
+    // more than before (fail secure). It goes only once the desktop is
+    // known not to be paired (below).
     // No link: nothing is known of an end; its notice isn't touched.
     applyEndState(null);
     // `get_session_info` throws "not unlocked" when AppState has no
@@ -360,6 +362,8 @@ export async function refreshSessionFromBackend(): Promise<void> {
       if (status.is_registered) {
         sessionStore.update(s => ({ ...s, state: 'expired', secondsRemaining: 0 }));
       } else {
+        // No pairing any more: its keys' warning goes with it.
+        keysWarning.set(null);
         sessionStore.set({
           state: 'inactive',
           sessionId: null,

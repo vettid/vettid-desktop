@@ -420,6 +420,11 @@ pub struct Session<T: Transport, C: Clock> {
     /// 0), so a held outbox goes out as soon as the relay is back, not a
     /// long-poll later (#86, lead review).
     probe_next: bool,
+    /// A collect since this session started got through, left nothing
+    /// waiting at the relay (fewer than [`POLL_MAX`] messages: a full batch
+    /// may still hide a rekey) and was stored: only then are the vault's
+    /// keys judged ([`Session::vault_keys_stale`]). Never cleared.
+    collected_all: bool,
     /// The [`crate::order`] numbers of the last collect that failed, the
     /// last refused clock, and the outbox hold that a collect may lift:
     /// only a collect that started after each counts for it.
@@ -538,6 +543,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             clock_seen: None,
             collect_backoff: COLLECT_BACKOFF,
             probe_next: false,
+            collected_all: false,
             fail_n: None,
             clock_n: None,
             hold_n: None,
@@ -677,11 +683,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// [`VAULT_KEYS_STALE_AFTER`] with none established since: this device
     /// can't confirm the vault's keys, and the app tells the member (pair
     /// again). Judged by the clock now, so a caller asks on a timer, and
-    /// only after a collect got through since it started (a device that
-    /// reaches nothing has no rekeys to judge); an established rekey clears
-    /// it.
+    /// only once a collect since this session started got through and left
+    /// nothing waiting (a device that reaches nothing, or hasn't read its
+    /// mailbox to the end, may still have the rekey that fixes it); an
+    /// established rekey clears it.
     pub fn vault_keys_stale(&self) -> bool {
-        self.state.vault.rekey_refused_since.is_some_and(|t| self.clock.now() - t >= VAULT_KEYS_STALE_AFTER)
+        self.collected_all && self.state.vault.rekey_refused_since.is_some_and(|t| self.clock.now() - t >= VAULT_KEYS_STALE_AFTER)
     }
 
     /// Why identity links, or a rekey's identity, were refused since the
@@ -1724,6 +1731,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // the relay asked for (`retry_after`) stays.
         // Reset only after a good long-poll: a relay that answers the probe
         // but fails again keeps backing off (review L1).
+        let all = msgs.len() < POLL_MAX as usize;
         let fresh = self.evidence(since);
         if wait > 0 && fresh {
             self.collect_backoff = COLLECT_BACKOFF;
@@ -1770,6 +1778,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 return Err(e.into());
             }
         }
+        // Handled and stored: what a rekey in it changed is known now.
+        self.collected_all |= all;
         for id in acks {
             // Best effort: what isn't acked comes again, and is a duplicate.
             let _ = self.transport.ack(&self.state.relay_url, &id).await;

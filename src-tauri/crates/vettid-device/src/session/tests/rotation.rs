@@ -120,8 +120,8 @@ async fn a_refused_rekey_moves_no_key() {
 }
 
 /// A rotation missed and no links: rekeys are refused for the vault's
-/// identity; 24 hours on (also across a restart) the keys are stale; an
-/// established rekey clears it.
+/// identity; 24 hours on (also across a restart, once a collect got
+/// through) the keys are stale; an established rekey clears it.
 #[tokio::test]
 async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     let (relay, mut vault, faults, mut store) = paired().await;
@@ -141,7 +141,9 @@ async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     assert!(!s.vault_keys_stale(), "23 hours");
     drop(s);
     let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
-    assert!(s.vault_keys_stale(), "judged at open, from the stored time");
+    assert!(!s.vault_keys_stale(), "not before a collect got through");
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "from the stored time");
     // Now a rekey with the link: established, and it clears.
     vault.rotations = vec![a];
     vault.start_rekey().await;
@@ -165,7 +167,8 @@ async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(5));
     assert!(!s.vault_keys_stale());
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored at open, so 25 hours later it is stale");
 }
 
@@ -452,8 +455,58 @@ async fn a_refusal_time_ahead_is_brought_back_at_a_poll() {
     s.poll_now(&mut store).await.unwrap();
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(30));
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored");
+}
+
+/// The keys are judged only once a collect since the start got through and
+/// left nothing waiting: not with the relay out of reach at the start, nor
+/// after a full batch, behind which the rekey that fixes it may wait.
+#[tokio::test]
+async fn stale_keys_wait_for_a_collect_that_got_through() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
+    state.vault.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(25));
+    state.save(&mut store).unwrap();
+    // The relay out of reach at the start.
+    faults.lock().unwrap().collects = 3;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    for _ in 0..3 {
+        let _ = s.poll(&mut store).await;
+        assert!(!s.vault_keys_stale(), "nothing collected yet");
+    }
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "the mailbox read to its end");
+
+    // A full first batch, and the rekey behind it: not judged after the
+    // first. Without the links it is still refused (stale once read to the
+    // end); with every link so far it is established and clears it.
+    let mut links = Vec::new();
+    for fixed in [false, true] {
+        let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
+        state.vault.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(25));
+        state.save(&mut store).unwrap();
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        for i in 0..32 {
+            vault_deposit(&mut vault, event("test.event", &format!(r#"{{"n":{i}}}"#)), None).await;
+        }
+        links.push(vault.rotate(30 + u8::from(fixed)));
+        vault.rotations = if fixed { links.clone() } else { Vec::new() };
+        vault.start_rekey().await;
+        assert_eq!(s.poll(&mut store).await.unwrap().len(), 32, "a full batch");
+        assert!(!s.vault_keys_stale(), "the rekey may wait behind it, {fixed}");
+        s.poll(&mut store).await.unwrap();
+        if fixed {
+            let fin = vault.finish_rekey().await;
+            vault.deposit_raw(&fin).await;
+            s.poll(&mut store).await.unwrap();
+            assert!(!s.vault_keys_stale(), "established: cleared");
+            assert!(s.state.vault.rekey_refused_since.is_none());
+        } else {
+            assert!(s.vault_keys_stale(), "read to the end, still refused");
+        }
+    }
 }
 
 /// A save refused at open doesn't fail it: the stored notice is followed

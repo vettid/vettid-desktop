@@ -1,8 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { themeStore, setTheme, type Theme } from '../stores/theme';
-  import { sessionNotice } from '../stores/session';
-  import KeysWarning from '../components/KeysWarning.svelte';
+  import { sessionNotice, keysWarning } from '../stores/session';
   import { clearKept } from '../stores/conversations.svelte.js';
   import { logoutWiped } from '../conversationView.js';
 
@@ -96,7 +95,11 @@
       const result = await invoke<{ revoke_sent: boolean; local_wiped: boolean; notice?: string | null }>('logout');
       // Wiped here: the conversations' kept sends and drafts go too. Not
       // wiped, everything stays.
-      if (logoutWiped(result)) clearKept();
+      // The vault keys' warning goes with the pairing.
+      if (logoutWiped(result)) {
+        clearKept();
+        keysWarning.set(null);
+      }
       if (result?.revoke_sent && result?.local_wiped && !result?.notice) {
         logoutMessage = 'Logged out. Reloading…';
         setTimeout(() => window.location.reload(), 600);
@@ -236,7 +239,6 @@
 
     {:else if subPage === 'danger'}
       <h2>Danger zone</h2>
-      <KeysWarning inline />
       <p class="hint">
         Log out removes this desktop's pairing entirely. To end this desktop's
         session and keep the pairing, open the Session screen from the top-bar pill.

@@ -1100,6 +1100,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
     async fn status_once(&mut self) -> Result<StatusRead, AccessError> {
         self.last_attempt = Some(Utc::now());
         let r = self.access.read_status(&mut self.session, &mut self.store).await;
+        // The answer's wait may have handled identity links too.
+        self.log_rotation_refusals();
         let now = Utc::now();
         match &r {
             Ok(_) => {
@@ -1256,6 +1258,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -1286,6 +1290,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -1536,6 +1542,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             Err(_) => None,
         };
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -1670,6 +1678,9 @@ pub async fn refresh_round<T: Transport, C: Clock>(slot: &mut Option<Link<T, C>>
     if let Err(e) = link.refresh().await {
         log::info!("link: refresh: {}", e);
     }
+    // Whatever the refresh's requests handled, logged before a removal can
+    // take the link.
+    link.log_rotation_refusals();
     if link.unlinked() {
         let link = slot.take().expect("checked above");
         return Round::Unlinked { erased: link.erase() };
@@ -2091,6 +2102,39 @@ mod tests {
         assert_eq!(request_notice(&RequestFailed::Denied, None), REQUEST_DENIED_NOTICE);
         assert!(!answered(&AccessError::Session(SessionError::TimedOut)));
         assert!(answered(&AccessError::Vault("x".into())));
+    }
+
+    /// The snapshot carries the session's vault keys' flags (§3.4), with no
+    /// live session and through an ending one: a stored conflict at once,
+    /// and the vault's rekeys refused for its identity for a day once a
+    /// collect has got through.
+    #[tokio::test]
+    async fn the_snapshot_carries_the_vault_keys_flags() {
+        for (conflict, stale) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_vault, mut link) = FakeVault::paired_with_vault(dir.path(), false, |v| {
+                if stale {
+                    v.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(25));
+                }
+                if conflict {
+                    v.conflict = Some(vettid_vms::rotation::Conflict { old_ik: v.paired_ik, first: [1; 32], second: [2; 32] });
+                }
+            });
+            let snap = link.snapshot(Utc::now());
+            assert_eq!((snap.vault_conflict, snap.vault_keys_stale), (conflict, false), "before a collect");
+            // The status read collects; the fake vault names no session.
+            link.read_status_in_test().await;
+            let snap = link.snapshot(Utc::now());
+            assert!(!snap.active_at(Utc::now()));
+            assert_eq!((snap.vault_conflict, snap.vault_keys_stale), (conflict, stale));
+            let ending = snap.without_session();
+            assert_eq!((ending.vault_conflict, ending.vault_keys_stale), (conflict, stale), "an ending session keeps them");
+        }
+        // An hour short of the day: not yet.
+        let dir = tempfile::tempdir().unwrap();
+        let (_vault, mut link) = FakeVault::paired_with_vault(dir.path(), false, |v| v.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(23)));
+        link.read_status_in_test().await;
+        assert!(!link.snapshot(Utc::now()).vault_keys_stale);
     }
 
     /// The fake vault answers `vault.status` with a live session: the link
