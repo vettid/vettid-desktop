@@ -235,11 +235,11 @@ impl FakeVault {
             kem_seed: Zeroizing::new([6; 32]),
             relay_seed: Zeroizing::new([4; 32]),
             relay_url: VAULT_RELAY.into(),
-            vault: VaultRecord {
-                ik: vault_ik.verifying_key(),
-                kem: kem.public().clone(),
-                relay: RelayAddr { url: VAULT_RELAY.into(), mailbox: mailbox_id(&vault_relay.verifying_key()), pk: vault_relay.verifying_key() },
-            },
+            vault: VaultRecord::paired(
+                vault_ik.verifying_key(),
+                kem.public().clone(),
+                RelayAddr { url: VAULT_RELAY.into(), mailbox: mailbox_id(&vault_relay.verifying_key()), pk: vault_relay.verifying_key() },
+            ),
             vault_token: Zeroizing::new("test-token".into()),
             vault_token_exp: now + TimeDelta::days(20),
             issued_exp: now + TimeDelta::days(20),

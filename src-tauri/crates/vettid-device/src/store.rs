@@ -18,14 +18,17 @@ use vettid_vms::handshake::{EpochState, Policy, RelayAddr, ResponderState, Role}
 use vettid_vms::strict_json::{self, Builder, Object};
 use vettid_vms::suite::kem::PublicKey;
 use vettid_vms::suite::kid::Kid;
+use vettid_vms::rotation::{Conflict, Rotation, VaultKeys, MAX_SEEN};
 use vettid_vms::suite::EK_SIZE;
 use zeroize::Zeroizing;
 
 /// A stored direction: key, `recipient_kid`, `sender_kid`.
 type Direction = (Zeroizing<[u8; 32]>, Kid, Kid);
 
-/// The stored format's version.
-pub const STATE_VERSION: u64 = 1;
+/// The stored format's version. 2 adds the vault's identity links (§3.4):
+/// a build that reads only 1 refuses it rather than drop them on its next
+/// write. Version 1 reads as a store from before them.
+pub const STATE_VERSION: u64 = 2;
 
 /// A store's failure. Carries no stored content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,11 @@ pub enum StoreError {
     Io,
     /// What was read isn't a device state this build understands.
     Corrupt,
+    /// The vault's keys as stored don't check (`VaultKeys::load`): the
+    /// chain doesn't start at the key paired with, or doesn't verify, join
+    /// or end at the vault's key. Never read as freshly paired: the device
+    /// stops, and is paired again.
+    VaultKeys,
 }
 
 impl std::fmt::Display for StoreError {
@@ -41,6 +49,7 @@ impl std::fmt::Display for StoreError {
         f.write_str(match self {
             Self::Io => "device store: read or write failed",
             Self::Corrupt => "device store: unreadable state",
+            Self::VaultKeys => "device store: the vault's keys don't check",
         })
     }
 }
@@ -93,9 +102,39 @@ pub struct OutboxEntry {
 /// What this device knows of its vault.
 #[derive(Debug, Clone)]
 pub struct VaultRecord {
+    /// The vault's identity key now: the one paired with, or the last one
+    /// followed (§3.4).
     pub ik: VerifyingKey,
     pub kem: PublicKey,
     pub relay: RelayAddr,
+    /// The vault's identity key at pairing; `chain` starts there.
+    pub paired_ik: [u8; 32],
+    /// The identity links followed since pairing, in order, ending at `ik`
+    /// and `kem`.
+    pub chain: Vec<Rotation>,
+    /// The links kept as seen (§3.4.1 rule C), as [`VaultKeys::follow`]
+    /// gave them last.
+    pub seen_links: Vec<Rotation>,
+    /// A second successor of one of the vault's keys (§3.4.1 rule C): kept
+    /// until the member acts (it never clears by itself); the first
+    /// successor stays.
+    pub conflict: Option<Conflict>,
+    /// When a rekey was first refused for its identity or its links since
+    /// the last one established (§6.5): 24 hours on, the vault's keys are
+    /// stale ([`crate::session::Session::vault_keys_stale`]).
+    pub rekey_refused_since: Option<DateTime<Utc>>,
+}
+
+impl VaultRecord {
+    /// The record a pairing makes: no links yet.
+    pub fn paired(ik: VerifyingKey, kem: PublicKey, relay: RelayAddr) -> Self {
+        Self { paired_ik: ik.to_bytes(), ik, kem, relay, chain: Vec::new(), seen_links: Vec::new(), conflict: None, rekey_refused_since: None }
+    }
+
+    /// The vault's keys, checked ([`VaultKeys::load`]).
+    pub fn keys(&self) -> Result<VaultKeys, StoreError> {
+        VaultKeys::load(self.paired_ik, self.ik.to_bytes(), self.kem.clone(), self.chain.clone()).map_err(|_| StoreError::VaultKeys)
+    }
 }
 
 /// Everything the device keeps. Secret; `Debug` prints the phase only. A
@@ -343,6 +382,7 @@ impl DeviceState {
         // (it holds no raw control characters; U+2028 is 3 bytes, 6 escaped).
         let inbox: usize = self.inbox.iter().map(|i| (i.body.len() + i.id.len() + i.kind.len() + 512) * 2 + 32).sum();
         let unlinked = self.unlinked.as_ref().map_or(0, |r| r.len() * 6 + 32);
+        let links = (self.vault.chain.len() + self.vault.seen_links.len()) * 2560;
         let end = self.access_end.as_ref().map_or(0, |p| (p.id.len() + p.session_id.as_ref().map_or(0, String::len)) * 6 + 96);
         16 * 1024
             + self.vault_token.len()
@@ -351,6 +391,7 @@ impl DeviceState {
             + epochs
             + inbox
             + unlinked
+            + links
             + end
             + (self.seen.len() + self.seen_inner.len() + self.asked.len()) * 64
     }
@@ -411,7 +452,22 @@ impl DeviceState {
             .string("mailbox", &self.vault.relay.mailbox)
             .base64("pk", self.vault.relay.pk.as_bytes())
             .finish();
-        let vault = Builder::new().base64("ik", self.vault.ik.as_bytes()).base64("kem", self.vault.kem.as_bytes()).raw("relay", &relay).finish();
+        let statements = |l: &[Rotation]| format!("[{}]", l.iter().map(Rotation::marshal).collect::<Vec<_>>().join(","));
+        let mut vault = Builder::new()
+            .base64("ik", self.vault.ik.as_bytes())
+            .base64("kem", self.vault.kem.as_bytes())
+            .raw("relay", &relay)
+            .base64("paired_ik", &self.vault.paired_ik)
+            .raw("chain", &statements(&self.vault.chain))
+            .raw("seen_links", &statements(&self.vault.seen_links));
+        if let Some(c) = &self.vault.conflict {
+            let c = Builder::new().base64("old_ik", &c.old_ik).base64("first", &c.first).base64("second", &c.second).finish();
+            vault = vault.raw("conflict", &c);
+        }
+        if let Some(t) = self.vault.rekey_refused_since {
+            vault = vault.string("rekey_refused_since", &format_ts(t));
+        }
+        let vault = vault.finish();
         let times = |m: &BTreeMap<String, DateTime<Utc>>| {
             m.iter().fold(Builder::with_capacity(m.len() * 64 + 16), |b, (k, t)| b.string(k, &format_ts(*t))).finish()
         };
@@ -487,7 +543,7 @@ impl DeviceState {
     pub fn from_json(data: &[u8]) -> Result<Self, StoreError> {
         let c = |_| StoreError::Corrupt;
         let o = strict_json::parse_object(data).map_err(c)?;
-        o.uint("v", STATE_VERSION, STATE_VERSION).map_err(c)?;
+        let version = o.uint("v", 1, STATE_VERSION).map_err(c)?;
         let seed = |o: &Object<'_>, n: &str| -> Result<Zeroizing<[u8; 32]>, StoreError> {
             let b = Zeroizing::new(o.base64(n, Some(32)).map_err(c)?);
             Ok(Zeroizing::new(b[..].try_into().expect("checked length")))
@@ -514,11 +570,46 @@ impl DeviceState {
         let r = v.object("relay", 2).map_err(c)?;
         let relay = RelayAddr { url: r.string("url").map_err(c)?, mailbox: r.string("mailbox").map_err(c)?, pk: vk(&r, "pk")? };
         relay.validate().map_err(|_| StoreError::Corrupt)?;
-        let vault = VaultRecord {
-            ik: vk(&v, "ik")?,
-            kem: PublicKey::parse(&v.base64("kem", Some(EK_SIZE)).map_err(c)?).map_err(|_| StoreError::Corrupt)?,
-            relay,
+        let ik = vk(&v, "ik")?;
+        let kem = PublicKey::parse(&v.base64("kem", Some(EK_SIZE)).map_err(c)?).map_err(|_| StoreError::Corrupt)?;
+        const LINK_FIELDS: [&str; 5] = ["paired_ik", "chain", "seen_links", "conflict", "rekey_refused_since"];
+        let vault = if version == 1 {
+            // From before the links: none of their fields, and the key now
+            // is the one paired with.
+            if LINK_FIELDS.iter().any(|n| v.has(n)) {
+                return Err(StoreError::Corrupt);
+            }
+            VaultRecord::paired(ik, kem, relay)
+        } else {
+            // The key paired with is never made up: without it, the links
+            // can't be checked.
+            if !v.has("paired_ik") {
+                return Err(StoreError::VaultKeys);
+            }
+            let k32 = |o: &Object<'_>, n: &str| -> Result<[u8; 32], StoreError> { o.base64(n, Some(32)).map_err(c)?.try_into().map_err(|_| StoreError::Corrupt) };
+            let links = |n: &str| -> Result<Vec<Rotation>, StoreError> {
+                let raw = v.array(n).map_err(c)?;
+                raw.iter().map(|r| Rotation::parse(r).map_err(|_| StoreError::Corrupt)).collect()
+            };
+            let conflict = match v.get("conflict") {
+                None => None,
+                Some(_) => {
+                    let x = v.object("conflict", 2).map_err(c)?;
+                    Some(Conflict { old_ik: k32(&x, "old_ik")?, first: k32(&x, "first")?, second: k32(&x, "second")? })
+                }
+            };
+            let rekey_refused_since = match v.opt_string("rekey_refused_since").map_err(c)? {
+                None => None,
+                Some(t) => Some(parse_ts(&t).ok_or(StoreError::Corrupt)?),
+            };
+            let seen_links = links("seen_links")?;
+            if seen_links.len() > MAX_SEEN {
+                return Err(StoreError::Corrupt);
+            }
+            VaultRecord { ik, kem, relay, paired_ik: k32(&v, "paired_ik")?, chain: links("chain")?, seen_links, conflict, rekey_refused_since }
         };
+        // Checked as it is read: a chain that doesn't check is never used.
+        vault.keys()?;
         let epoch = parse_epoch(&o.object("epoch", 1).map_err(c)?, 1)?;
         // Absent (a state stored before F3) is none.
         let retired = list(&o, "retired", |r| Ok((parse_epoch(&r.object("epoch", 1).map_err(c)?, 1)?, time(r, "until")?)))?;

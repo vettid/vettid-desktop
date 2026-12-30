@@ -610,6 +610,7 @@ impl Vault {
             suites: vec![2],
             profile: None,
             sas_commit: None,
+            rotations: Vec::new(),
         }
         .marshal()
         .unwrap();

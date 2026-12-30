@@ -96,6 +96,12 @@ pub struct Conflict {
     pub second: [u8; IK_SIZE],
 }
 
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conflict")
+    }
+}
+
 impl std::fmt::Debug for RotationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
