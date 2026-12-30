@@ -111,6 +111,11 @@ pub enum CallError {
     /// The vault answered with an error: one of a few known codes, or
     /// "other".
     Vault(&'static str),
+    /// A call is placed or answered here already.
+    Busy,
+    /// This side's own arguments are not valid (a `call_id` that is no
+    /// ULID or was used, an empty or too long SDP): nothing was sent.
+    Invalid,
 }
 
 impl std::fmt::Display for CallError {
@@ -124,6 +129,8 @@ impl std::fmt::Display for CallError {
             Self::Malformed => f.write_str("call: the vault's message doesn't check out"),
             Self::Held => f.write_str("call: the vault is held"),
             Self::Vault(code) => write!(f, "call: the vault answered {code}"),
+            Self::Busy => f.write_str("call: a call is in progress"),
+            Self::Invalid => f.write_str("call: invalid call arguments"),
         }
     }
 }
@@ -431,6 +438,8 @@ pub struct NotConfirmed {
     /// The offer, if the member may answer again.
     pub again: Option<Box<Incoming>>,
 }
+
+pub mod engine;
 
 #[cfg(test)]
 mod tests;
