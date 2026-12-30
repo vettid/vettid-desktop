@@ -50,6 +50,7 @@ use super::initiator::{Os, Randomness};
 use super::messages::{Fin, Init, Resp};
 use super::schedule::{sign_resp, th, th1, verify_fin, Schedule};
 use super::{check_chosen, validate_offer, HandshakeError, Purpose, TYPE_FIN, TYPE_INIT, TYPE_RESP};
+use crate::rotation::Rotation;
 use crate::envelope::{new_ulid, Envelope, EnvelopeError, Inner, Mode, MAX_CLOCK_SKEW_FUTURE, MAX_DURABLE_AGE};
 use crate::suite::kid::{Kid, ANONYMOUS};
 use crate::suite::{check_suite, KEY_SIZE, LABEL_HS_KE};
@@ -170,11 +171,42 @@ pub fn answer_rekey(raw: &[u8], inner: &Inner, current: &Epoch, cfg: &RekeyConfi
     answer_rekey_with(raw, inner, current, cfg, &mut Os)
 }
 
+/// As [`answer_rekey`], for an `hs.init` that may carry `rotations` (S8).
+/// `resolve` gets them (empty when absent) once every check that doesn't
+/// depend on them has passed (§3.4.1 rule C, 0.87.0), and gives the
+/// initiator's identity they lead to (`cfg.peer_ik` when there are none),
+/// or refuses; `from.ik` must then equal it. It is not called for an
+/// `hs.init` refused before, so the caller records nothing for one. It
+/// stores nothing itself: the caller keeps what it resolved only if this
+/// returns `Ok`.
+pub fn answer_rekey_following(
+    raw: &[u8],
+    inner: &Inner,
+    current: &Epoch,
+    cfg: &RekeyConfig,
+    resolve: impl FnOnce(&[Rotation]) -> Result<VerifyingKey, HandshakeError>,
+) -> Result<(Responder, Vec<u8>), HandshakeError> {
+    answer_rekey_resolving(raw, inner, current, cfg, resolve, &mut Os)
+}
+
 pub(super) fn answer_rekey_with(
     raw: &[u8],
     inner: &Inner,
     current: &Epoch,
     cfg: &RekeyConfig,
+    rng: &mut impl Randomness,
+) -> Result<(Responder, Vec<u8>), HandshakeError> {
+    // With no following, links are refused: the identity on record only.
+    let on_record = |links: &[Rotation]| if links.is_empty() { Ok(cfg.peer_ik) } else { Err(HandshakeError::Identity) };
+    answer_rekey_resolving(raw, inner, current, cfg, on_record, rng)
+}
+
+fn answer_rekey_resolving(
+    raw: &[u8],
+    inner: &Inner,
+    current: &Epoch,
+    cfg: &RekeyConfig,
+    resolve: impl FnOnce(&[Rotation]) -> Result<VerifyingKey, HandshakeError>,
     rng: &mut impl Randomness,
 ) -> Result<(Responder, Vec<u8>), HandshakeError> {
     if cfg.policy.max_age <= chrono::TimeDelta::zero() && cfg.policy.max_messages == 0 {
@@ -203,10 +235,13 @@ pub(super) fn answer_rekey_with(
     if cfg.collect_sender.as_bytes() != body.from.relay.pk.as_bytes() || cfg.collect_sender.as_bytes() != cfg.peer_relay_key.as_bytes() {
         return Err(HandshakeError::Sender);
     }
-    if body.from.ik.as_bytes() != cfg.peer_ik.as_bytes() {
+    let chosen = negotiate(&body.suites, cfg.pinned_suite)?;
+    // Last, the identity: from.ik is the one on record, or the one the
+    // rotations lead to from it.
+    let ik = resolve(&body.rotations)?;
+    if body.from.ik.as_bytes() != ik.as_bytes() {
         return Err(HandshakeError::Identity);
     }
-    let chosen = negotiate(&body.suites, cfg.pinned_suite)?;
     let ks = current.rk()?;
     let id = match &cfg.id {
         Some(id) => id.clone(),
@@ -593,6 +628,58 @@ mod tests {
         assert!(negotiate(&[2], 3).is_err(), "below the pin");
         assert_eq!(negotiate(&[1, 2], 0), Err(HandshakeError::Suite(crate::suite::SuiteError::Suite1)));
         assert_eq!(negotiate(&[], 0), Err(HandshakeError::Body));
+    }
+
+    /// `rotations` are given to the resolver only once the checks that
+    /// don't depend on them pass, and `from.ik` must be the key it gives.
+    #[test]
+    fn rotations_are_resolved_last() {
+        use crate::rotation::tests::link;
+        let with_links = |inner: &mut Inner| {
+            let mut body: serde_json::Value = serde_json::from_str(&inner.body).unwrap();
+            let links: Vec<serde_json::Value> = [link(1, 2), link(2, 3)].iter().map(|l| serde_json::from_str(&l.marshal()).unwrap()).collect();
+            body["rotations"] = serde_json::json!(links);
+            inner.body = Zeroizing::new(serde_json::to_string(&body).unwrap());
+        };
+        // Given the links; its key is the one from.ik must equal.
+        let mut s = setup();
+        let (raw, mut inner) = open_init(&mut s);
+        with_links(&mut inner);
+        let mut got = 0;
+        let vault = s.cfg.peer_ik;
+        let r = answer_rekey_resolving(&raw, &inner, &s.old, &s.cfg, |l| { got = l.len(); Ok(vault) }, &mut s.rng);
+        assert!(r.is_ok());
+        assert_eq!(got, 2);
+        let stranger = SigningKey::from_bytes(&[9; 32]).verifying_key();
+        let mut s = setup();
+        let (raw, mut inner) = open_init(&mut s);
+        with_links(&mut inner);
+        assert_eq!(answer_rekey_resolving(&raw, &inner, &s.old, &s.cfg, |_| Ok(stranger), &mut s.rng).unwrap_err(), HandshakeError::Identity);
+        // Its refusal is the rekey's.
+        let mut s = setup();
+        let (raw, inner) = open_init(&mut s);
+        assert_eq!(answer_rekey_resolving(&raw, &inner, &s.old, &s.cfg, |_| Err(HandshakeError::Body), &mut s.rng).unwrap_err(), HandshakeError::Body);
+        // Not asked when an earlier check refuses: sender, ctx, suite.
+        for why in ["sender", "ctx", "suite"] {
+            let mut s = setup();
+            let (raw, mut inner) = open_init(&mut s);
+            with_links(&mut inner);
+            match why {
+                "sender" => s.cfg.collect_sender = stranger,
+                "ctx" => {
+                    let ctx = epoch_ctx(&vectors::hex(&s.v["old_epoch"]["epoch_id_hex"]));
+                    inner.body = Zeroizing::new(inner.body.replace(&ctx, &epoch_ctx(&[0; 16])));
+                }
+                _ => s.cfg.pinned_suite = 3,
+            }
+            let r = answer_rekey_resolving(&raw, &inner, &s.old, &s.cfg, |_| panic!("asked after a refusal: {why}"), &mut s.rng);
+            assert!(r.is_err(), "{why}");
+        }
+        // Without following (answer_rekey), links are refused.
+        let mut s = setup();
+        let (raw, mut inner) = open_init(&mut s);
+        with_links(&mut inner);
+        assert_eq!(answer_rekey_with(&raw, &inner, &s.old, &s.cfg, &mut s.rng).unwrap_err(), HandshakeError::Identity);
     }
 
     /// A rekey is accepted only from the vault on record, for the current

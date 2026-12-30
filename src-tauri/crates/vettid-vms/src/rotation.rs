@@ -254,18 +254,22 @@ pub fn parse_notice(body: &str) -> Result<Vec<Rotation>, RotationError> {
     if !o.has("rotations") {
         return Ok(vec![one]);
     }
-    let raw = o.array("rotations").map_err(|_| RotationError::Body)?;
-    if raw.is_empty() {
-        return Ok(vec![one]);
-    }
-    if raw.len() > MAX_ROTATIONS {
-        return Err(RotationError::Body);
-    }
-    let links = raw.iter().map(|r| Rotation::parse(r)).collect::<Result<Vec<_>, _>>()?;
-    if links.last().expect("not empty").marshal() != one.marshal() {
+    let links = parse_links(&o.array("rotations").map_err(|_| RotationError::Body)?)?;
+    let Some(last) = links.last() else { return Ok(vec![one]) };
+    if last.marshal() != one.marshal() {
         return Err(RotationError::Body);
     }
     Ok(links)
+}
+
+/// The statements of a `rotations` array (an `identity.rotate`'s, or a
+/// rekey `hs.init`'s, §6.2, S8): at most [`MAX_ROTATIONS`], each parsed,
+/// none verified. An empty one reads as absent.
+pub fn parse_links(raw: &[&str]) -> Result<Vec<Rotation>, RotationError> {
+    if raw.len() > MAX_ROTATIONS {
+        return Err(RotationError::Body);
+    }
+    raw.iter().map(|r| Rotation::parse(r)).collect()
 }
 
 /// The vault's keys as this device holds them: its identity key, its KEM
@@ -486,4 +490,4 @@ impl VaultKeys {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

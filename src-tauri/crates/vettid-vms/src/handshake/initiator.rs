@@ -173,6 +173,7 @@ impl Initiator {
             suites: cfg.suites.clone(),
             profile: cfg.profile.clone(),
             sas_commit: n_i.as_ref().map(|n| sas_commit(n)),
+            rotations: Vec::new(),
         };
         let id = match &cfg.id {
             Some(id) => id.clone(),

@@ -4,15 +4,15 @@
 use super::*;
 use crate::suite::kem::PrivateKey as KemPrivateKey;
 
-fn ik(n: u8) -> SigningKey {
+pub(crate) fn ik(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
-fn kem(n: u8) -> KemPublicKey {
+pub(crate) fn kem(n: u8) -> KemPublicKey {
     KemPrivateKey::from_seed(&[n; 32]).unwrap().public().clone()
 }
 
-fn link(from: u8, to: u8) -> Rotation {
+pub(crate) fn link(from: u8, to: u8) -> Rotation {
     Rotation::create(&ik(from), &ik(to), &kem(to)).unwrap()
 }
 

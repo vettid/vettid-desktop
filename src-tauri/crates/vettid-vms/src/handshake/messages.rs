@@ -12,6 +12,7 @@ use super::{validate_offer, HandshakeError, Purpose, MAX_CTX_LEN, MAX_PROFILE_LE
 use crate::strict_json::{self, as_uint, compact_object, Builder, Object};
 use crate::suite::kem::PublicKey;
 use crate::suite::EK_SIZE;
+use crate::rotation::{parse_links, Rotation};
 
 const BODY: HandshakeError = HandshakeError::Body;
 
@@ -46,6 +47,11 @@ pub struct Init {
     /// `SHA-256("vettid/vms/2/sas-commit" || n_I)`, exactly for purposes
     /// with a SAS.
     pub sas_commit: Option<[u8; SAS_NONCE_SIZE]>,
+    /// A rekey's `rotations` (S8): the initiator's identity links from the
+    /// signer of the epoch it rekeys, parsed, not verified; empty when
+    /// absent (an empty array reads as absent). Other purposes refuse it
+    /// here (a reconnect's are not taken by this device).
+    pub rotations: Vec<Rotation>,
 }
 
 /// The `hs.resp` body. `Debug` leaves out the tokens.
@@ -238,6 +244,9 @@ impl Init {
         check_token(tr, &self.token)?;
         check_token(rr, &self.reconnect_token)?;
         validate_offer(&self.suites)?;
+        if !self.rotations.is_empty() && self.purpose != Purpose::Rekey {
+            return Err(BODY);
+        }
         if let Some(p) = &self.profile {
             if !(self.purpose.is_pairing() || self.purpose == Purpose::Connection) || p.len() > MAX_PROFILE_LEN {
                 return Err(BODY);
@@ -269,13 +278,17 @@ impl Init {
         if let Some(c) = &self.sas_commit {
             b = b.base64("sas_commit", c);
         }
+        if !self.rotations.is_empty() {
+            let links: Vec<String> = self.rotations.iter().map(Rotation::marshal).collect();
+            b = b.raw("rotations", &format!("[{}]", links.join(",")));
+        }
         Ok(b.finish())
     }
 
     /// Parse and check a body (on its own: level 1).
     pub fn parse(body: &str) -> Result<Self, HandshakeError> {
         let o = strict_json::parse_object(body.as_bytes()).map_err(|_| BODY)?;
-        refuse(&o, &["rotations", "device_attest", "api_key", "unlock_secret"])?;
+        refuse(&o, &["device_attest", "api_key", "unlock_secret"])?;
         let purpose = Purpose::parse(&o.string("purpose").map_err(|_| BODY)?).ok_or(BODY)?;
         let suites = o
             .array("suites")
@@ -302,6 +315,12 @@ impl Init {
             suites,
             profile,
             sas_commit: opt_nonce(&o, "sas_commit")?,
+            rotations: match o.get("rotations") {
+                None => Vec::new(),
+                // Only a rekey's, even empty.
+                Some(_) if purpose != Purpose::Rekey => return Err(BODY),
+                Some(_) => parse_links(&o.array("rotations").map_err(|_| BODY)?).map_err(|_| BODY)?,
+            },
         };
         init.validate()?;
         Ok(init)
@@ -436,6 +455,38 @@ mod tests {
         let rekey = with(&|m| { m.insert("purpose".into(), json!("rekey")); m.remove("sas_commit"); m.remove("token"); }).unwrap();
         assert_eq!((rekey.purpose, rekey.sas_commit), (Purpose::Rekey, None));
         assert!(with(&|m| { m.insert("purpose".into(), json!("rekey")); m.insert("profile".into(), json!({})); m.remove("sas_commit"); }).is_err());
+    }
+
+    #[test]
+    fn a_rekey_takes_rotations() {
+        use crate::rotation::{tests::link, MAX_ROTATIONS};
+        use serde_json::json;
+        let body = init_body();
+        let rekey = |rotations: serde_json::Value| {
+            let mut m: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&body).unwrap();
+            m.insert("purpose".into(), json!("rekey"));
+            m.remove("sas_commit");
+            m.remove("token");
+            m.insert("rotations".into(), rotations);
+            Init::parse(&serde_json::to_string(&m).unwrap())
+        };
+        let links: Vec<serde_json::Value> = (1..=3).map(|i| serde_json::from_str(&link(i, i + 1).marshal()).unwrap()).collect();
+        let i = rekey(json!(links)).unwrap();
+        assert_eq!(i.rotations.len(), 3);
+        assert_eq!(Init::parse(&i.marshal().unwrap()).unwrap().rotations.len(), 3, "round trips");
+        assert!(rekey(json!([])).unwrap().rotations.is_empty(), "empty reads as absent");
+        assert!(!rekey(json!([])).unwrap().marshal().unwrap().contains("rotations"));
+        // 32 links fit (about 63 KB); 33 don't.
+        let many: Vec<serde_json::Value> = (1..=33).map(|i| serde_json::from_str(&link(i, i + 1).marshal()).unwrap()).collect();
+        assert_eq!(rekey(json!(many[..MAX_ROTATIONS])).unwrap().rotations.len(), MAX_ROTATIONS);
+        assert_eq!(rekey(json!(many)).err(), Some(BODY));
+        // A statement that doesn't parse, or isn't an object.
+        let mut bad = links[0].clone();
+        bad["v"] = json!(2);
+        assert_eq!(rekey(json!([bad])).err(), Some(BODY));
+        assert_eq!(rekey(json!(["x"])).err(), Some(BODY));
+        assert_eq!(rekey(json!({})).err(), Some(BODY));
+        assert_eq!(rekey(json!(null)).err(), Some(BODY));
     }
 
     #[test]
