@@ -9,19 +9,22 @@
 //! sig_new = Ed25519(new_ik, "vettid/vms/2/rotate" || m)
 //! ```
 //!
-//! [`follow`] resolves the links a notice carries against what the device
-//! already followed (its stored `ik` and chain): leading links already
-//! followed are skipped and must end at the stored `ik`; the first new link
-//! starts at the stored `ik`; each link starts where the one before ended;
-//! at most 32 links; never back to a key already held. A second valid
-//! successor of a key ([`RotationError::Conflict`]) comes before every
-//! other refusal: two copies of the vault are rotating, and the device
-//! keeps neither (what it then does is the session's, not this module's).
+//! [`VaultKeys`] is what the device trusts: the vault's `ik`, its `kem`
+//! and the chain of links followed since pairing, checked whenever it is
+//! made. [`VaultKeys::follow`] takes a notice's links against it and the
+//! links kept as seen: the order and the rules are on that function.
 //!
-//! A [`RotationError::Body`] or [`RotationError::Chain`] is also what a
-//! notice delivered out of order gets (a later chain followed first makes
-//! an earlier notice end behind the stored `ik`): its caller drops it.
-//! Only a conflict is evidence of anything.
+//! **A conflict** (§3.4.1 rule C, "Between a vault and its own device or
+//! agent", where nothing suspends): a second valid successor of one of the
+//! vault's keys. The first successor, followed or seen, stays; the second
+//! is refused, and the app shows a lasting warning, across restarts. Two
+//! copies of the vault are rotating.
+//!
+//! **Any other refusal** is dropped by the caller, with a fixed log code
+//! and no keys. A copy of a notice already followed is not one: it gives
+//! nothing to follow. A real gap (a chain from a key this device never
+//! held) leaves the device on its key while the vault's rekeys fail; the
+//! session says so to the member when they keep failing.
 //!
 //! Stricter than the vault's own reference device (`client/client.go`),
 //! as the spec's text is: a chain whose leading links weren't followed
@@ -30,6 +33,14 @@
 //! `rotations` that isn't an array, or whose last link isn't `rotation`,
 //! is refused rather than ignored; and a link back to a key already held
 //! is refused.
+//!
+//! For the session that uses this: only links from a message opened under
+//! the vault's session count; the new keys, the chain and the seen links
+//! are stored in one write before the ack and before any rekey is judged;
+//! a rekey's `hs.init` carries `rotations` (S8), which the handshake must
+//! then take rather than refuse; a notice of 8 links or more is larger
+//! than the inbox's body limit; and a desktop paired before this starts
+//! from [`VaultKeys::paired`] with a notice possibly already in its inbox.
 //!
 //! Pure functions: nothing here stores, sends or logs. The keys are public
 //! keys; nothing here is secret.
@@ -43,23 +54,30 @@ use crate::suite::{check_suite, sign, EK_SIZE, LABEL_ROTATE, SUITE_2};
 /// The most links a chain may carry (§3.4).
 pub const MAX_ROTATIONS: usize = 32;
 
+/// The largest statement read: one is about 2 KB.
+pub const MAX_STATEMENT_BYTES: usize = 4 * 1024;
+
+/// The largest notice read: `rotation` and 32 links are about 66 KB.
+pub const MAX_NOTICE_BYTES: usize = 80 * 1024;
+
 const IK_SIZE: usize = 32;
 const SIG_SIZE: usize = 64;
 
 /// Why a notice or a chain was refused.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RotationError {
-    /// Not a well-formed statement or notice: a missing member, a
-    /// wrong `v` or `suite`, a key that doesn't parse, an empty or
-    /// over-long chain.
+    /// Not a well-formed statement or notice: too large, a missing
+    /// member, a wrong `v` or `suite`, a key that doesn't parse, an empty
+    /// or over-long chain.
     Body,
     /// A signature that doesn't verify, or `old_ik` = `new_ik`.
     Signature,
     /// The links don't make a chain from the stored `ik`: they don't join,
-    /// start elsewhere, return to a key already held, or skip links that
-    /// don't end at the stored `ik`.
+    /// repeat a key, start elsewhere, return to a key already held, or
+    /// skip links that don't end at the stored `ik`; or a stored chain
+    /// that doesn't hold together.
     Chain,
-    /// Two valid statements give one key two successors.
+    /// Two valid statements give one of the vault's keys two successors.
     Conflict(Conflict),
 }
 
@@ -68,10 +86,9 @@ pub enum RotationError {
 pub struct Conflict {
     /// The key with two successors.
     pub old_ik: [u8; IK_SIZE],
-    /// The successor met first: one already followed, or the earlier one
-    /// in the notice.
+    /// The successor recorded first, followed or seen: it stays.
     pub first: [u8; IK_SIZE],
-    /// The other successor.
+    /// The other successor: refused.
     pub second: [u8; IK_SIZE],
 }
 
@@ -156,6 +173,9 @@ impl Rotation {
     /// their exact types and sizes, `v` 1 and `suite` 2. Other members are
     /// ignored, as the vault's parser ignores them. It does not verify it.
     pub fn parse(raw: &str) -> Result<Self, RotationError> {
+        if raw.len() > MAX_STATEMENT_BYTES {
+            return Err(RotationError::Body);
+        }
         let o = strict_json::parse_object(raw.as_bytes()).map_err(|_| RotationError::Body)?;
         Self::from_object(&o)
     }
@@ -222,6 +242,9 @@ impl Rotation {
 /// `rotations`, the whole chain since the epoch's signer, when present and
 /// not empty. Then the last of `rotations` must be `rotation`.
 pub fn parse_notice(body: &str) -> Result<Vec<Rotation>, RotationError> {
+    if body.len() > MAX_NOTICE_BYTES {
+        return Err(RotationError::Body);
+    }
     let o = strict_json::parse_object(body.as_bytes()).map_err(|_| RotationError::Body)?;
     let one = Rotation::from_object(&o.object("rotation", 1).map_err(|_| RotationError::Body)?)?;
     if !o.has("rotations") {
@@ -241,71 +264,171 @@ pub fn parse_notice(body: &str) -> Result<Vec<Rotation>, RotationError> {
     Ok(links)
 }
 
-/// What following a chain gives: the new keys and the links to append to
-/// the stored chain.
-#[derive(Debug)]
-pub struct Followed {
-    /// The vault's identity key now.
-    pub ik: [u8; IK_SIZE],
-    /// Its KEM key now: the last new link's `new_kem`.
-    pub kem: KemPublicKey,
-    /// The links followed, in order, to append to the stored chain.
-    pub links: Vec<Rotation>,
+/// The vault's keys as this device holds them: its identity key, its KEM
+/// key, and the links it followed from the key it paired with, in order.
+/// Made only by [`VaultKeys::paired`], by [`VaultKeys::load`], which checks
+/// a stored chain, or by [`VaultKeys::follow`]: every link in it verifies
+/// and they join, end at `ik` and `kem`, and never repeat a key.
+#[derive(Clone)]
+pub struct VaultKeys {
+    ik: [u8; IK_SIZE],
+    kem: KemPublicKey,
+    chain: Vec<Rotation>,
 }
 
-/// Follows `links` from the stored `ik`, against `known`, the links
-/// already followed (the stored chain, in order, its first link's `old_ik`
-/// the key paired with). `Ok(None)`: every link was already followed.
-///
-/// The order of the checks: a second valid successor of a key, against
-/// `known` or within `links`, first ([`RotationError::Conflict`]); then
-/// every signature; then the chain rules.
-pub fn follow(ik: &[u8; IK_SIZE], known: &[Rotation], links: &[Rotation]) -> Result<Option<Followed>, RotationError> {
-    if links.is_empty() || links.len() > MAX_ROTATIONS {
-        return Err(RotationError::Body);
+impl std::fmt::Debug for VaultKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultKeys").field("kem", &self.kem).field("links", &self.chain.len()).finish_non_exhaustive()
     }
-    let valid: Vec<bool> = links.iter().map(|l| l.verify().is_ok()).collect();
-    // One successor per key: the followed links, then the notice's valid
-    // ones in order.
-    let mut successors: Vec<(&[u8; IK_SIZE], &[u8; IK_SIZE])> = known.iter().map(|k| (&k.old_ik, &k.new_ik)).collect();
-    for (l, _) in links.iter().zip(&valid).filter(|(_, v)| **v) {
-        match successors.iter().find(|(old, _)| *old == &l.old_ik) {
-            Some((_, first)) if *first != &l.new_ik => {
-                return Err(RotationError::Conflict(Conflict { old_ik: l.old_ik, first: **first, second: l.new_ik }));
+}
+
+/// The outcome of [`VaultKeys::follow`].
+#[derive(Debug)]
+pub struct Followed {
+    /// The vault's keys now (`Some`), or nothing to follow (`None`: every
+    /// link was followed already, as in a late copy of a notice); or why
+    /// the notice was refused.
+    pub outcome: Result<Option<VaultKeys>, RotationError>,
+    /// Links to keep as **seen** (§3.4.1 rule C), whatever the outcome:
+    /// valid links not followed, each the first successor recorded for
+    /// its `old_ik`. A later link giving one of these keys another
+    /// successor is a conflict once the key is the vault's. The caller
+    /// stores them with the keys and passes them back.
+    pub seen: Vec<Rotation>,
+}
+
+impl VaultKeys {
+    /// The keys a device paired with: no links yet.
+    pub fn paired(ik: [u8; IK_SIZE], kem: KemPublicKey) -> Self {
+        Self { ik, kem, chain: Vec::new() }
+    }
+
+    /// Keys stored with their chain, checked again: every link verifies,
+    /// they join, never repeat a key, and the last ends at `ik` and `kem`.
+    pub fn load(ik: [u8; IK_SIZE], kem: KemPublicKey, chain: Vec<Rotation>) -> Result<Self, RotationError> {
+        let Some(last) = chain.last() else { return Ok(Self::paired(ik, kem)) };
+        if last.new_ik != ik || !last.new_kem.ct_eq(&kem) {
+            return Err(RotationError::Chain);
+        }
+        let mut keys = vec![&chain[0].old_ik];
+        for (i, l) in chain.iter().enumerate() {
+            l.verify()?;
+            if i > 0 && l.old_ik != chain[i - 1].new_ik || keys.contains(&&l.new_ik) {
+                return Err(RotationError::Chain);
             }
-            Some(_) => {}
-            None => successors.push((&l.old_ik, &l.new_ik)),
+            keys.push(&l.new_ik);
+        }
+        Ok(Self { ik, kem, chain })
+    }
+
+    pub fn ik(&self) -> &[u8; IK_SIZE] {
+        &self.ik
+    }
+
+    pub fn kem(&self) -> &KemPublicKey {
+        &self.kem
+    }
+
+    /// The links followed, from the key paired with.
+    pub fn chain(&self) -> &[Rotation] {
+        &self.chain
+    }
+
+    /// The vault's keys: the one paired with and every one followed since.
+    fn own(&self) -> Vec<&[u8; IK_SIZE]> {
+        match self.chain.first() {
+            None => vec![&self.ik],
+            Some(first) => std::iter::once(&first.old_ik).chain(self.chain.iter().map(|l| &l.new_ik)).collect(),
         }
     }
-    if valid.contains(&false) {
-        return Err(RotationError::Signature);
-    }
-    // Leading links already followed: they join, and end at the stored ik.
-    let skipped = links.iter().take_while(|l| known.iter().any(|k| k.same_link(l))).count();
-    for (i, l) in links[..skipped].iter().enumerate() {
-        if i > 0 && l.old_ik != links[i - 1].new_ik {
-            return Err(RotationError::Chain);
+
+    /// Follows the links of a notice ([`parse_notice`]), with `seen`, the
+    /// links kept as seen so far.
+    ///
+    /// 1. **The evidence:** the links up to the first that doesn't verify
+    ///    (or has `old_ik` = `new_ik`), doesn't join the one before, or
+    ///    repeats a key (the first `old_ik`, then each `new_ik`). Only
+    ///    these are seen; nothing after them.
+    /// 2. **Rule C** over the evidence: a link whose `old_ik` is the
+    ///    vault's (a key paired with or followed, or reached from one by
+    ///    the evidence before it) and that already has a followed or seen
+    ///    successor other than its `new_ik` is a [`RotationError::Conflict`]:
+    ///    the first successor stays, and this one is refused. Another
+    ///    second successor, of a key that isn't the vault's, is neither a
+    ///    conflict nor kept.
+    /// 3. Then a fault in the links refuses the notice.
+    /// 4. **Following:** links all followed already: nothing. Otherwise
+    ///    leading followed links must end at `ik`, and the new ones start
+    ///    there, join, and reach no key the vault held.
+    pub fn follow(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
+        let refused = |e: RotationError, seen: Vec<Rotation>| Followed { outcome: Err(e), seen };
+        if links.is_empty() || links.len() > MAX_ROTATIONS {
+            return refused(RotationError::Body, Vec::new());
         }
-    }
-    if skipped > 0 && links[skipped - 1].new_ik != *ik {
-        return Err(RotationError::Chain);
-    }
-    if skipped == links.len() {
-        return Ok(None);
-    }
-    // The new links: from the stored ik, joined, to no key already held.
-    let mut held: Vec<&[u8; IK_SIZE]> = known.iter().flat_map(|k| [&k.old_ik, &k.new_ik]).collect();
-    held.push(ik);
-    let mut cur = ik;
-    for l in &links[skipped..] {
-        if &l.old_ik != cur || held.contains(&&l.new_ik) {
-            return Err(RotationError::Chain);
+        // 1. The evidence.
+        let mut evidence = 0;
+        let mut fault = None;
+        let mut keys = vec![&links[0].old_ik];
+        for (i, l) in links.iter().enumerate() {
+            if l.verify().is_err() {
+                fault = Some(RotationError::Signature);
+                break;
+            }
+            if i > 0 && l.old_ik != links[i - 1].new_ik || keys.contains(&&l.new_ik) {
+                fault = Some(RotationError::Chain);
+                break;
+            }
+            keys.push(&l.new_ik);
+            evidence = i + 1;
         }
-        held.push(&l.new_ik);
-        cur = &l.new_ik;
+        // 2. Rule C.
+        let successors: Vec<(&[u8; IK_SIZE], &[u8; IK_SIZE])> = self.chain.iter().chain(seen.iter().filter(|s| s.verify().is_ok())).map(|l| (&l.old_ik, &l.new_ik)).collect();
+        let mut ours = self.own();
+        let mut new_seen = Vec::new();
+        for l in &links[..evidence] {
+            let mine = ours.contains(&&l.old_ik);
+            match successors.iter().find(|(old, _)| *old == &l.old_ik) {
+                Some((_, first)) if *first != &l.new_ik => {
+                    if mine {
+                        let c = Conflict { old_ik: l.old_ik, first: **first, second: l.new_ik };
+                        return refused(RotationError::Conflict(c), new_seen);
+                    }
+                }
+                Some(_) => {}
+                // The evidence names each old_ik once (it joins, with no
+                // key twice), so no later link of it meets this one.
+                None => new_seen.push(l.clone()),
+            }
+            if mine && !ours.contains(&&l.new_ik) {
+                ours.push(&l.new_ik);
+            }
+        }
+        // 3. A fault.
+        if let Some(e) = fault {
+            return refused(e, new_seen);
+        }
+        // 4. Following.
+        let skipped = links.iter().take_while(|l| self.chain.iter().any(|k| k.same_link(l))).count();
+        if skipped == links.len() {
+            return Followed { outcome: Ok(None), seen: new_seen };
+        }
+        // Leading followed links then end at `ik`: the evidence joins, and
+        // the first new link must start at `ik`.
+        let held = self.own();
+        let mut cur = &self.ik;
+        for l in &links[skipped..] {
+            if &l.old_ik != cur || held.contains(&&l.new_ik) {
+                return refused(RotationError::Chain, new_seen);
+            }
+            cur = &l.new_ik;
+        }
+        let added = &links[skipped..];
+        new_seen.retain(|s| !added.iter().any(|a| a.same_link(s)));
+        let last = links.last().expect("not empty");
+        let mut chain = self.chain.clone();
+        chain.extend_from_slice(added);
+        Followed { outcome: Ok(Some(Self { ik: last.new_ik, kem: last.new_kem.clone(), chain })), seen: new_seen }
     }
-    let last = links.last().expect("not empty");
-    Ok(Some(Followed { ik: last.new_ik, kem: last.new_kem.clone(), links: links[skipped..].to_vec() }))
 }
 
 #[cfg(test)]
