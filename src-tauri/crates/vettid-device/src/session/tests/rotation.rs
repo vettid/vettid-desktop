@@ -593,3 +593,75 @@ async fn more_seen_links_than_the_cap_are_refused() {
     state.save(&mut store).unwrap();
     assert_eq!(DeviceState::load_paired(&mut store).err(), Some(StoreError::Corrupt));
 }
+
+/// The pieces together, through a second session: a rotation by notice, a
+/// restart, a second rotation carried by a rekey, a restart while its
+/// answer waits, its hs.fin, then messages both ways in the new epoch.
+#[tokio::test]
+async fn a_whole_second_session() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let paired_ik = s.vault_ik();
+    let old_epoch = s.keys.current().id();
+    let a = vault.rotate(21);
+    vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.vault_ik(), ik(&vault));
+    drop(s);
+
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    assert_eq!(s.vault_ik(), *a.new_ik(), "the first rotation stored");
+    // The second rotation, carried by a rekey with the whole chain (S8).
+    let b = vault.rotate(22);
+    vault.rotations = vec![a.clone(), b.clone()];
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.vault_ik(), ik(&vault), "followed with the answer");
+    assert_eq!(s.awaiting.len(), 1);
+    assert!(s.take_rotation_refusals().is_empty());
+    drop(s);
+
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    assert_eq!(s.awaiting.len(), 1, "the answer waits across the restart");
+    assert_eq!(s.state.vault.chain.len(), 2);
+    assert_eq!(s.state.vault.paired_ik, paired_ik);
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert_ne!(s.keys.current().id(), old_epoch, "established under the second key");
+    assert!(s.awaiting.is_empty());
+
+    // Both ways in the new epoch.
+    s.send(&mut store, "test.after", "{}", false).await.unwrap();
+    assert_eq!(vault_receive(&mut vault).await.kind, "test.after");
+    vault.send("test.back", "{}".into()).await;
+    let got = s.poll(&mut store).await.unwrap();
+    assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.back"]);
+    let new_epoch = s.keys.current().id();
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::new());
+    assert_eq!((s.vault_ik(), s.keys.current().id()), (ik(&vault), new_epoch), "all of it stored");
+    assert!(s.vault_conflict().is_none() && !s.vault_keys_stale());
+}
+
+/// A notice sealed in an epoch retired by a rekey still opens under the
+/// vault's session, and is followed like any other: its links verify by
+/// themselves.
+#[tokio::test]
+async fn a_notice_under_a_retired_epoch_is_followed() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.snapshot().retired.len(), 1);
+    let a = vault.rotate(21);
+    let mut late = event(IDENTITY_ROTATE, &notice(&[a]));
+    let env = vault.old.as_mut().unwrap().seal(&mut late).unwrap();
+    vault.deposit_raw(&env).await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    assert_eq!(s.vault_ik(), ik(&vault));
+    assert_eq!(vault.device_waiting(), 0, "acked");
+}
