@@ -109,31 +109,25 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-/// A `connection.get` answer as the vault writes it (vettid/vettid-vault
-/// `d2a7c02f`, `vault/connections.go` `peerJSON`: its members in its order,
-/// the optional ones included).
+/// A `connection.get` answer as vettid/vettid-vault `d2a7c02f` writes it
+/// for an active connection: printed by its own test `TestAsksTypes`
+/// (`vault/asks_test.go`, with a log line added locally to print the
+/// answer's body), with `id`, `state` and `ik` put in.
 fn connection(id: &str, state: &str, ik: &[u8]) -> String {
     format!(
-        concat!(
-            r#"{{"id":"{id}","kind":"connection","state":"{state}","name":"Ada","ik":"{ik}","profile":{{"name":"Ada"}},"#,
-            r#""created_at":"2026-12-01T10:00:00.000Z","last_active_at":"2026-12-30T09:00:00.000Z","version":3,"alias":"A","note":"n","#,
-            r#""tags":["x"],"favorite":false,"archived":false,"peer_kind":"member","asks":{{"muted":false,"paused":false,"cooldowns":0}},"#,
-            r#""session_expires_at":"2026-12-30T11:00:00.000Z"}}"#
-        ),
-        id = id,
-        state = state,
-        ik = b64(ik)
+        r#"{{"id":"{id}","kind":"connection","state":"{state}","name":"Peer c1","ik":"{}","created_at":"2026-12-30T13:50:52.250Z","version":0,"favorite":false,"archived":false,"asks":{{"muted":false,"paused":false,"cooldowns":0}}}}"#,
+        b64(ik)
     )
 }
 
-/// A `call.list` answer as the vault writes it (vettid/vettid-vault
-/// `d2a7c02f`, `features/calls/calls.go` `list` and `icePoolJSON`).
-const CALL_LIST_D2A7C02F: &str = concat!(
-    r#"{"v":2,"now":"2026-12-30T12:00:00.000Z","calls":[{"call_id":"01JB2Z6V9K3M4N5P6Q7R8S9T51","connection_id":"01JB2Z6V9K3M4N5P6Q7R8S9T60","#,
-    r#""direction":"outgoing","media":"audio","state":"ended","started_at":"2026-12-30T11:00:00.000Z","reason":"hangup","#,
-    r#""answered_at":"2026-12-30T11:00:05.000Z","ended_at":"2026-12-30T11:05:00.000Z","exp":"2026-12-30T11:00:45.000Z","device_id":"dev-1"}],"#,
-    r#""ice_pool":{"usable":2,"last_fetch":"ok","last_fetch_at":"2026-12-30T11:59:00.000Z"}}"#
-);
+/// `call.list` answers as vettid/vettid-vault `d2a7c02f` writes them,
+/// printed verbatim by its own tests (`features/calls`, with a log line
+/// added locally to print the answer's body): `TestCallFlow` (a call
+/// answered and ended), `TestCallListV2` (one ringing out, one ended in)
+/// and `TestListIcePool` (no calls, with `ice_pool`).
+const CALL_LIST_FLOW: &str = r#"{"v":2,"now":"2026-10-03T12:00:00.000Z","calls":[{"call_id":"01M40T5AG1XTNBE6KTAZFWSA73","connection_id":"cB","direction":"out","media":"video","state":"ended","started_at":"2026-10-03T12:00:00.000Z","reason":"hangup","answered_at":"2026-10-03T12:00:05.000Z","ended_at":"2026-10-03T12:01:00.000Z","exp":"2026-10-03T12:00:45.000Z","device_id":"dev-app"}]}"#;
+const CALL_LIST_V2: &str = r#"{"v":2,"now":"2026-10-03T12:00:01.234Z","calls":[{"call_id":"01M40T5AG1TEB1PK1YKJ8C7V42","connection_id":"cB","direction":"out","media":"video","state":"ringing","started_at":"2026-10-03T12:00:00.000Z","exp":"2026-10-03T12:00:45.000Z","device_id":"dev-app"},{"call_id":"01M40T5AG151EX9F52GHNRDDYK","connection_id":"cC","direction":"in","media":"audio","state":"ended","started_at":"2026-10-03T12:00:00.000Z","reason":"busy","ended_at":"2026-10-03T12:00:00.000Z","exp":"2026-10-03T12:00:30.000Z"}]}"#;
+const CALL_LIST_POOL: &str = r#"{"v":2,"now":"2026-10-03T12:00:01.000Z","calls":[],"ice_pool":{"usable":4,"last_fetch":"ok","last_fetch_at":"2026-10-03T12:00:00.000Z"}}"#;
 
 const CONN: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T60";
 
@@ -143,9 +137,11 @@ const CONN: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T60";
 #[test]
 fn the_level_from_call_list() {
     let list = |body: &str| parse_level(&ok_answer(TYPE_CALL_LIST, body));
-    assert_eq!(list(CALL_LIST_D2A7C02F), Ok(CallLevel::NeedsNewerVault), "today's vault: v 2");
+    for (name, body) in [("flow", CALL_LIST_FLOW), ("v2", CALL_LIST_V2), ("pool", CALL_LIST_POOL)] {
+        assert_eq!(list(body), Ok(CallLevel::NeedsNewerVault), "today's vault, v 2: {name}");
+        assert_eq!(list(&body.replace(r#""v":2"#, r#""v":3"#)), Ok(CallLevel::Form2), "other members are the list's: {name}");
+    }
     assert_eq!(list(r#"{"calls":[],"v":3}"#), Ok(CallLevel::Form2));
-    assert_eq!(list(&CALL_LIST_D2A7C02F.replace(r#""v":2"#, r#""v":3"#)), Ok(CallLevel::Form2), "other members are the list's");
     assert_eq!(list(r#"{"calls":[]}"#), Ok(CallLevel::NeedsNewerVault), "no v: a vault from before C2, form 1 only");
     assert_eq!(list(r#"{"calls":[],"v":2}"#), Ok(CallLevel::NeedsNewerVault));
     assert_eq!(list(r#"{"calls":[],"v":1}"#), Ok(CallLevel::None));
@@ -156,6 +152,9 @@ fn the_level_from_call_list() {
     assert_eq!(list("not json"), Err(CallError::Malformed));
     assert_eq!(parse_level(&error_answer(TYPE_CALL_LIST, "unsupported_type")), Err(CallError::Vault("unsupported_type")));
     assert_eq!(parse_level(&error_answer(TYPE_CALL_LIST, "internal")), Err(CallError::Vault("internal")));
+    for code in ["session_required", "limit", "calls_off"] {
+        assert_eq!(parse_level(&error_answer(TYPE_CALL_LIST, code)), Err(CallError::Vault(code)), "a known code");
+    }
     assert_eq!(parse_level(&error_answer(TYPE_CALL_LIST, "conn 01JB2Z6V9K3M4N5P6Q7R8S9T60")), Err(CallError::Vault("other")));
     assert_eq!(parse_level(&error_answer(TYPE_CALL_LIST, "owner_check_required")), Err(CallError::Held));
     assert_eq!(parse_level(&event(TYPE_CALL_LIST, r#"{"v":3}"#)), Err(CallError::Malformed), "not an answer");
@@ -211,6 +210,21 @@ async fn the_level_only_while_open() {
     let (got, _) = tokio::join!(levels.level(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
     assert_eq!(got, Ok(CallLevel::Form2));
     assert_eq!(levels.known(&a), Some(CallLevel::Form2));
+    // The vault's word that it is open lapses: unknown, with its
+    // unlock_id kept, and no level.
+    a.vault_unconfirmed();
+    assert_eq!(a.unlock_id(), Some(UNLOCK_A));
+    assert_eq!(levels.known(&a), None, "unknown: read again");
+    // Held, with its unlock_id kept: no level either.
+    let mut held = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    assert_eq!(levels.known(&held), Some(CallLevel::Form2));
+    held.learn_held_answer(&error_answer(TYPE_CALL_LIST, "owner_check_required"));
+    assert!(matches!(held.vault(), VaultState::Held { .. }));
+    assert_eq!(held.unlock_id(), Some(UNLOCK_A));
+    assert_eq!(levels.known(&held), None, "held: read again");
+    // Locked.
+    let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    assert_eq!(levels.known(&a), Some(CallLevel::Form2));
     lock(&mut a, &mut s, &mut store, UNLOCK_A);
     assert!(!matches!(a.vault(), VaultState::Open { .. }));
     assert_eq!(levels.known(&a), None, "locked: read again");
@@ -237,7 +251,7 @@ async fn a_held_answer_is_learned() {
     assert_eq!(levels.known(&a), None);
 
     let mut b = access_under(&mut vault, &mut s, &mut store, UNLOCK_B).await;
-    let (got, _) = tokio::join!(Outgoing::place(&mut b, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("owner_check_required"), "{}"));
+    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut b, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("owner_check_required"), "{}"));
     assert_eq!(got.unwrap_err(), CallError::Held);
     assert!(matches!(b.vault(), VaultState::Held { .. }));
 }
@@ -250,6 +264,7 @@ fn a_connection_as_a_peer() {
     let ik = key(7);
     let get = |body: &str| parse_connection(&ok_answer(TYPE_CONNECTION_GET, body), CONN);
     let peer = get(&connection(CONN, "active", &ik)).unwrap();
+    assert_eq!(format!("{peer:?}"), "Peer { .. }");
     assert_eq!(peer.connection_id, CONN);
     assert_eq!(peer.ik, ik);
     for state in ["pending", "stale", "blocked", "waiting", "removed", "Active", ""] {
@@ -295,33 +310,45 @@ async fn a_call_placed() {
     let own = vault.principal().ik.to_bytes();
     assert_eq!(s.vault_ik(), own, "the paired vault's ik");
     let ik = key(7);
-    let (got, req) = tokio::join!(Outgoing::place(&mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (got, req) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     let out = got.unwrap();
     assert_eq!(out.connection_id(), CONN);
     assert_eq!(*out.parties(), Parties { caller: own, callee: ik });
     assert_eq!(req.body.as_str(), format!(r#"{{"connection_id":"{CONN}"}}"#));
     assert!(req.exp.is_some_and(|e| e > req.ts && e <= req.ts + REQUEST_TTL));
-    let (got, _) = tokio::join!(Outgoing::place(&mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "stale", &ik)));
+    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "stale", &ik)));
     assert_eq!(got.unwrap_err(), CallError::NotCallable);
-    let (got, _) = tokio::join!(Outgoing::place(&mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
+    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
     assert_eq!(got.unwrap_err(), CallError::NotCallable);
     let (got, _) = tokio::join!(
-        Outgoing::place(&mut a, &mut s, &mut store, CONN),
+        Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN),
         answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection("01JB2Z6V9K3M4N5P6Q7R8S9T61", "active", &ik))
     );
     assert_eq!(got.unwrap_err(), CallError::Malformed, "another connection's record");
     for bad in ["", "a b", &"x".repeat(MAX_CONNECTION_ID + 1)] {
-        assert_eq!(Outgoing::place(&mut a, &mut s, &mut store, bad).await.unwrap_err(), CallError::BadConnectionId, "{bad:?}");
+        assert_eq!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, bad).await.unwrap_err(), CallError::BadConnectionId, "{bad:?}");
     }
     assert_eq!(vault.waiting(), 0, "nothing sent for a bad id");
 
-    // After a refusal: placed again only when the contact's key changed.
+    // After a refusal: placed again only when the parties changed, and
+    // only once.
     let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     assert!(again.unwrap().is_none(), "the same key: not placed again");
-    let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &key(8))));
-    assert_eq!(*again.unwrap().unwrap().parties(), Parties { caller: own, callee: key(8) });
-    let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "blocked", &key(8))));
+    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(out.unwrap().after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &key(8))));
+    let again = again.unwrap().unwrap();
+    assert_eq!(*again.parties(), Parties { caller: own, callee: key(8) });
+    assert!(again.after_refusal(&mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
+    assert_eq!(vault.waiting(), 0, "and nothing read for it");
+    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(out.unwrap().after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "blocked", &key(8))));
     assert_eq!(again.unwrap_err(), CallError::NotCallable);
+
+    // At any level but form 2, nothing is read.
+    for level in [CallLevel::None, CallLevel::NeedsNewerVault] {
+        assert_eq!(Outgoing::place(level, &mut a, &mut s, &mut store, CONN).await.unwrap_err(), CallError::NoCalls);
+    }
+    assert_eq!(vault.waiting(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +408,7 @@ impl OfferParts {
 }
 
 async fn check(a: &mut Access, s: &mut S, store: &mut MemStore, parts: &OfferParts) -> Result<Incoming, CallError> {
-    Incoming::check_offer(a, s, store, CONN, &parts.share()).await
+    Incoming::check_offer(CallLevel::Form2, a, s, store, CONN, &parts.share()).await
 }
 
 /// DT7's unit part: an offer rings only from the connection the event
@@ -400,12 +427,20 @@ async fn an_offer_checked_and_confirmed() {
     // The key on record: it rings.
     let (got, req) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     let incoming = got.unwrap();
+    assert_eq!(format!("{incoming:?}"), "Incoming { .. }");
     assert_eq!(req.body.as_str(), format!(r#"{{"connection_id":"{CONN}"}}"#));
     assert_eq!((incoming.connection_id(), incoming.call_id(), incoming.media()), (CONN, parts.id, Media::Audio));
 
     // Confirmed with the same key: the offer to answer.
     let (offer, _) = tokio::join!(incoming.confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     assert_eq!(offer.unwrap().call_id(), parts.id);
+
+    // At any level but form 2, nothing is read and nothing rings.
+    for level in [CallLevel::None, CallLevel::NeedsNewerVault] {
+        let got = Incoming::check_offer(level, &mut a, &mut s, &mut store, CONN, &parts.share()).await;
+        assert_eq!(got.unwrap_err(), CallError::NoCalls);
+    }
+    assert_eq!(vault.waiting(), 0);
 
     // Another key on record: it doesn't ring.
     let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &key(9))));
@@ -416,7 +451,7 @@ async fn an_offer_checked_and_confirmed() {
     // Signed for another callee than this member's vault: it doesn't ring.
     let other = OfferParts::new(&c, key(0x64));
     let (got, _) = tokio::join!(
-        async { Incoming::check_offer(&mut a, &mut s, &mut store, CONN, &other.share()).await },
+        async { Incoming::check_offer(CallLevel::Form2, &mut a, &mut s, &mut store, CONN, &other.share()).await },
         answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik()))
     );
     assert_eq!(got.unwrap_err(), CallError::Refused);
@@ -427,11 +462,33 @@ async fn an_offer_checked_and_confirmed() {
         let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
         let incoming = got.unwrap();
         let (got, _) = tokio::join!(incoming.confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, state, &ik)));
-        assert_eq!(got.unwrap_err(), want, "{state}");
+        let e = got.unwrap_err();
+        assert_eq!(e.error, want, "{state}");
+        assert!(e.again.is_none(), "not answered again: {state}");
     }
     let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     let (got, _) = tokio::join!(got.unwrap().confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
-    assert_eq!(got.unwrap_err(), CallError::NotCallable, "removed while it rang");
+    let e = got.unwrap_err();
+    assert_eq!((e.error, e.again.is_none()), (CallError::NotCallable, true), "removed while it rang");
+}
+
+/// A reading that fails in the session (here: unanswered, so it times out)
+/// gives the offer back, so the member can answer again while it rings.
+#[tokio::test(start_paused = true)]
+async fn a_confirmation_that_times_out_gives_the_offer_back() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store);
+    let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let c = Caller::new();
+    let parts = OfferParts::new(&c, vault.principal().ik.to_bytes());
+    let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+    let incoming = got.unwrap();
+    let e = incoming.confirm(&mut a, &mut s, &mut store).await.unwrap_err();
+    assert!(matches!(e.error, CallError::Session(SessionError::TimedOut)), "{e:?}");
+    let again = e.again.expect("the offer back");
+    let _ = receive(&mut vault).await; // the unanswered reading
+    let (offer, _) = tokio::join!((*again).confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+    assert_eq!(offer.unwrap().call_id(), parts.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +509,7 @@ fn nothing_printed_names_an_id_a_key_or_the_vaults_words() {
     assert_eq!(shown, "CallLevels { level: Some(Form2) }");
 
     let ik = key(7);
-    let out = Outgoing { connection_id: CONN.into(), parties: Parties { caller: key(1), callee: ik } };
+    let out = Outgoing { connection_id: CONN.into(), parties: Parties { caller: key(1), callee: ik }, again: false };
     assert_eq!(format!("{out:?}"), "Outgoing { .. }");
     assert_eq!(format!("{:?}", out.parties()), "Parties { .. }");
 }

@@ -20,8 +20,10 @@
 //!   never from a message. This device's own is the one its session holds
 //!   ([`Session::vault_ik`]); no caller passes it in. A call placed gets
 //!   them from [`Outgoing::place`], an offer from [`Incoming::check_offer`]
-//!   (rule 6 and `vettid_vms::call::check_offer`). Nothing else builds
-//!   them.
+//!   (rule 6 and `vettid_vms::call::check_offer`), both only at
+//!   [`CallLevel::Form2`]. Nothing else in this crate calls
+//!   `vettid_vms::call::check_offer`: the crate's `clippy.toml` disallows
+//!   it outside this module.
 //! - **How long a reading counts:** one `connection.get` for each call
 //!   placed and each offer, and one more before an offer is answered
 //!   ([`Incoming::confirm`]): the contact may have been blocked or removed,
@@ -33,19 +35,21 @@
 //! body.
 //!
 //! **When a key changes** (an `identity.rotate`, §3.4).
-//! - *The contact's key:* its vault refuses a share signed over the old
-//!   one (`bad_request`). [`Outgoing::after_refusal`] reads the connection
-//!   once more, and the call is placed again once, with a new `call_id`,
-//!   only if the key on record changed (§10.10).
+//! - *The contact's key:* this member's own vault refuses a share signed
+//!   over the contact's old key (`bad_request`). [`Outgoing::after_refusal`]
+//!   reads the connection once more, and the call is placed again once,
+//!   with a new `call_id`, only if the parties changed (§10.10). In a
+//!   running call, the updates signed after the change fail their check
+//!   both ways.
 //! - *This member's own vault key:* this device doesn't follow rotations
 //!   yet (session.rs, "Not yet done"; its own card), so its copy stays the
 //!   paired key. A call being placed is refused (`bad_request`) and not
 //!   placed again: nothing here has changed. An offer or answer the
 //!   peer's device signed under the new key doesn't verify, so the offer
 //!   doesn't ring and the answer is refused. An offer already ringing
-//!   when the key changes was signed under the old key: it still verifies,
-//!   and an answer to it may go ahead or be refused by the vault, which
-//!   then ends the call. A configuration or `call.update` the vault or
+//!   when the key changes was signed under the old key: it still verifies
+//!   here, but this device's answer is signed over the old key too, and
+//!   the vault, once rotated, always refuses it and ends the call. A configuration or `call.update` the vault or
 //!   either device signed before the change still verifies until it
 //!   expires; one signed after it doesn't, so the servers aren't used and
 //!   the update is refused (the call stays as it was). This device's own
@@ -78,7 +82,8 @@ const REQUEST_TTL: chrono::TimeDelta = REQUEST_TIMEOUT.checked_add(&STATUS_EXP_M
 
 /// The vault's error codes this module names; any other is "other", so
 /// nothing the vault wrote is printed.
-const KNOWN_CODES: &[&str] = &["bad_request", "busy", "expired", "forbidden", "internal", "not_found", "rate_limited", "unavailable", "unsupported_type"];
+const KNOWN_CODES: &[&str] =
+    &["bad_request", "busy", "calls_off", "expired", "forbidden", "internal", "limit", "not_found", "rate_limited", "session_required", "unavailable", "unsupported_type"];
 
 /// Why a call can't go ahead. Carries no key and no id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +300,8 @@ async fn read_peer<T: Transport, C: Clock>(access: &mut Access, s: &mut Session<
 pub struct Outgoing {
     connection_id: String,
     parties: Parties,
+    /// Placed again after a refusal: not placed a third time.
+    again: bool,
 }
 
 impl std::fmt::Debug for Outgoing {
@@ -304,10 +311,21 @@ impl std::fmt::Debug for Outgoing {
 }
 
 impl Outgoing {
-    /// Read the connection and name the parties of a call to it.
-    pub async fn place<T: Transport, C: Clock>(access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, connection_id: &str) -> Result<Outgoing, CallError> {
+    /// Read the connection and name the parties of a call to it, at the
+    /// vault's `level` ([`CallLevels::level`]): only form 2 places a call;
+    /// at any other level nothing is read, [`CallError::NoCalls`].
+    pub async fn place<T: Transport, C: Clock>(
+        level: CallLevel,
+        access: &mut Access,
+        s: &mut Session<T, C>,
+        store: &mut impl Persist,
+        connection_id: &str,
+    ) -> Result<Outgoing, CallError> {
+        if level != CallLevel::Form2 {
+            return Err(CallError::NoCalls);
+        }
         let peer = read_peer(access, s, store, connection_id).await?;
-        Ok(Outgoing { connection_id: peer.connection_id, parties: Parties { caller: s.vault_ik(), callee: peer.ik } })
+        Ok(Outgoing { connection_id: peer.connection_id, parties: Parties { caller: s.vault_ik(), callee: peer.ik }, again: false })
     }
 
     pub fn connection_id(&self) -> &str {
@@ -318,14 +336,19 @@ impl Outgoing {
         &self.parties
     }
 
-    /// After the vault refused this call's share (`bad_request`): read the
-    /// connection once more. `Some`: its key changed, and the call may be
-    /// placed again once, with these parties and a new `call_id` (§10.10).
-    /// `None`: nothing changed, and the call isn't placed again. Called at
-    /// most once per call.
-    pub async fn after_refusal<T: Transport, C: Clock>(&self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<Option<Outgoing>, CallError> {
-        let again = Outgoing::place(access, s, store, &self.connection_id).await?;
-        Ok((again.parties.callee != self.parties.callee).then_some(again))
+    /// After this member's own vault refused this call's share
+    /// (`bad_request`): read the connection once more. `Some`: the parties
+    /// changed (the contact's key, or, once rotations are followed, this
+    /// member's own), and the call may be placed again once, with these
+    /// parties and a new `call_id` (§10.10). `None`: nothing changed, or
+    /// this call was placed again already; it isn't placed again.
+    pub async fn after_refusal<T: Transport, C: Clock>(self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<Option<Outgoing>, CallError> {
+        if self.again {
+            return Ok(None);
+        }
+        let peer = read_peer(access, s, store, &self.connection_id).await?;
+        let parties = Parties { caller: s.vault_ik(), callee: peer.ik };
+        Ok((parties != self.parties).then_some(Outgoing { connection_id: peer.connection_id, parties, again: true }))
     }
 }
 
@@ -346,17 +369,25 @@ impl std::fmt::Debug for Incoming {
 
 impl Incoming {
     /// Rule 6 and the offer's check for a `call.offer` event naming
-    /// `connection_id`: the connection is read, and the offer is checked
-    /// with its key on record as caller and this device's own vault key as
-    /// callee. Otherwise it is not used (nothing rings).
+    /// `connection_id`, at the vault's `level`: only form 2 rings (any other
+    /// level reads nothing, [`CallError::NoCalls`]). The connection is read,
+    /// and the offer is checked with its key on record as caller and this
+    /// device's own vault key as callee. Otherwise it is not used (nothing
+    /// rings).
     pub async fn check_offer<T: Transport, C: Clock>(
+        level: CallLevel,
         access: &mut Access,
         s: &mut Session<T, C>,
         store: &mut impl Persist,
         connection_id: &str,
         share: &OfferShare<'_>,
     ) -> Result<Incoming, CallError> {
+        if level != CallLevel::Form2 {
+            return Err(CallError::NoCalls);
+        }
         let peer = read_peer(access, s, store, connection_id).await?;
+        // The one use in this crate (clippy.toml).
+        #[allow(clippy::disallowed_methods)]
         let offer = check_offer(share, &peer.ik, &s.vault_ik()).map_err(|_| CallError::Refused)?;
         Ok(Incoming { connection_id: peer.connection_id, peer_ik: peer.ik, offer })
     }
@@ -376,14 +407,26 @@ impl Incoming {
     /// Before answering: read the connection again. It must still be
     /// `active` with the key it had at the offer, or the call isn't
     /// answered. The offer, and its parties, are those checked at the
-    /// offer.
-    pub async fn confirm<T: Transport, C: Clock>(self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<VerifiedOffer, CallError> {
-        let now = read_peer(access, s, store, &self.connection_id).await?;
-        if now.ik != self.peer_ik {
-            return Err(CallError::Refused);
+    /// offer. If the reading itself failed (the session: relay, timeout),
+    /// the offer comes back in [`NotConfirmed::again`], so the member can
+    /// answer again while it rings; any other refusal ends it.
+    pub async fn confirm<T: Transport, C: Clock>(self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Result<VerifiedOffer, NotConfirmed> {
+        match read_peer(access, s, store, &self.connection_id).await {
+            Ok(now) if now.ik == self.peer_ik => Ok(self.offer),
+            Ok(_) => Err(NotConfirmed { error: CallError::Refused, again: None }),
+            Err(error @ CallError::Session(_)) => Err(NotConfirmed { error, again: Some(Box::new(self)) }),
+            Err(error) => Err(NotConfirmed { error, again: None }),
         }
-        Ok(self.offer)
     }
+}
+
+/// Why [`Incoming::confirm`] didn't confirm the caller, and, when only the
+/// reading failed, the offer to try again with.
+#[derive(Debug)]
+pub struct NotConfirmed {
+    pub error: CallError,
+    /// The offer, if the member may answer again.
+    pub again: Option<Box<Incoming>>,
 }
 
 #[cfg(test)]
