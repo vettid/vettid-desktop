@@ -15,11 +15,12 @@ those files are authoritative: this crate must reproduce them byte for byte.
 | `envelope_sealed.json` | `df79ca9fbc4b5cb8f3d08c17285c819e71b5fc07` (2026-10-02) | `3ab4f20eebb3ec621e97d3b03705c8b3851312e99e227d423e8f0e6066887360` |
 | `rekey.json` | `dc2e90739dbcb135b47d8c5fe7e61d25977d7f8d` (2026-11-02) | `f7dfc99cde15921d1d6ddb9b0b4e54a836f9f84a247890fbecbe9cd4604df99b` |
 | `pair-code.json` | `15ffe9d8df31c9a97bc9799c8b5086b0b2690b94` (2026-11-25) | `e08ffccab89cf71f5064c9aa113565da1a057cb51ac7a464b8be167adcb51d78` |
+| `calls.json` | `f3c9aa4d6f890295bdfde7bab43cbdb7d7499b54` (2026-11-30) | `21c86de90cbf2d9ef1e8c271b824c7ea06d597eff2cceed1ad314a284557ab60` |
 
 Copied on 2026-11-02 with `git show origin/main:testdata/vectors/<file>`
 (not from a working tree, whose line endings may differ). `rekey.json` was
-added on 2026-11-03 the same way, at `origin/main` `f6bfca1`, and
-`pair-code.json` on 2026-11-29, at `origin/main` `3e6f92f`. To update: copy
+added on 2026-11-03 the same way, at `origin/main` `f6bfca1`, `pair-code.json` on 2026-11-29, at `origin/main` `3e6f92f`, and `calls.json`
+on 2026-12-30, at `origin/main` `561b8ac`. To update: copy
 them the same way, update this table, and run `cargo test -p vettid-vms`;
 the `vendored_vectors_match_source_md` test checks the hashes above and
 that the files have no CR.
