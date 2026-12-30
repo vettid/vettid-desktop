@@ -12,7 +12,8 @@
 //! [`VaultKeys`] is what the device trusts: the vault's `ik`, its `kem`
 //! and the chain of links followed since pairing, checked whenever it is
 //! made. [`VaultKeys::follow`] takes a notice's links against it and the
-//! links kept as seen: the order and the rules are on that function.
+//! links kept as seen: the order and the rules are on that function. It
+//! also gives back the whole seen list to store (bounded, pruned).
 //!
 //! **A conflict** (§3.4.1 rule C, "Between a vault and its own device or
 //! agent", where nothing suspends): a second valid successor of one of the
@@ -53,6 +54,9 @@ use crate::suite::{check_suite, sign, EK_SIZE, LABEL_ROTATE, SUITE_2};
 
 /// The most links a chain may carry (§3.4).
 pub const MAX_ROTATIONS: usize = 32;
+
+/// The most seen links kept ([`Followed::seen`]; §3.4.1 rule C).
+pub const MAX_SEEN: usize = 32;
 
 /// The largest statement read: one is about 2 KB.
 pub const MAX_STATEMENT_BYTES: usize = 4 * 1024;
@@ -271,6 +275,7 @@ pub fn parse_notice(body: &str) -> Result<Vec<Rotation>, RotationError> {
 /// and they join, end at `ik` and `kem`, and never repeat a key.
 #[derive(Clone)]
 pub struct VaultKeys {
+    paired: [u8; IK_SIZE],
     ik: [u8; IK_SIZE],
     kem: KemPublicKey,
     chain: Vec<Rotation>,
@@ -289,28 +294,42 @@ pub struct Followed {
     /// link was followed already, as in a late copy of a notice); or why
     /// the notice was refused.
     pub outcome: Result<Option<VaultKeys>, RotationError>,
-    /// Links to keep as **seen** (§3.4.1 rule C), whatever the outcome:
-    /// valid links not followed, each the first successor recorded for
-    /// its `old_ik`. A later link giving one of these keys another
-    /// successor is a conflict once the key is the vault's. The caller
-    /// stores them with the keys and passes them back.
+    /// The whole list of **seen** links to store now (§3.4.1 rule C),
+    /// whatever the outcome, in place of the one passed in: valid links
+    /// not followed, at most one per `old_ik`, each from a key that is the
+    /// vault's (paired with or followed) or the `new_ik` of a link kept
+    /// before it; at most [`MAX_SEEN`], nothing recorded past that. Links
+    /// now followed, or no longer reached, are dropped. A later link
+    /// giving one of these keys another successor is a conflict once the
+    /// key is the vault's. As the vault's own `seenRelevant` and
+    /// `pruneSeen`: links of keys unrelated to the vault are never kept,
+    /// so they can't take the places of one that matters.
     pub seen: Vec<Rotation>,
 }
 
 impl VaultKeys {
     /// The keys a device paired with: no links yet.
     pub fn paired(ik: [u8; IK_SIZE], kem: KemPublicKey) -> Self {
-        Self { ik, kem, chain: Vec::new() }
+        Self { paired: ik, ik, kem, chain: Vec::new() }
     }
 
-    /// Keys stored with their chain, checked again: every link verifies,
-    /// they join, never repeat a key, and the last ends at `ik` and `kem`.
-    pub fn load(ik: [u8; IK_SIZE], kem: KemPublicKey, chain: Vec<Rotation>) -> Result<Self, RotationError> {
-        let Some(last) = chain.last() else { return Ok(Self::paired(ik, kem)) };
-        if last.new_ik != ik || !last.new_kem.ct_eq(&kem) {
+    /// Keys stored with their chain, checked again: the chain starts at
+    /// `paired`, the key the device paired with (stored apart from the
+    /// chain), every link verifies, they join, never repeat a key, and the
+    /// last ends at `ik` and `kem`; with no links, `ik` is `paired`.
+    ///
+    /// A refusal means the stored keys can't be trusted. The caller never
+    /// falls back to [`VaultKeys::paired`], which would take again a key
+    /// the vault rotated away from: it stops using the vault's keys, tells
+    /// the member, and the device is paired again.
+    pub fn load(paired: [u8; IK_SIZE], ik: [u8; IK_SIZE], kem: KemPublicKey, chain: Vec<Rotation>) -> Result<Self, RotationError> {
+        let Some(last) = chain.last() else {
+            return if ik == paired { Ok(Self::paired(ik, kem)) } else { Err(RotationError::Chain) };
+        };
+        if chain[0].old_ik != paired || last.new_ik != ik || !last.new_kem.ct_eq(&kem) {
             return Err(RotationError::Chain);
         }
-        let mut keys = vec![&chain[0].old_ik];
+        let mut keys = vec![&paired];
         for (i, l) in chain.iter().enumerate() {
             l.verify()?;
             if i > 0 && l.old_ik != chain[i - 1].new_ik || keys.contains(&&l.new_ik) {
@@ -318,7 +337,12 @@ impl VaultKeys {
             }
             keys.push(&l.new_ik);
         }
-        Ok(Self { ik, kem, chain })
+        Ok(Self { paired, ik, kem, chain })
+    }
+
+    /// The key the device paired with, to store with the chain.
+    pub fn paired_ik(&self) -> &[u8; IK_SIZE] {
+        &self.paired
     }
 
     pub fn ik(&self) -> &[u8; IK_SIZE] {
@@ -336,98 +360,128 @@ impl VaultKeys {
 
     /// The vault's keys: the one paired with and every one followed since.
     fn own(&self) -> Vec<&[u8; IK_SIZE]> {
-        match self.chain.first() {
-            None => vec![&self.ik],
-            Some(first) => std::iter::once(&first.old_ik).chain(self.chain.iter().map(|l| &l.new_ik)).collect(),
-        }
+        std::iter::once(&self.paired).chain(self.chain.iter().map(|l| &l.new_ik)).collect()
     }
 
     /// Follows the links of a notice ([`parse_notice`]), with `seen`, the
-    /// links kept as seen so far.
+    /// list of seen links stored so far; [`Followed::seen`] is the list to
+    /// store in its place.
     ///
-    /// 1. **The evidence:** the links up to the first that doesn't verify
-    ///    (or has `old_ik` = `new_ik`), doesn't join the one before, or
-    ///    repeats a key (the first `old_ik`, then each `new_ik`). Only
-    ///    these are seen; nothing after them.
-    /// 2. **Rule C** over the evidence: a link whose `old_ik` is the
-    ///    vault's (a key paired with or followed, or reached from one by
-    ///    the evidence before it) and that already has a followed or seen
-    ///    successor other than its `new_ik` is a [`RotationError::Conflict`]:
-    ///    the first successor stays, and this one is refused. Another
-    ///    second successor, of a key that isn't the vault's, is neither a
-    ///    conflict nor kept.
-    /// 3. Then a fault in the links refuses the notice.
-    /// 4. **Following:** links all followed already: nothing. Otherwise
-    ///    leading followed links must end at `ik`, and the new ones start
-    ///    there, join, and reach no key the vault held.
+    /// 1. **Rule C**, over every link that verifies, in order, whatever
+    ///    else is wrong with the notice (a link that doesn't verify counts
+    ///    for nothing). The vault's keys are the one paired with, those
+    ///    followed, and the `new_ik` of each seen link kept. A link from
+    ///    one of them that already has a followed or seen successor other
+    ///    than its `new_ik` is a [`RotationError::Conflict`]: the first
+    ///    successor stays, and this one is refused. One from one of them
+    ///    with no successor yet is kept as seen (while there is a place),
+    ///    and its `new_ik` is then the vault's. A link from any other key
+    ///    is neither a conflict nor kept.
+    /// 2. Then a link that doesn't verify refuses the notice.
+    /// 3. **Following:** the links must join and repeat no key (the first
+    ///    `old_ik`, then each `new_ik`). Links all followed already give
+    ///    nothing. Otherwise the new ones start at `ik` and reach no key
+    ///    the vault held.
     pub fn follow(&self, seen: &[Rotation], links: &[Rotation]) -> Followed {
-        let refused = |e: RotationError, seen: Vec<Rotation>| Followed { outcome: Err(e), seen };
+        let stored: Vec<&Rotation> = seen.iter().filter(|s| s.verify().is_ok()).collect();
+        let kept = self.prune(&stored);
         if links.is_empty() || links.len() > MAX_ROTATIONS {
-            return refused(RotationError::Body, Vec::new());
+            return Followed { outcome: Err(RotationError::Body), seen: kept };
         }
-        // 1. The evidence.
-        let mut evidence = 0;
-        let mut fault = None;
-        let mut keys = vec![&links[0].old_ik];
-        for (i, l) in links.iter().enumerate() {
-            if l.verify().is_err() {
-                fault = Some(RotationError::Signature);
-                break;
-            }
-            if i > 0 && l.old_ik != links[i - 1].new_ik || keys.contains(&&l.new_ik) {
-                fault = Some(RotationError::Chain);
-                break;
-            }
-            keys.push(&l.new_ik);
-            evidence = i + 1;
-        }
-        // 2. Rule C.
-        let successors: Vec<(&[u8; IK_SIZE], &[u8; IK_SIZE])> = self.chain.iter().chain(seen.iter().filter(|s| s.verify().is_ok())).map(|l| (&l.old_ik, &l.new_ik)).collect();
+        // 1. Rule C.
         let mut ours = self.own();
-        let mut new_seen = Vec::new();
-        for l in &links[..evidence] {
-            let mine = ours.contains(&&l.old_ik);
+        ours.extend(kept.iter().map(|l| &l.new_ik));
+        let mut successors: Vec<(&[u8; IK_SIZE], &[u8; IK_SIZE])> = self.chain.iter().chain(&kept).map(|l| (&l.old_ik, &l.new_ik)).collect();
+        let mut added: Vec<&Rotation> = Vec::new();
+        let mut fault = None;
+        let mut conflict = None;
+        for l in links {
+            if l.verify().is_err() {
+                fault.get_or_insert(RotationError::Signature);
+                continue;
+            }
+            if !ours.contains(&&l.old_ik) {
+                continue;
+            }
             match successors.iter().find(|(old, _)| *old == &l.old_ik) {
                 Some((_, first)) if *first != &l.new_ik => {
-                    if mine {
-                        let c = Conflict { old_ik: l.old_ik, first: **first, second: l.new_ik };
-                        return refused(RotationError::Conflict(c), new_seen);
-                    }
+                    conflict = Some(Conflict { old_ik: l.old_ik, first: **first, second: l.new_ik });
+                    break;
                 }
                 Some(_) => {}
-                // The evidence names each old_ik once (it joins, with no
-                // key twice), so no later link of it meets this one.
-                None => new_seen.push(l.clone()),
-            }
-            if mine && !ours.contains(&&l.new_ik) {
-                ours.push(&l.new_ik);
+                None if kept.len() + added.len() < MAX_SEEN => {
+                    successors.push((&l.old_ik, &l.new_ik));
+                    added.push(l);
+                    ours.push(&l.new_ik);
+                }
+                // The list is full: nothing more is recorded.
+                None => {}
             }
         }
-        // 3. A fault.
+        let candidates: Vec<&Rotation> = kept.iter().chain(added).collect();
+        let refused = |e: RotationError| Followed { outcome: Err(e), seen: self.prune(&candidates) };
+        if let Some(c) = conflict {
+            return refused(RotationError::Conflict(c));
+        }
+        // 2. A fault.
         if let Some(e) = fault {
-            return refused(e, new_seen);
+            return refused(e);
         }
-        // 4. Following.
+        // 3. Following.
+        let mut keys = vec![&links[0].old_ik];
+        for (i, l) in links.iter().enumerate() {
+            if i > 0 && l.old_ik != links[i - 1].new_ik || keys.contains(&&l.new_ik) {
+                return refused(RotationError::Chain);
+            }
+            keys.push(&l.new_ik);
+        }
         let skipped = links.iter().take_while(|l| self.chain.iter().any(|k| k.same_link(l))).count();
         if skipped == links.len() {
-            return Followed { outcome: Ok(None), seen: new_seen };
+            return Followed { outcome: Ok(None), seen: self.prune(&candidates) };
         }
-        // Leading followed links then end at `ik`: the evidence joins, and
-        // the first new link must start at `ik`.
+        // Leading followed links then end at `ik`: they join, and the
+        // first new link must start at `ik`.
         let held = self.own();
         let mut cur = &self.ik;
         for l in &links[skipped..] {
             if &l.old_ik != cur || held.contains(&&l.new_ik) {
-                return refused(RotationError::Chain, new_seen);
+                return refused(RotationError::Chain);
             }
             cur = &l.new_ik;
         }
-        let added = &links[skipped..];
-        new_seen.retain(|s| !added.iter().any(|a| a.same_link(s)));
         let last = links.last().expect("not empty");
         let mut chain = self.chain.clone();
-        chain.extend_from_slice(added);
-        Followed { outcome: Ok(Some(Self { ik: last.new_ik, kem: last.new_kem.clone(), chain })), seen: new_seen }
+        chain.extend_from_slice(&links[skipped..]);
+        let keys = Self { paired: self.paired, ik: last.new_ik, kem: last.new_kem.clone(), chain };
+        let seen = keys.prune(&candidates);
+        Followed { outcome: Ok(Some(keys)), seen }
+    }
+
+    /// The seen links to keep of `links` (in order, the stored ones first):
+    /// not followed, one per `old_ik`, none from a key with a followed
+    /// successor, each from one of the vault's keys or the `new_ik` of a
+    /// link kept before it, at most [`MAX_SEEN`].
+    fn prune(&self, links: &[&Rotation]) -> Vec<Rotation> {
+        let mut reached: Vec<[u8; IK_SIZE]> = self.own().into_iter().copied().collect();
+        let mut kept: Vec<Rotation> = Vec::new();
+        // A link can be reached only through one kept after it in `links`:
+        // go again while anything was added.
+        loop {
+            let before = kept.len();
+            for l in links {
+                if kept.len() >= MAX_SEEN {
+                    return kept;
+                }
+                if self.chain.iter().any(|k| k.old_ik == l.old_ik) || kept.iter().any(|k| k.old_ik == l.old_ik) || !reached.contains(&l.old_ik) {
+                    continue;
+                }
+                kept.push((*l).clone());
+                reached.push(l.new_ik);
+            }
+            if kept.len() == before {
+                return kept;
+            }
+        }
     }
 }
 

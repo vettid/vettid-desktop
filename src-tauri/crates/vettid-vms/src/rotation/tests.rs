@@ -180,7 +180,7 @@ fn at(stored: u8, known: &[Rotation]) -> VaultKeys {
     if known.is_empty() {
         VaultKeys::paired(pk(stored), kem(stored))
     } else {
-        VaultKeys::load(pk(stored), kem(stored), known.to_vec()).unwrap()
+        VaultKeys::load(known[0].old_ik, pk(stored), kem(stored), known.to_vec()).unwrap()
     }
 }
 
@@ -199,21 +199,30 @@ fn marshal(links: &[Rotation]) -> Vec<String> {
 #[test]
 fn stored_keys_are_checked_when_loaded() {
     let (a, b) = (link(1, 2), link(2, 3));
-    assert!(VaultKeys::load(pk(3), kem(3), vec![a.clone(), b.clone()]).is_ok());
-    assert!(VaultKeys::load(pk(1), kem(1), vec![]).is_ok());
+    let k = VaultKeys::load(pk(1), pk(3), kem(3), vec![a.clone(), b.clone()]).unwrap();
+    assert_eq!(k.paired_ik(), &pk(1));
+    assert_eq!(VaultKeys::load(pk(1), pk(1), kem(1), vec![]).unwrap().paired_ik(), &pk(1));
+    assert_eq!(VaultKeys::paired(pk(1), kem(1)).paired_ik(), &pk(1));
     let mut bad = Raw::of(&b);
     bad.sig_new[0] ^= 1;
-    type LoadCase = (&'static str, [u8; 32], KemPublicKey, Vec<Rotation>, RotationError);
+    type LoadCase = (&'static str, [u8; 32], [u8; 32], KemPublicKey, Vec<Rotation>, RotationError);
     let cases: Vec<LoadCase> = vec![
-        ("not ending at ik", pk(2), kem(3), vec![a.clone(), b.clone()], RotationError::Chain),
-        ("not ending at kem", pk(3), kem(9), vec![a.clone(), b.clone()], RotationError::Chain),
-        ("a gap", pk(4), kem(4), vec![a.clone(), link(3, 4)], RotationError::Chain),
-        ("a repeated key", pk(1), kem(1), vec![a.clone(), link(2, 1)], RotationError::Chain),
-        ("a link that doesn't verify", pk(3), kem(3), vec![a.clone(), Rotation::parse(&bad.json()).unwrap()], RotationError::Signature),
+        ("not ending at ik", pk(1), pk(2), kem(3), vec![a.clone(), b.clone()], RotationError::Chain),
+        ("not ending at kem", pk(1), pk(3), kem(9), vec![a.clone(), b.clone()], RotationError::Chain),
+        ("its first links lost", pk(1), pk(3), kem(3), vec![b.clone()], RotationError::Chain),
+        ("no links, another key than the one paired with", pk(1), pk(2), kem(2), vec![], RotationError::Chain),
+        ("a gap", pk(1), pk(4), kem(4), vec![a.clone(), link(3, 4)], RotationError::Chain),
+        ("a repeated key", pk(1), pk(1), kem(1), vec![a.clone(), link(2, 1)], RotationError::Chain),
+        ("a link that doesn't verify", pk(1), pk(3), kem(3), vec![a.clone(), Rotation::parse(&bad.json()).unwrap()], RotationError::Signature),
     ];
-    for (name, ik, kem, chain, e) in cases {
-        assert_eq!(VaultKeys::load(ik, kem, chain).err(), Some(e), "{name}");
+    for (name, paired, ik, kem, chain, e) in cases {
+        assert_eq!(VaultKeys::load(paired, ik, kem, chain).err(), Some(e), "{name}");
     }
+    // Why the key paired with is stored apart from the chain: from the
+    // chain [2 → 3] alone, key 1 is unknown and a return to it is
+    // followed. With 1 stored as the key paired with, that chain is
+    // refused at load (above).
+    assert!(VaultKeys::load(pk(2), pk(3), kem(3), vec![b.clone()]).unwrap().follow(&[], &[link(3, 1)]).outcome.is_ok());
 }
 
 #[test]
@@ -251,6 +260,10 @@ fn a_late_copy_of_a_notice_gives_nothing() {
         assert!(f.outcome.unwrap().is_none(), "{} links", late.len());
         assert!(f.seen.is_empty());
     }
+    // The seen list is given back as it was.
+    let f = at(3, &[a.clone(), b.clone()]).follow(&[c.clone()], &[a.clone()]);
+    assert!(f.outcome.unwrap().is_none());
+    assert_eq!(marshal(&f.seen), marshal(&[c.clone()]));
     // Followed links that don't join are no late copy.
     assert_eq!(outcome(4, &[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]).err(), Some(RotationError::Chain));
 }
@@ -274,7 +287,7 @@ fn a_chain_that_does_not_follow_is_refused() {
     for (name, stored, known, links) in cases {
         let k = match known.last() {
             None => VaultKeys::paired(stored, kem(1)),
-            Some(last) => VaultKeys::load(stored, last.new_kem.clone(), known.clone()).unwrap(),
+            Some(last) => VaultKeys::load(known[0].old_ik, stored, last.new_kem.clone(), known.clone()).unwrap(),
         };
         assert_eq!(k.follow(&[], &links).outcome.err(), Some(RotationError::Chain), "{name}");
     }
@@ -357,63 +370,141 @@ fn a_second_successor_of_the_vaults_key_is_a_conflict() {
 
 #[test]
 fn a_second_successor_of_a_key_not_the_vaults_is_no_conflict() {
-    // X → Y seen, then X → Z, from made-up keys: refused, not a conflict.
+    // X → Y, then X → Z, from made-up keys: refused, not a conflict, and
+    // neither is kept (7 is no key of the vault's, nor reached from one).
     let k = at(1, &[]);
     let f = k.follow(&[], &[link(7, 8)]);
     assert_eq!(f.outcome.err(), Some(RotationError::Chain));
-    assert_eq!(marshal(&f.seen), marshal(&[link(7, 8)]));
+    assert!(f.seen.is_empty());
     let f = k.follow(&f.seen, &[link(7, 9)]);
     assert_eq!(f.outcome.err(), Some(RotationError::Chain));
-    assert!(f.seen.is_empty(), "not kept: 7 already has a successor seen");
-    // Nor of a key reached only through links that aren't the vault's:
-    // 7 → 8 seen, then 6 → 7, 7 → 9.
-    let seen = k.follow(&[], &[link(7, 8)]).seen;
-    assert_eq!(k.follow(&seen, &[link(6, 7), link(7, 9)]).outcome.err(), Some(RotationError::Chain));
+    assert!(f.seen.is_empty());
+    // Nor within one notice.
+    let f = k.follow(&[], &[link(7, 8), link(7, 9)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Chain));
+    assert!(f.seen.is_empty());
+    // A stored seen link of such a key is dropped, and can't make one.
+    let f = k.follow(&[link(7, 8)], &[link(7, 9)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Chain));
+    assert!(f.seen.is_empty());
+    // Nor a key reached only through links that aren't the vault's:
+    // 7 → 8 stored, then 6 → 7, 7 → 9.
+    let f = k.follow(&[link(7, 8)], &[link(6, 7), link(7, 9)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Chain));
+    assert!(f.seen.is_empty());
 }
 
 #[test]
-fn only_the_links_before_a_fault_are_evidence() {
+fn every_valid_link_is_judged_whatever_else_is_wrong() {
     let a = link(1, 2);
-    let mut x = Raw::of(&link(3, 4));
-    x.sig_new[0] ^= 1;
-    let bad = Rotation::parse(&x.json()).unwrap();
-    // A bad signature first, then a second successor of key 1: not seen.
-    let f = at(2, &[a.clone()]).follow(&[], &[bad.clone(), link(1, 5)]);
-    assert_eq!(f.outcome.err(), Some(RotationError::Signature));
-    assert!(f.seen.is_empty());
-    // A gap, then one: not seen.
-    let f = at(2, &[a.clone()]).follow(&[], &[link(6, 7), link(1, 5)]);
-    assert_eq!(f.outcome.err(), Some(RotationError::Chain));
-    assert_eq!(marshal(&f.seen), marshal(&[link(6, 7)]));
+    // A bad signature first, then a second successor of key 1.
+    let f = at(2, &[a.clone()]).follow(&[], &[forged(3, 4), link(1, 5)]);
+    assert_eq!(f.outcome.err(), conflict(1, 2, 5));
+    // A gap, then one.
+    assert_eq!(outcome(2, &[a.clone()], &[link(6, 7), link(1, 5)]).err(), conflict(1, 2, 5));
     // A repeated key, then one.
     let f = at(1, &[]).follow(&[], &[link(1, 2), link(2, 1), link(1, 5)]);
+    assert_eq!(f.outcome.err(), conflict(1, 2, 5));
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2), link(2, 1)]));
+    // Two successors of one key within one notice.
+    assert_eq!(outcome(1, &[], &[a.clone(), link(1, 5)]).err(), conflict(1, 2, 5));
+    // Over two deliveries: at key 1, 4 → 2, 1 → 3 is refused (a gap) but
+    // 1 → 3 kept as seen; then 1 → 4 is a conflict.
+    let k = at(1, &[]);
+    let f = k.follow(&[], &[link(4, 2), link(1, 3)]);
     assert_eq!(f.outcome.err(), Some(RotationError::Chain));
-    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2)]), "1 → 2, before the fault, is seen");
-    // Within one notice, two successors of one key never join.
-    assert_eq!(outcome(1, &[], &[a.clone(), link(1, 5)]).err(), Some(RotationError::Chain));
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 3)]));
+    assert_eq!(k.follow(&f.seen, &[link(1, 4)]).outcome.err(), conflict(1, 3, 4));
+    // A link that doesn't verify counts for nothing, before or after.
+    let f = k.follow(&[], &[forged(1, 3), link(1, 4)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Signature));
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 4)]));
+}
+
+fn forged(from: u8, to: u8) -> Rotation {
+    let mut x = Raw::of(&link(from, to));
+    x.sig_old[0] ^= 1;
+    Rotation::parse(&x.json()).unwrap()
 }
 
 #[test]
 fn a_seen_successor_counts_once_the_key_is_the_vaults() {
-    // At key 1, a notice 2 → 3 (a key not yet the vault's) is refused and
-    // seen; then 1 → 2, 2 → 4 makes 2 the vault's, and 2 → 4 a conflict.
+    let k = at(1, &[]);
+    // 1 → 2 and 2 → 3 come in a notice refused for a later fault: 1 is the
+    // vault's and 2 is reached from it, so both are kept.
+    let f = k.follow(&[], &[link(1, 2), link(2, 3), forged(3, 4)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Signature));
+    let seen = f.seen;
+    assert_eq!(marshal(&seen), marshal(&[link(1, 2), link(2, 3)]));
+    // Then 1 → 2, 2 → 4: 2 becomes the vault's, and 2 → 4 a conflict.
+    let f = k.follow(&seen, &[link(1, 2), link(2, 4)]);
+    assert_eq!(f.outcome.err(), conflict(2, 3, 4));
+    assert_eq!(marshal(&f.seen), marshal(&seen), "kept as they were");
+    // Over two deliveries: a stored 1 → 2, 2 → 3 make 2 the vault's, so
+    // 2 → 4 alone is a conflict, not a broken chain.
+    assert_eq!(k.follow(&seen, &[link(2, 4)]).outcome.err(), conflict(2, 3, 4));
+    // And 1 → 5 is one at once.
+    assert_eq!(k.follow(&seen, &[link(1, 5)]).outcome.err(), conflict(1, 2, 5));
+    // Followed, they are dropped.
+    let f = k.follow(&seen, &[link(1, 2)]);
+    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(2));
+    assert_eq!(marshal(&f.seen), marshal(&[link(2, 3)]), "1 → 2 followed");
+    let f = k.follow(&seen, &[link(1, 2), link(2, 3)]);
+    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(3));
+    assert!(f.seen.is_empty(), "both followed");
+    // A stored link that doesn't verify is not taken, nor given back.
+    let f = k.follow(&[link(1, 2), forged(2, 3)], &[link(1, 2), link(2, 4)]);
+    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(4));
+    assert!(f.seen.is_empty());
+}
+
+#[test]
+fn a_successor_of_a_key_not_yet_the_vaults_is_not_kept() {
+    // At key 1, a notice 2 → 3: 2 is neither the vault's nor reached from
+    // one of its keys by a kept link, so 2 → 3 is not kept (as the vault's
+    // seenRelevant). A later 1 → 2, 2 → 4 is then followed: nothing
+    // recorded said 2 had another successor.
     let k = at(1, &[]);
     let f = k.follow(&[], &[link(2, 3)]);
     assert_eq!(f.outcome.err(), Some(RotationError::Chain));
-    let seen = f.seen;
-    assert_eq!(marshal(&seen), marshal(&[link(2, 3)]));
-    let f = k.follow(&seen, &[link(1, 2), link(2, 4)]);
-    assert_eq!(f.outcome.err(), conflict(2, 3, 4));
-    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2)]), "1 → 2 is seen, not followed");
-    // The seen 2 → 3 is followed once it comes after 1 → 2.
-    let f = k.follow(&seen, &[link(1, 2), link(2, 3)]);
-    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(3));
-    assert!(f.seen.is_empty(), "followed, so not seen");
-    // A seen link that doesn't verify is not taken.
-    let mut x = Raw::of(&link(2, 3));
-    x.sig_old[0] ^= 1;
-    let forged = Rotation::parse(&x.json()).unwrap();
-    assert_eq!(k.follow(&[forged], &[link(1, 2), link(2, 4)]).outcome.unwrap().unwrap().ik(), &pk(4));
+    assert!(f.seen.is_empty());
+    let f = k.follow(&f.seen, &[link(1, 2), link(2, 4)]);
+    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(4));
+}
+
+#[test]
+fn seen_links_are_bounded_and_kept_in_order() {
+    let k = at(1, &[]);
+    // Stored out of order: 2 → 3 is reached through 1 → 2, after it.
+    let f = k.follow(&[link(2, 3), link(1, 2)], &[forged(1, 2)]);
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2), link(2, 3)]));
+    // A refused body still gives the list back.
+    let f = k.follow(&[link(1, 2)], &[]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Body));
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2)]));
+    // One per old_ik: the first stays.
+    let f = k.follow(&[link(1, 2), link(1, 3)], &[forged(1, 2)]);
+    assert_eq!(marshal(&f.seen), marshal(&[link(1, 2)]));
+    // At most MAX_SEEN: of 34 stored, the first 32 are taken; then 1 → 2
+    // is followed, and 31 are left.
+    let many: Vec<Rotation> = (1..=34).map(|i| link(i, i + 1)).collect();
+    assert_eq!(marshal(&k.follow(&many, &[forged(1, 2)]).seen), marshal(&many[..32]));
+    let f = k.follow(&many, &[link(1, 2)]);
+    assert_eq!(f.outcome.unwrap().unwrap().ik(), &pk(2));
+    assert_eq!(marshal(&f.seen), marshal(&many[1..32]), "past the cap, not recorded");
+    // Full: a new one is not recorded either.
+    // 34 is reached (33 → 34 is kept) and has no successor, but the
+    // list is full.
+    let f = at(2, &[link(1, 2)]).follow(&many[1..33], &[link(34, 35), forged(35, 36)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Signature));
+    assert_eq!(marshal(&f.seen), marshal(&many[1..33]));
+    // Not recorded, so not judged against either: two successors of 34
+    // in one notice, past the cap, are no conflict (as the vault's).
+    let f = at(2, &[link(1, 2)]).follow(&many[1..33], &[link(34, 35), link(34, 36)]);
+    assert_eq!(f.outcome.err(), Some(RotationError::Chain));
+    assert_eq!(marshal(&f.seen), marshal(&many[1..33]));
+    let f = at(2, &[link(1, 2)]).follow(&many[1..32], &[link(33, 34), forged(34, 35)]);
+    assert_eq!(f.seen.len(), MAX_SEEN, "with a place, it is");
 }
 
 #[test]
@@ -500,7 +591,7 @@ fn the_vaults_identity_rotate_vectors() {
         }
         let known: Vec<Rotation> = c.get("known").map(|k| statements(k).iter().map(|r| Rotation::parse(r).unwrap()).collect()).unwrap_or_default();
         let start_kem = keys[c["start_ik_index"].as_u64().unwrap() as usize].1.clone();
-        let held = if known.is_empty() { VaultKeys::paired(start, start_kem) } else { VaultKeys::load(start, start_kem, known.clone()).unwrap() };
+        let held = if known.is_empty() { VaultKeys::paired(start, start_kem) } else { VaultKeys::load(known[0].old_ik, start, start_kem, known.clone()).unwrap() };
         let got = held.follow(&[], &links).outcome;
         // The same links as a notice carries them.
         let body = Builder::new().raw("rotation", raw.last().unwrap()).raw("rotations", &format!("[{}]", raw.join(","))).finish();
@@ -516,6 +607,9 @@ fn the_vaults_identity_rotate_vectors() {
             let e = f.follow(&[], &[second.clone()]).outcome.unwrap_err();
             assert!(matches!(&e, RotationError::Conflict(x) if x.old_ik == start && &x.first == f.ik() && &x.second == second.new_ik()), "{name}");
             assert!(matches!(want, Err(RotationError::Conflict(_))), "{name}");
+            // In one notice too.
+            let e = held.follow(&[], &[links[0].clone(), second.clone()]).outcome.unwrap_err();
+            assert!(matches!(&e, RotationError::Conflict(x) if x.old_ik == start && &x.first == f.ik()), "{name}: in one notice");
             continue;
         }
         match want {
