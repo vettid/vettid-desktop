@@ -568,6 +568,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
     }
 
+    /// The vault's identity key this device was paired with (§6.7): the key
+    /// it names its own member by in a call and verifies ICE configurations
+    /// under. Rotations aren't followed yet (above), so it stays the paired
+    /// key.
+    pub fn vault_ik(&self) -> [u8; 32] {
+        self.state.vault.ik.to_bytes()
+    }
+
     /// The device id the vault assigned.
     pub fn device_id(&self) -> Option<&str> {
         self.state.device_id.as_deref()
