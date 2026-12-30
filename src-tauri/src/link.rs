@@ -2051,7 +2051,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let snap = link.snapshot(Utc::now());
         assert!(snap.active_at(Utc::now()));
         assert_eq!(snap.session_id.as_deref(), Some("s-1"));
@@ -2066,7 +2066,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
 
         vault.revoke(false);
@@ -2095,7 +2095,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.revoke(false);
         let mut slot = Some(link);
         assert!(matches!(refresh_round(&mut slot).await, Round::Stop(_, Some(REFUSED_NOTICE))));
@@ -2236,7 +2236,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.revoke(true);
         let mut slot = Some(link);
         assert_eq!(refresh_round(&mut slot).await, Round::Unlinked { erased: true });
@@ -2252,7 +2252,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let now = Utc::now();
         let snap = link.snapshot(now);
         assert!(snap.active_at(now) && !snap.stale);
@@ -2279,7 +2279,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_vault, mut link) = FakeVault::paired(dir.path());
         assert!(link.keep_refreshing(Utc::now()), "no baseline yet");
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert!(link.keep_refreshing(Utc::now()), "no session, but the vault's state is kept in view");
     }
 
@@ -2290,7 +2290,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.event("device.session.ended", "{\"reason\":\"ended\"}", Utc::now());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert!(link.session.take_held().is_empty());
     }
 
@@ -2301,7 +2301,7 @@ mod tests {
     async fn an_earlier_denial_doesnt_end_the_wait() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.event("device.session.ended", "{\"reason\":\"denied\"}", Utc::now() - TimeDelta::seconds(30));
         vault.grant_on_request(("s-2", Utc::now() + TimeDelta::hours(1)));
         let mut asked = false;
@@ -2333,7 +2333,7 @@ mod tests {
     async fn a_message_stamped_ahead_doesnt_lose_the_grant() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.event("device.session.ended", "{\"reason\":\"ended\"}", Utc::now() + TimeDelta::seconds(10));
         vault.grant_on_request(("s-2", Utc::now() + TimeDelta::hours(1)));
         if let Err(f) = link.request_access(|| {}, || false).await {
@@ -2349,7 +2349,7 @@ mod tests {
     async fn a_denial_of_this_request_ends_the_wait() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.deny_on_request();
         assert_eq!(link.request_access(|| {}, || false).await, Err(RequestFailed::Denied));
         assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
@@ -2364,7 +2364,7 @@ mod tests {
     async fn an_unanswered_request_lapses_at_its_exp_not_before() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let window = TimeDelta::seconds(2);
         vault.request_window(window);
         let start = Utc::now();
@@ -2389,7 +2389,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.deny_on_request();
         let r = link.request_access(|| {}, || false).await;
         assert_eq!(r, Err(RequestFailed::DeniedWhileLive));
@@ -2403,7 +2403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert_eq!(link.end().await, Ok(EndOutcome::Ended));
         assert!(!link.snapshot(Utc::now()).active_at(Utc::now()));
         assert!(link.session.access_end().is_none());
@@ -2416,7 +2416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.end_mode(fake::EndMode::Silent);
         vault.absent_session_member();
         assert_eq!(link.end().await, Ok(EndOutcome::Unconfirmed));
@@ -2429,7 +2429,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.end_mode(fake::EndMode::Silent);
         assert_eq!(link.end().await, Err(AccessError::EndUnconfirmed));
         assert!(link.session.access_end().is_some());
@@ -2447,7 +2447,7 @@ mod tests {
         let (vault, mut link) = FakeVault::paired(dir.path());
         let exp = Utc::now() + TimeDelta::hours(1);
         vault.set_session(Some(("s-1", exp)));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let now = Utc::now();
         let snap = link.snapshot(now);
         let shown = snap.shown_expiry(now).expect("live");
@@ -2463,7 +2463,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let before = link.snapshot(Utc::now());
         assert!(!before.end_pending);
         let meanwhile = before.without_session();
@@ -2481,7 +2481,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.end_mode(fake::EndMode::Replace("s-2".into(), Utc::now() + TimeDelta::hours(1)));
         assert_eq!(link.end().await, Ok(EndOutcome::Replaced));
         let snap = link.snapshot(Utc::now());
@@ -2597,7 +2597,7 @@ mod tests {
     async fn live(dir: &std::path::Path) -> (FakeVault, Link<FakeVault, SystemClock>) {
         let (vault, mut link) = FakeVault::paired(dir);
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let snap = link.snapshot(Utc::now());
         assert!(snap.active_at(Utc::now()));
         assert_eq!(snap.vault, VaultView::open(link.vault_checked.unwrap() + STALE_AFTER));
@@ -2629,7 +2629,7 @@ mod tests {
 
         // The vault ended the session while this desktop was off.
         vault.set_session(None);
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let now = Utc::now();
         let snap = link.snapshot(now);
         assert!(!snap.active_at(now), "an ended session isn't live after a restart");
@@ -2637,7 +2637,7 @@ mod tests {
 
         // Control: a status that names a session makes it live.
         vault.set_session(Some(("s-2", Utc::now() + TimeDelta::hours(1))));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
     }
 
@@ -2671,7 +2671,7 @@ mod tests {
         let (vault, mut link) = live(dir.path()).await;
         let before = statuses(&vault);
         vault.event_now("vault.locking", &locking_body(UNLOCK_2), Some(Utc::now() + TimeDelta::seconds(60)));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert_eq!(statuses(&vault), before + 2, "read, then read again");
         let snap = link.snapshot(Utc::now());
         assert!(snap.active_at(Utc::now()));
@@ -2690,7 +2690,7 @@ mod tests {
             let (vault, mut link) = FakeVault::paired(dir.path());
             vault.set_unlock_id(None);
             vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
-            link.read_status().await.unwrap();
+            link.read_status_in_test().await;
             assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
             let before = statuses(&vault);
             vault.event_now("vault.locking", &locking_body(UNLOCK_1), Some(Utc::now() + TimeDelta::seconds(60)));
@@ -2721,7 +2721,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = live(dir.path()).await;
         vault.event_now("vault.locking", &locking_body(UNLOCK_1), Some(Utc::now() - TimeDelta::seconds(1)));
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let snap = link.snapshot(Utc::now());
         assert!(snap.active_at(Utc::now()));
         assert_eq!(snap.vault.state, VaultShown::Open);
@@ -2772,7 +2772,7 @@ mod tests {
     async fn owner_check_required_sets_held() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         // Requests refused, while the status (read earlier) said ok.
         vault.hold(true, "");
         vault.set_owner_check(Some(owner_check("ok", false, "")));
@@ -2848,7 +2848,7 @@ mod tests {
     async fn an_idle_open_vault_decays_to_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         assert_eq!(link.snapshot(Utc::now()).vault.state, VaultShown::Open);
         assert!(link.keep_refreshing(Utc::now()), "Open, no session: still refreshing");
         vault.lock_silently();
@@ -2943,8 +2943,18 @@ mod tests {
         let (vault, mut link) = live(dir.path()).await;
         assert_eq!(link.next_wait(Utc::now()), REFRESH_EVERY, "open: the usual pace");
         vault.lock_vault(None);
-        let _ = link.refresh().await;
-        assert!(matches!(link.vault_now(Utc::now()), VaultState::Locked { .. }));
+        let start = std::time::Instant::now();
+        let read = link.refresh().await;
+        // Failed once in ten parallel runs on a busy machine (cause not
+        // known): say what was found, so the next failure tells whether it
+        // is time or how "locked" is decided.
+        let found = link.vault_now(Utc::now());
+        assert!(
+            matches!(found, VaultState::Locked { .. }),
+            "after the lock, one read: {found:?}; read: {read:?}; reached the relay: {}; took {:?}",
+            link.session.last_request_reached(),
+            start.elapsed()
+        );
         assert_eq!(link.next_wait(Utc::now()), secs(0), "the lock notice: the next read at once");
         let mut waits = Vec::new();
         for _ in 0..6 {
@@ -3048,7 +3058,7 @@ mod tests {
         for answered in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let (vault, mut link) = FakeVault::paired(dir.path());
-            link.read_status().await.unwrap();
+            link.read_status_in_test().await;
             let round = Utc::now() - TimeDelta::minutes(4) + TimeDelta::seconds(60);
             // The old loop's round, 3 minutes ago, and its on-time waking.
             *link.marks() = LoopMarks { due: Some(round), woke: Some(round) };
@@ -3058,7 +3068,7 @@ mod tests {
                 assert!(link.marks().due.is_some_and(|d| d > Utc::now()), "the belt: the vault's answers moved the round");
             } else {
                 vault.set_session(Some(("s-2", Utc::now() + TimeDelta::hours(1))));
-                link.read_status().await.unwrap();
+                link.read_status_in_test().await;
                 // As if nothing had moved the round: only the old loop's
                 // on-time waking keeps this from reading as a sleep.
                 *link.marks() = LoopMarks { due: Some(round), woke: Some(round) };
@@ -3429,7 +3439,7 @@ mod tests {
     async fn a_pending_request_ends_on_a_hold() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         let deadline = vettid_vms::envelope::format_ts(Utc::now() - TimeDelta::minutes(1));
         vault.after_request(AfterRequest::Hold(format!(r#"{{"deadline":"{deadline}","waiting":{{"messages":1,"requests":0,"calls":0,"other":0}}}}"#)));
         let mut asked = false;
@@ -3448,7 +3458,7 @@ mod tests {
     async fn a_pending_request_ends_on_a_lock_and_a_later_grant_waits_for_a_status() {
         let dir = tempfile::tempdir().unwrap();
         let (vault, mut link) = FakeVault::paired(dir.path());
-        link.read_status().await.unwrap();
+        link.read_status_in_test().await;
         vault.after_request(AfterRequest::Lock);
         let r = link.request_access(|| {}, || false).await;
         assert_eq!(r, Err(RequestFailed::Locked));

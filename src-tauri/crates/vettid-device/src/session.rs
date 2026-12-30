@@ -11,9 +11,14 @@
 //!   inner `id` (§8.2). An application retry reuses the inner id
 //!   ([`Session::resend`], §8.6). Ephemeral types and `vault.lock` never
 //!   enter the stored outbox (§8.5, §8.6): [`Session::send_once`] deposits
-//!   them once, from memory. Nor does `message.send` ([`memory_only`]):
-//!   its body is message plaintext, which the desktop plan keeps off disk
-//!   and out of `device.enc` (DESKTOP-REWORK-PLAN Phase 5, 5.1). It is
+//!   them once, from memory. Nor do the [`memory_only`] types:
+//!   `message.send`, whose body is message plaintext, which the desktop
+//!   plan keeps off disk and out of `device.enc` (DESKTOP-REWORK-PLAN
+//!   Phase 5, 5.1), and `call.start`, `call.update` and `call.answer`,
+//!   which carry a call's SDP (CALLS-PLAN §14.5, exit test DT21 "Nothing
+//!   stored": no SDP in the app's data folder). A `call.answer` (an event)
+//!   goes with [`Session::send_once`]. A response to any of them (a
+//!   `reply_unsupported`) carries no SDP and goes as usual. A memory-only request is
 //!   deposited once from memory, as VAULT-MESSAGING §8.6 has a device
 //!   deposit a request (the `quota_exceeded` row of its error table, the
 //!   paragraph "A device" (0.88.8): "a request (§8.1) ... deposited once,
@@ -203,8 +208,10 @@ pub fn outbox_allowed(kind: &str) -> bool {
     durable(kind) && kind != "vault.lock" && !memory_only(kind)
 }
 
-/// Whether `kind` is a request whose body is message plaintext
-/// (`message.send`, §10.5), which never reaches the store: the desktop
+/// Whether `kind`'s body never reaches the store: a request whose body is
+/// message plaintext (`message.send`, §10.5), and the call messages that
+/// carry an SDP ([`MEMORY_ONLY_REQUESTS`], [`MEMORY_ONLY_EVENTS`]). For
+/// `message.send`: the desktop
 /// plan's rule that message plaintext is never written to disk or to
 /// `device.enc` (DESKTOP-REWORK-PLAN Phase 5, 5.1). It is sealed and
 /// deposited once from memory, as VAULT-MESSAGING §8.6 has a device
@@ -215,8 +222,19 @@ pub fn outbox_allowed(kind: &str) -> bool {
 /// body), so a late answer is still taken, and a retry under that id
 /// ([`Session::request_again`]) is the caller's.
 pub fn memory_only(kind: &str) -> bool {
-    kind == "message.send"
+    MEMORY_ONLY_REQUESTS.contains(&kind) || MEMORY_ONLY_EVENTS.contains(&kind)
 }
+
+/// The [`memory_only`] requests: `message.send` (message plaintext),
+/// `call.start` and `call.update` (a call's SDP; CALLS-PLAN §14.5, DT21).
+pub const MEMORY_ONLY_REQUESTS: &[&str] = &["message.send", "call.start", "call.update"];
+
+/// The [`memory_only`] events: `call.answer` (a call's SDP). Deposited
+/// once from memory by [`Session::send_once`]; a durable type, so its
+/// `exp` is optional. One that may have arrived (`MaybeSent`) is never
+/// sent again: a repeat has a new id, and the vault would end the call
+/// for this device (`unavailable`).
+pub const MEMORY_ONLY_EVENTS: &[&str] = &["call.answer"];
 
 /// The longest `exp` ahead of now a `vault.lock` may carry (§8.6).
 pub const VAULT_LOCK_MAX_EXP: TimeDelta = TimeDelta::seconds(60);
@@ -288,8 +306,8 @@ pub enum SessionError {
     /// A request had no response within its timeout.
     TimedOut,
     /// This type may not wait in the stored outbox (an ephemeral type, or
-    /// `vault.lock`): use [`Session::send_once`]. A [`memory_only`] type
-    /// goes only as a request.
+    /// `vault.lock`): use [`Session::send_once`]. A [`memory_only`] request
+    /// goes only as a request, a memory-only event only by `send_once`.
     NotQueueable,
     /// `send_once` takes an ephemeral type with an `exp` in the future, or
     /// `vault.lock` with an `exp` at most 60 s ahead (§8.5, §8.6).
@@ -1110,8 +1128,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if self.state.refused {
             return Err(SessionError::Refused);
         }
-        if !outbox_allowed(&inner.kind) {
-            if request && memory_only(&inner.kind) {
+        // A response to a memory-only type carries no SDP: it goes as
+        // usual.
+        if !outbox_allowed(&inner.kind) && !(inner.response.is_some() && memory_only(&inner.kind)) {
+            if request && MEMORY_ONLY_REQUESTS.contains(&inner.kind.as_str()) {
                 return self.request_once(store, inner).await;
             }
             return Err(SessionError::NotQueueable);
@@ -1227,14 +1247,18 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.send_inner(store, inner, request).await
     }
 
-    /// Deposit an ephemeral message or `vault.lock` once, from memory, not
-    /// through the stored outbox (§8.5, §8.6): if it isn't accepted now,
+    /// Deposit an ephemeral message, `vault.lock` or a memory-only event
+    /// ([`MEMORY_ONLY_EVENTS`]) once, from memory, not through the stored
+    /// outbox (§8.5, §8.6): if it isn't accepted now,
     /// it isn't sent, and the error says so: `MaybeSent` if the deposit
     /// may have been stored all the same (never `Ok`), `Refused` (and the
     /// session refused, as in a flush) on `token_revoked`. The epoch's
     /// `seq` is stored first. Only those types: an ephemeral type needs an `exp` in the
-    /// future (§8.5), and `vault.lock` one at most 60 seconds ahead (§8.6);
-    /// both are checked before anything is sealed.
+    /// future (§8.5), `vault.lock` one at most 60 seconds ahead (§8.6), and
+    /// a memory-only event none or one in the future; they are checked
+    /// before anything is sealed. A memory-only event that may have
+    /// arrived (`MaybeSent`) counts as sent: never send it again, as a
+    /// repeat goes under a new id ([`MEMORY_ONLY_EVENTS`]).
     pub async fn send_once(&mut self, store: &mut impl Persist, kind: &str, body: &str, exp: Option<DateTime<Utc>>) -> Result<String, SessionError> {
         if self.state.refused {
             return Err(SessionError::Refused);
@@ -1242,6 +1266,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let now = self.clock.now();
         let exp_ok = match (kind, exp) {
             ("vault.lock", Some(e)) => e > now && e - now <= VAULT_LOCK_MAX_EXP,
+            (k, e) if MEMORY_ONLY_EVENTS.contains(&k) => e.is_none_or(|e| e > now),
             (k, Some(e)) if !durable(k) => e > now,
             _ => false,
         };
