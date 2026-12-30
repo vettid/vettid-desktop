@@ -248,7 +248,12 @@ async fn a_reset_stops_a_stalled_operation_and_keeps_the_change() {
     let stop = tokio::time::sleep(std::time::Duration::from_millis(300));
     let r = link_op_with(&s, || true, || false, |_| {}, stop, "test.change", body.clone(), any, true).await;
     assert_eq!(r, Err(OpError::Unconfirmed));
-    assert!(start.elapsed() < std::time::Duration::from_secs(3), "held the link {:?} past the reset", start.elapsed());
+    // Without the reset the operation holds the link until OP_TIMEOUT
+    // (measured: 6 s, the stalled collects cut by it); with it, about the
+    // 300 ms to the stop. The bound is what holds it otherwise, not a
+    // fixed time that load can reach.
+    let held = start.elapsed();
+    assert!(held < OP_TIMEOUT.to_std().unwrap(), "held the link {held:?}, as long as without the reset");
     let mut g = s.lock().await;
     let l = g.as_mut().unwrap();
     let kept = l.unconfirmed.clone().expect("the cut-off change is kept");

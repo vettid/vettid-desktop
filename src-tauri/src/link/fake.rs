@@ -206,6 +206,12 @@ impl State {
 }
 
 /// The fake vault, shared with its transport.
+/// How long a link over the fake vault waits for an answer (the app: 30 s).
+/// A request the vault leaves unanswered on purpose (an end it ignores)
+/// waits this long; one it answers must be answered within it even on a
+/// busy machine, where 1 s was too short for `vault.status`.
+pub(crate) const FAKE_ANSWER_WAIT: TimeDelta = TimeDelta::seconds(3);
+
 #[derive(Clone)]
 pub(crate) struct FakeVault(Arc<Mutex<State>>);
 
@@ -299,8 +305,7 @@ impl FakeVault {
         let t = fake.clone();
         let session = Session::open(&mut store, move |_| t, SystemClock).expect("open").expect("paired");
         let mut link = Link::new(session, store);
-        // Unanswered requests (an end the vault ignores) wait 1 s, not 30.
-        link.access = Access::with_timeout(TimeDelta::seconds(1));
+        link.access = Access::with_timeout(FAKE_ANSWER_WAIT);
         (fake, link)
     }
 
@@ -312,7 +317,7 @@ impl FakeVault {
         let Link { store, .. } = link;
         let t = fake.clone();
         let mut link = Link::open_with(store, move |_| t).map_err(|e| e.0).expect("open").expect("paired");
-        link.access = Access::with_timeout(TimeDelta::seconds(1));
+        link.access = Access::with_timeout(FAKE_ANSWER_WAIT);
         (fake, link)
     }
 
