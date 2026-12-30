@@ -192,7 +192,15 @@ impl Transport for LeaseRelay {
     fn drop_connections(&self) {
         self.b.lock().unwrap().drops += 1;
     }
+    /// A deposit (plain `deposit` isn't): stored, and signed at a time of
+    /// its own, an hour back, so a test can tell it from the call's.
+    async fn deposit_signed(&self, _: &str, _: &str, _: &Token, payload: &[u8]) -> Result<(String, Option<vettid_relay::client::Signed>), DepositError> {
+        let id = self.deposit_now(std::str::from_utf8(payload).unwrap());
+        Ok((id, Some(vettid_relay::client::Signed { wall: SIGNED_AT.parse().unwrap(), mono: Instant::now() - Duration::from_secs(5) })))
+    }
 }
+
+const SIGNED_AT: &str = "2026-10-01T11:00:00Z";
 
 /// A wall clock a test can step: the system's, plus an offset.
 #[derive(Clone, Default)]
@@ -1089,4 +1097,16 @@ async fn kept_connections_are_dropped_after_a_wake_or_a_cut() {
     settle().await;
     h.restart();
     assert_eq!(r.b.lock().unwrap().drops, 2, "a wake");
+}
+
+/// A deposit through the pump returns the inner transport's signing time
+/// for the attempt the relay took, not one of its own.
+#[tokio::test(start_paused = true)]
+async fn a_deposit_through_the_pump_keeps_its_signing_time() {
+    let (r, p, _h) = pumped();
+    let (_, signed) = p.deposit_signed(BASE, "mb", &Token::from_received("v4.public.test".into()), b"hello").await.unwrap();
+    let signed = signed.expect("the inner transport's time");
+    assert_eq!(signed.wall, SIGNED_AT.parse::<chrono::DateTime<Utc>>().unwrap());
+    assert_eq!(Instant::now() - signed.mono, Duration::from_secs(5));
+    assert_eq!(r.b.lock().unwrap().msgs.len(), 1, "deposited once");
 }

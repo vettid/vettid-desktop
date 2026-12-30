@@ -240,7 +240,7 @@ fn stored_state_round_trips() {
         awaiting: Vec::new(),
         seen: [("01JB2Z6V9K3M4N5P6Q7R8S9T0V".to_string(), vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap())].into(),
         seen_inner: Default::default(),
-        outbox: vec![crate::store::OutboxEntry { kind: "test.ping".into(), payload: vec![1, 2, 3], created: vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap(), exp: vettid_vms::envelope::parse_ts("2026-10-01T12:01:00.000Z"), re: Some("01JB2Z6V9K3M4N5P6Q7R8S9T0X".into()) }],
+        outbox: vec![crate::store::OutboxEntry { kind: "test.ping".into(), payload: vec![1, 2, 3], created: vettid_vms::envelope::parse_ts("2026-10-01T12:00:00.000Z").unwrap(), exp: vettid_vms::envelope::parse_ts("2026-10-01T12:01:00.000Z"), re: Some("01JB2Z6V9K3M4N5P6Q7R8S9T0X".into()), maybe_stored: true }],
         asked: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), vettid_vms::envelope::parse_ts("2026-10-02T12:00:00.000Z").unwrap())].into(),
         asked_kinds: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), "test.ask".to_string())].into(),
         refused: true,
@@ -256,6 +256,19 @@ fn stored_state_round_trips() {
     let json = state.to_json();
     let back = DeviceState::from_json(json.as_bytes()).unwrap();
     assert_eq!(back.to_json().as_str(), json.as_str());
+    assert!(back.outbox[0].maybe_stored, "kept across a restart");
+    let mut not = state.clone();
+    not.outbox[0].maybe_stored = false;
+    let json_not = not.to_json();
+    assert!(!DeviceState::from_json(json_not.as_bytes()).unwrap().outbox[0].maybe_stored, "false is kept too");
+    // An entry stored by an earlier build, without the field: it may have
+    // been stored, since nothing says it wasn't.
+    let before = json_not.replace(r#","maybe_stored":false"#, "");
+    assert_ne!(before, json_not.as_str());
+    assert!(DeviceState::from_json(before.as_bytes()).unwrap().outbox[0].maybe_stored);
+    // Not a bool: refused as corrupt, not read as either.
+    let bad = json_not.replace(r#""maybe_stored":false"#, r#""maybe_stored":"no""#);
+    assert_eq!(DeviceState::from_json(bad.as_bytes()).unwrap_err(), StoreError::Corrupt);
     assert_eq!(Epoch::restore(back.epoch).id(), epoch.id());
     assert_eq!(DeviceState::from_json(b"{}").unwrap_err(), StoreError::Corrupt);
 }

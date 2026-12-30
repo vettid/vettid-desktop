@@ -184,6 +184,26 @@ mod kept_tests {
         assert!(!std::sync::Arc::ptr_eq(&a2, &h.client(A).unwrap()), "one kept at a time");
     }
 
+    /// A claim, the code's salts and a redeem go out on a client of their
+    /// own: nothing is kept for them, and a kept client stays as it was.
+    /// (Nothing listens at the port: each fails to connect.)
+    #[tokio::test]
+    async fn single_use_calls_keep_no_client() {
+        const NONE: &str = "https://127.0.0.1:1";
+        let kept = |h: &Http| h.kept.lock().unwrap().as_ref().map(|(_, c)| c.clone());
+        let h = Http::new(SigningKey::from_bytes(&[7; 32]));
+        let tag = [("t".to_string(), Zeroizing::new([0u8; 32]))];
+        assert!(h.get_claim(NONE, "c").await.is_err());
+        assert!(h.pair_code_salts(NONE).await.is_err());
+        assert!(h.pair_code_redeem(NONE, &tag).await.is_err());
+        assert!(kept(&h).is_none(), "nothing kept");
+        let a = h.client(NONE).unwrap();
+        assert!(h.get_claim(NONE, "c").await.is_err());
+        assert!(h.pair_code_salts(NONE).await.is_err());
+        assert!(h.pair_code_redeem(NONE, &tag).await.is_err());
+        assert!(std::sync::Arc::ptr_eq(&a, &kept(&h).unwrap()), "the kept one stays");
+    }
+
     /// One relay by its origin, whatever the URL's text: a trailing `/`,
     /// the scheme's own port, the host's case.
     #[test]

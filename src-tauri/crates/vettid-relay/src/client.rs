@@ -1444,6 +1444,13 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
+    /// The idle time is 2 s, not whatever the constant was changed to: the
+    /// stated limit (a connection that died within it) depends on it.
+    #[test]
+    fn the_idle_time_is_two_seconds() {
+        assert_eq!(POOL_IDLE, Duration::from_secs(2));
+    }
+
     /// A connection is kept for the next call within [`POOL_IDLE`] (a
     /// burst), and not after it.
     #[tokio::test]

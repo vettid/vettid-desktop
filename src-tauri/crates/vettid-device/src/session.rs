@@ -221,8 +221,17 @@ pub enum SessionError {
     Refused,
     /// A relay call failed.
     Relay(RelayError),
-    /// The state couldn't be stored; nothing of the operation was acked
-    /// or sent, and it rolled back.
+    /// A deposit from memory ([`Session::send_once`]) failed in a way after
+    /// which it may have been stored (`possibly_delivered`): neither sent
+    /// nor not sent. The caller must not show it as sent. Calling
+    /// `send_once` again sends a new message (a new inner id), which the
+    /// vault can't tell from this one.
+    MaybeSent(RelayError),
+    /// The state couldn't be stored, and what the operation changed rolled
+    /// back: nothing was acked. What was deposited before the store failed
+    /// stays deposited: a flush stops at the entry it couldn't record (it
+    /// stays queued, marked as maybe stored if it was deposited), and a
+    /// refusal that couldn't be recorded is met again at the next call.
     Store(StoreError),
     /// Sealing failed.
     Seal(HandshakeError),
@@ -243,7 +252,7 @@ impl SessionError {
     /// SECURITY: that date is for telling the person only.
     pub fn clock_skew(&self) -> Option<Option<i64>> {
         match self {
-            Self::Relay(RelayError::ClockSkew { server_date }) => Some(*server_date),
+            Self::Relay(RelayError::ClockSkew { server_date }) | Self::MaybeSent(RelayError::ClockSkew { server_date }) => Some(*server_date),
             _ => None,
         }
     }
@@ -254,6 +263,7 @@ impl std::fmt::Display for SessionError {
         match self {
             Self::Refused => f.write_str("session: this device was removed from the vault"),
             Self::Relay(e) => write!(f, "session: {e}"),
+            Self::MaybeSent(e) => write!(f, "session: may have been sent: {e}"),
             Self::Store(e) => write!(f, "session: {e}"),
             Self::Seal(e) => write!(f, "session: {e}"),
             Self::TimedOut => f.write_str("session: no response in time"),
@@ -415,6 +425,7 @@ struct Checkpoint {
     awaiting: Vec<(ResponderState, String)>,
     refresh_sent: Option<tokio::time::Instant>,
     dropped: usize,
+    maybe_sent: usize,
 }
 
 impl<T: Transport, C: Clock> Session<T, C> {
@@ -422,7 +433,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// ([`DeviceState::load_paired`]: a pending state is removed).
     /// `make_transport` gets this device's relay key.
     pub fn open(store: &mut impl Persist, make_transport: impl FnOnce(SigningKey) -> T, clock: C) -> Result<Option<Self>, SessionError> {
-        let Some(state) = DeviceState::load_paired(store)? else { return Ok(None) };
+        let Some(mut state) = DeviceState::load_paired(store)? else { return Ok(None) };
+        // The head of the stored queue may have been in flight when the
+        // last run ended (killed mid-deposit): it may have been stored.
+        // Only the head: a flush saves after each entry the relay took.
+        if let Some(head) = state.outbox.first_mut() {
+            head.maybe_stored = true;
+        }
         let relay_key = SigningKey::from_bytes(&state.relay_seed);
         let now = clock.now();
         let ring = fit_ring(KeyringState { current: state.epoch.clone(), retired: state.retired.clone() }, now);
@@ -471,14 +488,84 @@ impl<T: Transport, C: Clock> Session<T, C> {
     }
 
     /// An outbox entry that leaves unsent (evicted, refused for good,
-    /// expired): reported, and if it is an `hs.resp`, its rekey can't be
-    /// finished and stops waiting (the `hs.init` is left to be answered
-    /// again).
+    /// expired, the device refused or unlinked): reported as not sent, or
+    /// as "may have been sent" if a deposit of it may have been stored
+    /// ([`OutboxEntry::maybe_stored`]); and if it is an `hs.resp`, its
+    /// rekey can't be finished and stops waiting (the `hs.init` is left to
+    /// be answered again).
+    ///
+    /// An `hs.resp` that may have been stored is treated as taken: the
+    /// vault may be finishing that rekey, so its `hs.init` counts as
+    /// handled and the rekey keeps waiting for its `hs.fin`. That includes
+    /// one never sent that was the stored head after a restart (see
+    /// `open`). If the vault never got it, it starts a new rekey: a new
+    /// `hs.init` (a new id) is answered, and establishing it ends this one
+    /// (as does the cap of [`MAX_AWAITING`]).
     fn lost(&mut self, e: OutboxEntry) {
-        if let Some(init) = &e.re {
-            self.abort_waiting(|w| w.init == *init);
+        if e.maybe_stored {
+            if let Some(init) = e.re {
+                let until = self.clock.now() + SEEN_KEEP;
+                self.state.seen_inner.insert(init, until);
+            }
+            self.maybe_sent.push(e.kind);
+        } else {
+            if let Some(init) = &e.re {
+                self.abort_waiting(|w| w.init == *init);
+            }
+            self.dropped.push(e.kind);
         }
-        self.dropped.push(e.kind);
+    }
+
+    /// `token_revoked`: this device is refused from now on, and what waits
+    /// in the outbox leaves unsent (reported, see [`Session::lost`]), with
+    /// `in_flight` (a message from memory that may have been stored) as
+    /// "may have been sent"; then stored. If that can't be stored, all of
+    /// it rolls back (nothing reported twice) and the refusal is met again
+    /// at the next call.
+    fn refuse(&mut self, store: &mut impl Persist, in_flight: Option<String>) -> Result<(), StoreError> {
+        let cp = self.checkpoint();
+        self.state.refused = true;
+        self.lose_outbox();
+        self.maybe_sent.extend(in_flight);
+        if let Err(e) = self.save(store) {
+            self.rollback(cp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The outbox waits a backoff (at least `wait`), doubled for the next
+    /// time; `releasable`: lifted early once a collect gets through.
+    fn hold_outbox(&mut self, wait: Option<TimeDelta>, releasable: bool) {
+        // The backoff part with jitter (half fixed, half random), so
+        // desktops that failed together don't retry together (§7.2).
+        let own = TimeDelta::from_std(equal_jitter(self.outbox_backoff.to_std().unwrap_or_default())).unwrap_or(self.outbox_backoff);
+        let hold = wait.map_or(own, |w| w.max(own)).to_std().unwrap_or_default();
+        self.hold_until = Some(tokio::time::Instant::now() + hold);
+        self.hold_releasable = releasable;
+        self.hold_n = Some(crate::order::next());
+        self.outbox_backoff = (self.outbox_backoff * 2).min(OUTBOX_MAX_BACKOFF);
+    }
+
+    /// The outbox's head leaves unsent without a deposit (expired, or
+    /// stamped too far ahead), recorded as one step: rolled back if it
+    /// can't be stored, so it isn't reported twice.
+    fn drop_head(&mut self, store: &mut impl Persist, e: OutboxEntry) -> Result<(), SessionError> {
+        let cp = self.checkpoint();
+        self.state.outbox.remove(0);
+        self.lost(e);
+        if let Err(err) = self.save(store) {
+            self.rollback(cp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Every entry of the outbox leaves unsent (see [`Session::lost`]).
+    fn lose_outbox(&mut self) {
+        for e in std::mem::take(&mut self.state.outbox) {
+            self.lost(e);
+        }
     }
 
     /// The device id the vault assigned.
@@ -556,7 +643,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// The `type`s of outbox entries dropped without delivery since the
     /// last call (evicted at the cap, refused by the relay for good, or
-    /// expired): the caller tells the person they weren't sent.
+    /// expired): the caller tells the person they weren't sent. Kept in
+    /// memory only: if the app is killed between the save and this call,
+    /// the report is lost (the entries are gone from the stored queue).
     pub fn take_dropped(&mut self) -> Vec<String> {
         std::mem::take(&mut self.dropped)
     }
@@ -567,16 +656,21 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// the owner as a stale prompt for something the person was told
     /// failed. Returns how many were dropped.
     pub fn withdraw_held(&mut self, store: &mut impl Persist, kind: &str) -> Result<usize, SessionError> {
-        let (held, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.outbox).into_iter().partition(|e| e.kind == kind);
-        self.state.outbox = keep;
-        if held.is_empty() {
+        if !self.state.outbox.iter().any(|e| e.kind == kind) {
             return Ok(0);
         }
+        let cp = self.checkpoint();
+        let (held, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.outbox).into_iter().partition(|e| e.kind == kind);
+        self.state.outbox = keep;
         let n = held.len();
         for e in held {
             self.lost(e);
         }
-        self.save(store)?;
+        // Reported only once stored: otherwise all of it rolls back.
+        if let Err(e) = self.save(store) {
+            self.rollback(cp);
+            return Err(e.into());
+        }
         Ok(n)
     }
 
@@ -625,7 +719,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// The `type`s of outbox entries whose deposit failed in a way after
     /// which they may have been stored, since the last call: the caller can
-    /// show them as "may have been sent" (the vault dedupes a resend).
+    /// show them as "may have been sent" (the vault dedupes a resend). Kept
+    /// in memory only, as [`Session::take_dropped`]'s.
     pub fn take_maybe_sent(&mut self) -> Vec<String> {
         std::mem::take(&mut self.maybe_sent)
     }
@@ -709,6 +804,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             awaiting: self.awaiting_states(),
             refresh_sent: self.refresh_sent,
             dropped: self.dropped.len(),
+            maybe_sent: self.maybe_sent.len(),
         }
     }
 
@@ -731,6 +827,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         self.refresh_sent = c.refresh_sent;
         self.dropped.truncate(c.dropped);
+        self.maybe_sent.truncate(c.maybe_sent);
         self.dirty = false;
     }
 
@@ -753,14 +850,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// Seal `inner` and put it in the outbox under `label` (not stored or
     /// sent yet). A token entry replaces a waiting one of its label: only
-    /// the newest is worth sending. Past the cap the oldest is evicted
-    /// and reported.
+    /// the newest is worth sending; the one replaced isn't reported, on
+    /// purpose (it is the device's own upkeep, and the newer one carries
+    /// it). Past the cap the oldest is evicted and reported.
     fn queue(&mut self, label: &str, mut inner: Inner) -> Result<(), SessionError> {
         let env = self.keys.current_mut().seal(&mut inner).map_err(SessionError::Seal)?;
         if [RELAY_TOKEN_ISSUED, REFRESH_REQUEST].contains(&label) {
             self.state.outbox.retain(|o| o.kind != label);
         }
-        self.push_outbox(OutboxEntry { kind: label.to_string(), payload: env, created: self.clock.now(), exp: inner.exp, re: None });
+        self.push_outbox(OutboxEntry { kind: label.to_string(), payload: env, created: self.clock.now(), exp: inner.exp, re: None, maybe_stored: false });
         Ok(())
     }
 
@@ -896,10 +994,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             Ok(_) => Ok(id),
             Err(d) => match &d.error {
                 RelayError::Relay { code, .. } if code == "token_revoked" => {
-                    self.state.refused = true;
-                    let lost: Vec<String> = self.state.outbox.drain(..).map(|o| o.kind).collect();
-                    self.dropped.extend(lost);
-                    self.save(store)?;
+                    self.refuse(store, None)?;
                     Err(SessionError::Refused)
                 }
                 _ if d.possibly_delivered && !d.error.retryable() => Ok(id),
@@ -927,8 +1022,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
 
     /// Deposit an ephemeral message or `vault.lock` once, from memory, not
     /// through the stored outbox (§8.5, §8.6): if it isn't accepted now,
-    /// it isn't sent, and the error says so. The epoch's `seq` is stored
-    /// first. Only those types: an ephemeral type needs an `exp` in the
+    /// it isn't sent, and the error says so: `MaybeSent` if the deposit
+    /// may have been stored all the same (never `Ok`), `Refused` (and the
+    /// session refused, as in a flush) on `token_revoked`. The epoch's
+    /// `seq` is stored first. Only those types: an ephemeral type needs an `exp` in the
     /// future (§8.5), and `vault.lock` one at most 60 seconds ahead (§8.6);
     /// both are checked before anything is sealed.
     pub async fn send_once(&mut self, store: &mut impl Persist, kind: &str, body: &str, exp: Option<DateTime<Utc>>) -> Result<String, SessionError> {
@@ -958,8 +1055,22 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
         match sent {
             Ok(_) => Ok(inner.id),
-            Err(d) if d.possibly_delivered && !d.error.retryable() => Ok(inner.id),
-            Err(d) => Err(SessionError::Relay(d.error)),
+            Err(d) => match &d.error {
+                // As in `flush`: this device is refused from now on, and
+                // what waits in the outbox leaves unsent.
+                RelayError::Relay { code, .. } if code == "token_revoked" => {
+                    let in_flight = d.possibly_delivered.then(|| inner.kind.clone());
+                    match self.refuse(store, in_flight) {
+                        Ok(()) => Err(SessionError::Refused),
+                        // Not recorded: the caller still learns that this
+                        // message may have been stored.
+                        Err(_) if d.possibly_delivered => Err(SessionError::MaybeSent(d.error)),
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                _ if d.possibly_delivered => Err(SessionError::MaybeSent(d.error)),
+                _ => Err(SessionError::Relay(d.error)),
+            },
         }
     }
 
@@ -1094,11 +1205,17 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if self.state.outbox.is_empty() || self.hold_until.is_some_and(|h| tokio::time::Instant::now() < h) {
             return Ok(());
         }
+        // What isn't stored yet (a failed save, a mark left by a cancelled
+        // deposit) is stored first: after a kill, the stored queue's head
+        // must be the entry that was in flight.
+        if self.dirty {
+            self.save(store)?;
+        }
         let to = self.state.vault.relay.clone();
         let token = Token::from_received(self.state.vault_token.to_string());
         let mut changed = false;
         let mut temporary = None;
-        while let Some(e) = self.state.outbox.first().cloned() {
+        while let Some(mut e) = self.state.outbox.first().cloned() {
             // Each entry is judged at its own turn, after the deposits
             // before it: one sample of this clock, wall and monotonic
             // together, for its age, the confirmation and its deposit's
@@ -1122,17 +1239,22 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 if !(e.created - now > MAX_CLOCK_SKEW_FUTURE + CLOCK_TOLERANCE && self.clock_confirmed_at(signed)) {
                     break;
                 }
-                self.state.outbox.remove(0);
-                self.lost(e);
-                changed = true;
+                self.drop_head(store, e)?;
                 continue;
             }
             if now - e.created > OUTBOX_MAX_AGE || e.exp.is_some_and(|x| now > x) {
-                self.state.outbox.remove(0);
-                self.lost(e);
-                changed = true;
+                self.drop_head(store, e)?;
                 continue;
             }
+            // Marked in memory while its deposit is in flight: if the flush
+            // is cancelled meanwhile, the entry keeps the mark, and the
+            // next save stores it. Taken back only on a certain "not
+            // stored" below.
+            let (was, was_dirty) = (e.maybe_stored, self.dirty);
+            if let Some(f) = self.state.outbox.first_mut() {
+                f.maybe_stored = true;
+            }
+            self.dirty = true;
             let sent = self.transport.deposit_signed(&to.url, &to.mailbox, &token, &e.payload).await;
             self.note_clock(sent.as_ref().map(|(_, at)| signed.signed_at(*at)).map_err(|d| &d.error));
             let taken = match sent {
@@ -1142,71 +1264,84 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     }
                     true
                 }
-                Err(d) => match &d.error {
-                    RelayError::Relay { code, .. } if code == "token_revoked" => {
-                        self.state.refused = true;
-                        // This entry may have been stored by an earlier
-                        // attempt of the same call (a retry): "may have
-                        // been sent", not "not sent". The rest were never
-                        // tried.
-                        if d.possibly_delivered {
-                            self.state.outbox.remove(0);
-                            self.maybe_sent.push(e.kind.clone());
+                Err(d) => {
+                    // This entry may have been stored, by an attempt of this
+                    // call (a retry) or of an earlier one: it keeps that,
+                    // stored with it, whatever comes next. Certainly not
+                    // stored by this call: as it was before.
+                    let mark = was || d.possibly_delivered;
+                    e.maybe_stored = mark;
+                    if let Some(f) = self.state.outbox.first_mut() {
+                        f.maybe_stored = mark;
+                    }
+                    if mark != was {
+                        changed = true;
+                    } else {
+                        self.dirty = was_dirty;
+                    }
+                    match &d.error {
+                        RelayError::Relay { code, .. } if code == "token_revoked" => {
+                            self.refuse(store, None)?;
+                            return Err(SessionError::Refused);
                         }
-                        let lost: Vec<String> = self.state.outbox.drain(..).map(|o| o.kind).collect();
-                        self.dropped.extend(lost);
-                        self.save(store)?;
-                        return Err(SessionError::Refused);
+                        RelayError::Relay { status: 429, retry_after, .. } => {
+                            let wait = retry_after.map(|s| TimeDelta::seconds(s.min(3600) as i64));
+                            temporary = Some((d.error.clone(), wait, false));
+                            break;
+                        }
+                        // #107: this computer's clock, refused by the relay. Not
+                        // the message's fault: it and the rest stay, and go out
+                        // once a signed call gets through again (the hold is
+                        // released then, as for an unreachable relay).
+                        RelayError::ClockSkew { .. } => {
+                            temporary = Some((d.error.clone(), None, true));
+                            break;
+                        }
+                        err if err.retryable() => {
+                            let unreachable = matches!(err, RelayError::Connect | RelayError::Transport);
+                            temporary = Some((err.clone(), None, unreachable));
+                            break;
+                        }
+                        // Refused for good: lost, as "may have been sent"
+                        // if this or an earlier call may have stored it.
+                        _ => false,
                     }
-                    RelayError::Relay { status: 429, retry_after, .. } => {
-                        let wait = retry_after.map(|s| TimeDelta::seconds(s.min(3600) as i64));
-                        temporary = Some((d.error.clone(), wait, false));
-                        break;
-                    }
-                    // #107: this computer's clock, refused by the relay. Not
-                    // the message's fault: it and the rest stay, and go out
-                    // once a signed call gets through again (the hold is
-                    // released then, as for an unreachable relay).
-                    RelayError::ClockSkew { .. } => {
-                        temporary = Some((d.error.clone(), None, true));
-                        break;
-                    }
-                    err if err.retryable() => {
-                        let unreachable = matches!(err, RelayError::Connect | RelayError::Transport);
-                        temporary = Some((err.clone(), None, unreachable));
-                        break;
-                    }
-                    _ if d.possibly_delivered => {
-                        self.maybe_sent.push(e.kind.clone());
-                        true
-                    }
-                    _ => false,
-                },
+                }
             };
+            // Recorded as one step: rolled back if it can't be stored.
+            let cp = self.checkpoint();
             self.state.outbox.remove(0);
-            // An hs.resp the relay took (or may have): its hs.init is
-            // handled now, and a retransmission of it is skipped. One that
-            // was refused for good is lost (see `lost`).
+            // An hs.resp the relay took: its hs.init is handled now, and a
+            // retransmission of it is skipped. One that was refused for
+            // good is lost (see `lost`).
             if !taken {
                 self.lost(e);
             } else if let Some(init) = &e.re {
                 self.state.seen_inner.insert(init.clone(), now + SEEN_KEEP);
             }
-            changed = true;
+            // Stored after each deposited entry, so that after a kill only
+            // the head of the stored queue can have been in flight (see
+            // `open`). One save for an ordinary single message, as before;
+            // a backlog pays one per entry. If it fails, the flush stops
+            // with the store error and this step rolls back: the entry is
+            // the head again, in memory as in the stored queue, marked as
+            // maybe stored if it was deposited (nothing reported twice).
+            if let Err(err) = self.save(store) {
+                self.rollback(cp);
+                // Deposited, but not recorded: it goes again, so not at
+                // once (a full disk would otherwise send a copy each
+                // round). Not lifted by a collect: the store, not the relay.
+                self.hold_outbox(None, false);
+                return Err(err.into());
+            }
+            changed = false;
         }
         if changed {
             self.save(store)?;
         }
         match temporary {
             Some((err, wait, unreachable)) => {
-                // The backoff part with jitter (half fixed, half random), so
-                // desktops that failed together don't retry together (§7.2).
-                let own = TimeDelta::from_std(equal_jitter(self.outbox_backoff.to_std().unwrap_or_default())).unwrap_or(self.outbox_backoff);
-                let hold = wait.map_or(own, |w| w.max(own)).to_std().unwrap_or_default();
-                self.hold_until = Some(tokio::time::Instant::now() + hold);
-                self.hold_releasable = unreachable;
-                self.hold_n = Some(crate::order::next());
-                self.outbox_backoff = (self.outbox_backoff * 2).min(OUTBOX_MAX_BACKOFF);
+                self.hold_outbox(wait, unreachable);
                 Err(SessionError::Relay(err))
             }
             None => {
@@ -1540,7 +1675,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             now,
         };
         let Ok((responder, resp)) = answer_rekey(raw, inner, self.keys.current(), &cfg) else { return };
-        self.push_outbox(OutboxEntry { kind: TYPE_RESP.into(), payload: resp, created: now, exp: None, re: Some(inner.id.clone()) });
+        self.push_outbox(OutboxEntry { kind: TYPE_RESP.into(), payload: resp, created: now, exp: None, re: Some(inner.id.clone()), maybe_stored: false });
         self.awaiting.push(Waiting { responder, init: inner.id.clone() });
         self.trim_awaiting();
     }
@@ -1656,8 +1791,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // Nothing else waiting in the inbox is acted on any more.
         self.state.inbox.retain(|e| e.kind == DEVICE_UNLINKED);
         self.state.refused = true;
-        let lost: Vec<String> = self.state.outbox.drain(..).map(|o| o.kind).collect();
-        self.dropped.extend(lost);
+        self.lose_outbox();
         self.abort_waiting(|_| true);
         reason
     }
