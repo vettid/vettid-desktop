@@ -149,6 +149,7 @@ pub(crate) mod vectors {
             "invite" => include_str!("../../tests/vectors/invite.json"),
             "rekey" => include_str!("../../tests/vectors/rekey.json"),
             "pair-code" => include_str!("../../tests/vectors/pair-code.json"),
+            "identity_rotate" => include_str!("../../tests/vectors/identity_rotate.json"),
             _ => panic!("no vector file {name}"),
         };
         serde_json::from_str(text).expect("vector JSON")
@@ -205,6 +206,7 @@ mod vendored {
             ("invite.json", include_bytes!("../../tests/vectors/invite.json").as_slice()),
             ("rekey.json", include_bytes!("../../tests/vectors/rekey.json").as_slice()),
             ("pair-code.json", include_bytes!("../../tests/vectors/pair-code.json").as_slice()),
+            ("identity_rotate.json", include_bytes!("../../tests/vectors/identity_rotate.json").as_slice()),
         ] {
             assert!(!text.contains(&b'\r'), "{name}: LF line endings, as in the vault");
             let hash = hex::encode(Sha256::digest(text));

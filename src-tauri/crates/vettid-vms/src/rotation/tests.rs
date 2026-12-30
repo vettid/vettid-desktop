@@ -268,3 +268,105 @@ fn a_second_successor_is_a_conflict_before_anything_else() {
     // Nothing in the error's Debug but its kind.
     assert_eq!(format!("{:?}", conflict(1, 2, 5).unwrap()), "Conflict");
 }
+
+/// What this module answers each case of the vault's `identity_rotate.json`
+/// (vettid-vault `vms/handshake`, VAULT-MESSAGING §3.4, §3.4.1). Every case
+/// in the file must be named here, so a new one fails until it is read.
+fn expected(name: &str) -> Result<(), RotationError> {
+    match name {
+        "single" | "chain" | "missed_links" | "chain_32" => Ok(()),
+        "wrong_sig_old" | "wrong_sig_new" | "signatures_swapped" | "relay_label" | "old_equals_new" => Err(RotationError::Signature),
+        "sig_old_missing" | "sig_new_missing" | "v_2" | "suite_1" | "too_many" => Err(RotationError::Body),
+        "wrong_start" | "broken_chain" | "back_to_earlier_key" | "unfollowed_leading_links" => Err(RotationError::Chain),
+        // Against a link followed; in "conflict", the second statement
+        // after the first was followed.
+        "conflict" | "conflict_after_known" => Err(RotationError::Conflict(Conflict { old_ik: [0; 32], first: [0; 32], second: [0; 32] })),
+        _ => panic!("a case this test doesn't know: {name}"),
+    }
+}
+
+fn statements(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().expect("an array").iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_vaults_identity_rotate_vectors() {
+    use crate::suite::vectors::{b64, hex, load, seed};
+    let v = load("identity_rotate");
+    // The keys, from their seeds.
+    let keys: Vec<(SigningKey, KemPublicKey)> = v["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            assert_eq!(k["index"].as_u64(), Some(i as u64));
+            let ik = SigningKey::from_bytes(&seed(&k["ik_seed_hex"]));
+            assert_eq!(ik.verifying_key().to_bytes().to_vec(), b64(&k["ik_b64"]), "ik {i}");
+            let kem = KemPrivateKey::from_seed(&seed(&k["kem_seed_hex"])).unwrap().public().clone();
+            assert_eq!(kem.as_bytes().to_vec(), b64(&k["kem_b64"]), "kem {i}");
+            (ik, kem)
+        })
+        .collect();
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 20);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let want = expected(name);
+        let start: [u8; 32] = b64(&c["start_ik_b64"]).try_into().unwrap();
+        assert_eq!(start, keys[c["start_ik_index"].as_u64().unwrap() as usize].0.verifying_key().to_bytes(), "{name}: start");
+        let raw = match c.get("rotation_json") {
+            Some(j) => vec![j.as_str().unwrap().to_owned()],
+            None => statements(&c["rotations"]),
+        };
+        let parsed: Result<Vec<Rotation>, _> = raw.iter().map(|r| Rotation::parse(r)).collect();
+        let links = match parsed {
+            Ok(links) => links,
+            Err(e) => {
+                assert_eq!(Err(e), want, "{name}: parse");
+                assert_eq!(c["valid"], false, "{name}");
+                continue;
+            }
+        };
+        // m, as the vault made it.
+        let msgs = c["messages_hex"].as_array().unwrap();
+        assert_eq!(msgs.len(), links.len(), "{name}");
+        for (l, m) in links.iter().zip(msgs) {
+            assert_eq!(message(&l.old_ik, &l.new_ik, &l.new_kem), hex(m), "{name}: m");
+        }
+        let known: Vec<Rotation> = c.get("known").map(|k| statements(k).iter().map(|r| Rotation::parse(r).unwrap()).collect()).unwrap_or_default();
+        let got = follow(&start, &known, &links);
+        if let Some(second) = c.get("second_statement") {
+            // The first is followed; the second, valid, from the same key, is a conflict.
+            let f = got.unwrap().unwrap();
+            assert_eq!(f.ik.to_vec(), b64(&c["library_final_ik_b64"]), "{name}");
+            let second = Rotation::parse(&second.to_string()).unwrap();
+            assert!(second.verify().is_ok(), "{name}: a valid second successor");
+            let e = follow(&f.ik, &f.links, &[second.clone()]).unwrap_err();
+            assert!(matches!(&e, RotationError::Conflict(x) if x.old_ik == start && x.first == f.ik && &x.second == second.new_ik()), "{name}");
+            assert!(matches!(want, Err(RotationError::Conflict(_))), "{name}");
+            // In one notice too.
+            assert!(matches!(follow(&start, &[], &[links[0].clone(), second]), Err(RotationError::Conflict(_))), "{name}: in one notice");
+            continue;
+        }
+        match want {
+            Ok(()) => {
+                assert_eq!(c["valid"], true, "{name}");
+                let f = got.unwrap().unwrap_or_else(|| panic!("{name}: nothing followed"));
+                assert_eq!(f.ik.to_vec(), b64(&c["final_ik_b64"]), "{name}: ik");
+                assert_eq!(f.kem.as_bytes().to_vec(), b64(&c["final_kem_b64"]), "{name}: kem");
+                assert_eq!(f.links.len(), links.len() - known.len(), "{name}: the links appended");
+            }
+            Err(RotationError::Conflict(_)) => {
+                assert_eq!(c["valid"], false, "{name}");
+                let k = &known[0];
+                assert!(matches!(got, Err(RotationError::Conflict(x)) if x.old_ik == k.old_ik && x.first == k.new_ik && x.second == links[0].new_ik), "{name}");
+            }
+            Err(e) => {
+                assert_eq!(c["valid"], false, "{name}");
+                assert!(c.get("final_ik_b64").is_none(), "{name}");
+                assert_eq!(got.err(), Some(e), "{name}");
+            }
+        }
+    }
+}
