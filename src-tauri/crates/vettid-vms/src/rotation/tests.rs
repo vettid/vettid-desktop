@@ -247,6 +247,13 @@ fn a_chain_is_followed_from_the_stored_key() {
     let k = outcome(6, &many[..5], &many).unwrap().unwrap();
     assert_eq!(k.ik(), &pk(33));
     assert_eq!(k.chain().len(), 32);
+    // The key paired with stays, over notices in turn, and what follow
+    // gives loads again.
+    let k1 = at(1, &[]).follow(&[], &[link(1, 2)]).outcome.unwrap().unwrap();
+    let k2 = k1.follow(&[], &[link(2, 3)]).outcome.unwrap().unwrap();
+    assert_eq!(k2.paired_ik(), &pk(1));
+    let again = VaultKeys::load(*k2.paired_ik(), *k2.ik(), k2.kem().clone(), k2.chain().to_vec()).unwrap();
+    assert_eq!(again.ik(), &pk(3));
     // Followed again from what it gave.
     assert!(k.follow(&[], &[many[31].clone()]).outcome.unwrap().is_none());
 }
@@ -500,6 +507,8 @@ fn seen_links_are_bounded_and_kept_in_order() {
     assert_eq!(marshal(&f.seen), marshal(&many[1..33]));
     // Not recorded, so not judged against either: two successors of 34
     // in one notice, past the cap, are no conflict (as the vault's).
+    // Filling the list takes links signed by the vault's keys, so it is
+    // no way in for anyone without one.
     let f = at(2, &[link(1, 2)]).follow(&many[1..33], &[link(34, 35), link(34, 36)]);
     assert_eq!(f.outcome.err(), Some(RotationError::Chain));
     assert_eq!(marshal(&f.seen), marshal(&many[1..33]));
