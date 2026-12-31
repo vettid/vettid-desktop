@@ -646,6 +646,13 @@ impl CallDriver {
         Ok(())
     }
 
+    /// The media couldn't make the restoring offer asked for
+    /// ([`CallEngine::restore_not_made`]): asked for again 30 s later.
+    pub fn restore_not_made(&mut self, call_id: &str) {
+        let now = self.now();
+        self.engine.restore_not_made(call_id, now);
+    }
+
     /// Answer the peer's update offer `seq` ([`CallEngine::update_answer`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn update_answer<T: Transport, C: Clock>(
