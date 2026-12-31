@@ -555,6 +555,27 @@ async fn a_check_is_given_up_at_the_offers_ring_end() {
     assert!(r.d.take_events().is_empty());
 }
 
+/// An offer handled later than it came (kept by an operation's wait)
+/// rings from its arrival, not from when it is handled.
+#[tokio::test]
+async fn a_kept_offer_rings_from_its_arrival() {
+    let mut r = rig().await;
+    let arrived = r.clock.now();
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    let msgs = r.s.poll(&mut r.store).await.unwrap();
+    r.clock.at(20);
+    for m in &msgs {
+        let _ = r.a.observe(&mut r.s, &mut r.store, m);
+        assert!(r.d.on_message_at(&mut r.a, &mut r.s, &mut r.store, m, arrived).await);
+    }
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    let [CallEvent::Ring { until, .. }] = &ev[..] else { panic!("{ev:?}") };
+    assert!(*until <= arrived.wall + TimeDelta::seconds(46), "from its arrival: {until} vs {}", arrived.wall);
+}
+
 /// A ring stops when the session ends, with nothing sent.
 #[tokio::test]
 async fn a_ring_stops_when_the_session_ends() {

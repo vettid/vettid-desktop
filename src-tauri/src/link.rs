@@ -654,7 +654,8 @@ pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     /// The calls' messages an operation's wait collected
     /// ([`Link::drain_held`]), oldest first: the driver takes them at the
     /// next round, outside any operation (at most [`CALLS_LATER_KEEP`]).
-    calls_later: std::collections::VecDeque<vettid_vms::envelope::Inner>,
+    /// Each with when it came in.
+    calls_later: std::collections::VecDeque<(vettid_vms::envelope::Inner, Now)>,
     /// The calls (CALLS-PLAN §14.4 DC1): every message that comes in goes
     /// to it after [`Access::observe`] and before the views. No command
     /// places or answers a call yet (DC3), and its SDP check refuses every
@@ -852,7 +853,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     log::warn!("link: too many call messages kept for the next round; the oldest is dropped");
                     self.calls_later.pop_front();
                 }
-                self.calls_later.push_back(m);
+                self.calls_later.push_back((m, Now::read(Utc::now())));
             } else {
                 self.route(&m);
             }
@@ -897,8 +898,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.calls_rounds += 1;
         }
         self.calls.set_session(&mut self.access, &mut self.session, &mut self.store, live).await;
-        while let Some(m) = self.calls_later.pop_front() {
-            if !self.calls.on_message(&mut self.access, &mut self.session, &mut self.store, &m).await {
+        while let Some((m, received)) = self.calls_later.pop_front() {
+            if !self.calls.on_message_at(&mut self.access, &mut self.session, &mut self.store, &m, received).await {
                 self.route(&m);
             }
         }
@@ -906,8 +907,15 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     /// A round of the calls alone, with no collect: [`collect_loop`] runs
-    /// one every [`TICK_EVERY`] while it waits after a failed round and the
-    /// calls need a tick (a keep-alive, a ring's end, a read's limit).
+    /// one every [`TICK_EVERY`] while it waits after a failed round, when
+    /// [`Link::calls_due`].
+    /// Whether the calls need such a round: they need a tick
+    /// ([`CallDriver::needs_tick`]), or an operation kept messages for
+    /// them.
+    pub fn calls_due(&self) -> bool {
+        self.calls.needs_tick() || !self.calls_later.is_empty()
+    }
+
     pub async fn calls_tick(&mut self) {
         let live = self.views_live(Utc::now());
         self.calls_round(live).await;
@@ -2039,8 +2047,6 @@ pub async fn collect_loop<T: Transport, C: Clock>(
 ) {
     let mut wait = every;
     let mut failed = false;
-    // The calls need a tick (as the last round left them).
-    let mut ticking = false;
     // Listened to from the start (only while a session is live: see
     // `PumpHandle::wait_queued`).
     let mut pump: Option<PumpHandle> = link.lock().await.as_ref().and_then(|l| l.pump.clone());
@@ -2051,13 +2057,17 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             tokio::time::sleep(ROUND_PAUSE).await;
             left = left.saturating_sub(ROUND_PAUSE);
             // No collect before the backoff is over, but the calls' time
-            // runs on: a round of the calls alone every second while they
-            // need one (a keep-alive, a ring's end, a read's limit).
-            while ticking && !left.is_zero() {
+            // runs on: every second a look under the lock, and a round of
+            // the calls alone if they need one (a keep-alive, a ring's end,
+            // a read's limit, what an operation kept for them). Looked at
+            // each time: a call may begin during the backoff. A slice with
+            // nothing to do costs only the look.
+            while !left.is_zero() {
                 if let Ok(mut slot) = link.try_lock() {
                     let Some(l) = slot.as_mut() else { return };
-                    l.calls_tick().await;
-                    ticking = l.calls.needs_tick();
+                    if l.calls_due() {
+                        l.calls_tick().await;
+                    }
                 }
                 let slice = left.min(TICK_EVERY);
                 if wait_queued(&pump, slice).await {
@@ -2085,8 +2095,7 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
             let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
             failed = matches!(c, Collected::Failed { .. });
-            ticking = l.calls.needs_tick();
-            wait = round_wait(wait, c, every, ticking);
+            wait = round_wait(wait, c, every, l.calls.needs_tick());
             (l.take_inbound(), l.snapshot(Utc::now()))
         };
         deliver(batch, snap);

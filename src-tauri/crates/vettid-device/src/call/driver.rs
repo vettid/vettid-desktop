@@ -576,6 +576,14 @@ impl CallDriver {
     /// offer once checked, the rest to the engine). The views get none of
     /// those; any other is left alone.
     pub async fn on_message<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, m: &Inner) -> bool {
+        let now = self.now();
+        self.on_message_at(access, s, store, m, now).await
+    }
+
+    /// [`CallDriver::on_message`] for a message that came in at
+    /// `received` (one kept for later: an offer rings no longer than it
+    /// would have from its arrival).
+    pub async fn on_message_at<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, m: &Inner, received: Now) -> bool {
         if let Some(r) = &m.response {
             if let Some(i) = self.reads.iter().position(|x| x.id == r.re) {
                 let read = self.reads.remove(i);
@@ -592,7 +600,6 @@ impl CallDriver {
             return false;
         }
         if is_offer(m) {
-            let received = self.now();
             let out = self.check(access, s, store, m.clone(), received, None).await;
             self.run(access, s, store, out).await;
             return true;
@@ -956,7 +963,8 @@ impl CallDriver {
     /// ([`CallEvent::Connected`], [`CallEvent::Ended`],
     /// [`CallEvent::NotAnswered`]). Until the read's answer has checked
     /// out, no key is made, nothing is connected, and a second answer of
-    /// the same call is refused (its offer is taken).
+    /// the same call is refused (its offer is taken). A read that doesn't
+    /// come through leaves it ringing, with [`CallEvent::NotConfirmed`].
     #[allow(clippy::too_many_arguments)]
     pub async fn answer<T: Transport, C: Clock>(
         &mut self,

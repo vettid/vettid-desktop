@@ -343,19 +343,83 @@ async fn the_calls_tick_while_a_failed_round_waits() {
     vault.offline(true);
     let before = link.calls_rounds;
     let slot = std::sync::Arc::new(Mutex::new(Some(link)));
+    let t0 = std::time::Instant::now();
     let task = {
         let slot = slot.clone();
         // A round at 3 s fails; its backoff is 6 s, so no other collect
-        // before 10 s: the calls' own rounds at about 4 s and 5 s.
+        // before about 9 s: the calls' own rounds from about 4 s.
         tokio::spawn(async move { collect_loop(&slot, std::time::Duration::from_secs(3), |_, _| {}).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(5500)).await;
+    let rounds = until(&slot, std::time::Duration::from_millis(8500), |l| l.calls_rounds >= before + 3).await;
     task.abort();
     let _ = task.await;
-    let l = slot.lock().await;
-    let l = l.as_ref().unwrap();
-    assert!(l.calls.holds_call());
-    assert!(l.calls_rounds >= before + 3, "the calls' rounds: {} in 5.5 s", l.calls_rounds - before);
+    assert!(rounds, "three rounds before the backoff's end: {:?}", t0.elapsed());
+    assert!(slot.lock().await.as_ref().unwrap().calls.holds_call());
+}
+
+/// Wait until `ok` holds for the link (looked at every 100 ms), for at
+/// most `limit` from now: whether it did.
+async fn until(slot: &Mutex<Option<Link<FakeVault, SystemClock>>>, limit: std::time::Duration, ok: impl Fn(&Link<FakeVault, SystemClock>) -> bool) -> bool {
+    let end = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < end {
+        if let Ok(l) = slot.try_lock() {
+            if ok(l.as_ref().unwrap()) {
+                return true;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A call that begins during a failed round's backoff (here: a message an
+/// operation kept for the calls, with no call before) is taken within a
+/// second or so, not at the backoff's end.
+#[tokio::test]
+async fn a_call_that_begins_during_a_backoff_is_taken_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    assert_eq!(link.collect().await, Collected::Ok);
+    vault.event("call.end", &end_body(STALE), Utc::now());
+    link.read_status_in_test().await;
+    let kept = link.calls_later.pop_front().expect("kept");
+    assert!(!link.calls.needs_tick());
+    vault.offline(true);
+    let slot = std::sync::Arc::new(Mutex::new(Some(link)));
+    let t0 = std::time::Instant::now();
+    let task = {
+        let slot = slot.clone();
+        // A round at 3 s fails, with no call: its backoff is 6 s.
+        tokio::spawn(async move { collect_loop(&slot, std::time::Duration::from_secs(3), |_, _| {}).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+    let before = {
+        let mut l = slot.lock().await;
+        let l = l.as_mut().unwrap();
+        l.calls_later.push_back(kept);
+        l.calls_rounds
+    };
+    let taken = until(&slot, std::time::Duration::from_millis(3500), |l| l.calls_later.is_empty()).await;
+    task.abort();
+    let _ = task.await;
+    assert!(taken, "taken during the backoff: {:?}", t0.elapsed());
+    assert!(slot.lock().await.as_ref().unwrap().calls_rounds > before);
+}
+
+/// Messages an operation kept are taken in the order they came: of two
+/// `call.end`s for the call, the first ends it.
+#[tokio::test]
+async fn kept_messages_are_taken_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    let call_id = with_a_call(&vault, &mut link).await;
+    vault.event("call.end", &end_body(&call_id), Utc::now());
+    vault.event("call.end", &format!(r#"{{"call_id":"{call_id}","reason":"timeout"}}"#), Utc::now());
+    link.read_status_in_test().await;
+    assert_eq!(link.calls_later.len(), 2);
+    assert_eq!(link.collect().await, Collected::Ok);
+    let ev = link.calls.take_events();
+    assert!(matches!(&ev[..], [CallEvent::Ended { call_id: c, cause: Cause::Peer(Reason::Hangup) }] if *c == call_id), "the first end: {ev:?}");
 }
 
 /// A denial in a batch doesn't drop what comes after it: the batch is
