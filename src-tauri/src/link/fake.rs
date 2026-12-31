@@ -62,6 +62,8 @@ struct State {
     session: Option<(String, DateTime<Utc>)>,
     /// Refuse every deposit with `token_revoked`.
     revoked: bool,
+    /// Refuse the deposits under these tokens with `token_revoked` (§8.6).
+    revoked_tokens: Vec<String>,
     end_mode: EndMode,
     /// `vault.status` has no `session` member (a vault before 0.41.0).
     absent: bool,
@@ -288,6 +290,7 @@ impl FakeVault {
             asked: Default::default(),
             asked_kinds: Default::default(),
             refused: false,
+            refused_tokens: Default::default(),
             unlinked: None,
             inbox: Vec::new(),
             access_end: end_pending.then(|| PendingEnd { id: new_ulid(now).expect("ulid"), session_id: None, attempts: 1 }),
@@ -303,6 +306,7 @@ impl FakeVault {
             mailbox: Vec::new(),
             session: None,
             revoked: false,
+            revoked_tokens: Vec::new(),
             end_mode: EndMode::Answer,
             absent: false,
             on_request: None,
@@ -370,6 +374,27 @@ impl FakeVault {
             s.send(m);
         }
         s.collects = 0;
+    }
+
+    /// Refuse the deposits under `token` from now on (§8.6: a refusal names
+    /// one token). The device's first token is `test-token`.
+    pub(crate) fn revoke_token(&self, token: &str) {
+        let mut s = self.lock();
+        s.revoked_tokens.push(token.into());
+        s.collects = 0;
+    }
+
+    /// A new standing token for the device, signed by the vault's relay
+    /// key, put in the device's mailbox as `relay.token.issued`; returned.
+    pub(crate) fn issue_token(&self) -> String {
+        let vault_relay = SigningKey::from_bytes(&[9; 32]);
+        let device_relay = SigningKey::from_bytes(&[4; 32]).verifying_key();
+        let (token, _) = vettid_device::token::mint_for_vault(&vault_relay, VAULT_RELAY, &device_relay, Utc::now(), 0).expect("mint");
+        let body = vettid_vms::strict_json::Builder::new().string("kind", "standing").string("token", token.as_str()).finish();
+        let mut s = self.lock();
+        let m = s.inner("relay.token.issued", None, body);
+        s.send(m);
+        token.as_str().to_string()
     }
 
     /// Put a vault event, stamped `ts`, in the device's mailbox.
@@ -542,7 +567,7 @@ impl Transport for FakeVault {
         Err(RelayError::Invalid)
     }
 
-    async fn deposit(&self, _base: &str, _mailbox: &str, _token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+    async fn deposit(&self, _base: &str, _mailbox: &str, token: &Token, payload: &[u8]) -> Result<String, DepositError> {
         let stall = self.lock().deposit_stall;
         if let Some(d) = stall {
             tokio::time::sleep(d).await;
@@ -558,7 +583,7 @@ impl Transport for FakeVault {
             let error = RelayError::Relay { status: 503, code: "unavailable".into(), retry_after: None, quota: None };
             return Err(DepositError { error, possibly_delivered: false });
         }
-        if s.revoked {
+        if s.revoked || s.revoked_tokens.iter().any(|t| t == token.as_str()) {
             let error = RelayError::Relay { status: 403, code: "token_revoked".into(), retry_after: None, quota: None };
             return Err(DepositError { error, possibly_delivered: false });
         }

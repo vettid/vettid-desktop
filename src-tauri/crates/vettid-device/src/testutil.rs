@@ -68,6 +68,9 @@ pub(crate) struct Faults {
     pub(crate) temporary: usize,
     /// Answer every deposit token_revoked.
     pub(crate) revoked: bool,
+    /// Answer token_revoked to every deposit under one of these tokens
+    /// (§8.6: a refusal names one token).
+    pub(crate) revoked_tokens: Vec<String>,
     /// Answer every deposit token_expired (a token past its end).
     pub(crate) expired: bool,
     /// ... after an earlier attempt of the same call that may have been
@@ -121,6 +124,8 @@ pub(crate) struct Faults {
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
+    /// The same at the next collect (a collect that took that long).
+    pub(crate) collect_takes: Option<(Arc<AtomicI64>, i64)>,
     /// What the transport says, as a pump would, of its newest collect
     /// (came back full) and its last unanswered one.
     pub(crate) newest_full: bool,
@@ -166,7 +171,7 @@ impl Transport for Mem {
         let pair_codes = self.relay.lock().unwrap().pair_codes;
         Ok(Registration { mailbox_id: self.mailbox(), limits: Limits { pair_codes, ..Limits::default() }, created: true })
     }
-    async fn deposit(&self, _base: &str, mailbox: &str, _token: &Token, payload: &[u8]) -> Result<String, DepositError> {
+    async fn deposit(&self, _base: &str, mailbox: &str, token: &Token, payload: &[u8]) -> Result<String, DepositError> {
         let takes = self.faults.lock().unwrap().deposit_takes;
         if let Some(d) = takes {
             tokio::time::sleep(d).await;
@@ -190,7 +195,7 @@ impl Transport for Mem {
                 let error = RelayError::Relay { status: 401, code: "token_expired".into(), retry_after: None, quota: None };
                 return Err(DepositError { error, possibly_delivered: false });
             }
-            if f.revoked {
+            if f.revoked || f.revoked_tokens.iter().any(|t| t == token.as_str()) {
                 let error = RelayError::Relay { status: 403, code: "token_revoked".into(), retry_after: None, quota: None };
                 return Err(DepositError { error, possibly_delivered: f.revoked_after_retry });
             }
@@ -259,6 +264,9 @@ impl Transport for Mem {
     async fn collect(&self, _base: &str, wait: u64, max: u32) -> Result<Vec<Message>, RelayError> {
         let long_poll = {
             let mut f = self.faults.lock().unwrap();
+            if let Some((ticks, secs)) = f.collect_takes.take() {
+                ticks.fetch_add(secs, Ordering::SeqCst);
+            }
             if f.collects > 0 {
                 f.collects -= 1;
                 return Err(RelayError::Transport);
