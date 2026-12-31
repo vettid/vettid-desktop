@@ -692,7 +692,11 @@ mod tests {
         let mut no_send = old(false);
         no_send.send = None;
         let ok = KeyringState { current: current.clone(), current_confirmed: true, confirmed: None, confirmed_gone: None, retired: vec![(no_send.clone(), s.now + RECEIVE_KEY_RETENTION)] };
-        assert!(Keyring::restore(ok, s.now).is_ok());
+        assert!(Keyring::restore(ok.clone(), s.now).is_ok());
+        // A current epoch without its send key can't be.
+        let mut no_current_send = ok;
+        no_current_send.current.send = None;
+        assert_eq!(Keyring::restore(no_current_send, s.now).unwrap_err(), HandshakeError::Config, "current without send key");
         for (why, retired) in [
             ("send key", (old(false), s.now + TimeDelta::days(1))),
             ("rk", ({ let mut e = old(true); e.send = None; e }, s.now + TimeDelta::days(1))),
@@ -702,20 +706,28 @@ mod tests {
             assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
         }
         // The confirmed epoch: only beside an unconfirmed current one, with
-        // its rk and without its send key, superseded no later than now
-        // (plus the clock skew).
+        // its rk and without its send key, never the current one itself;
+        // superseded ahead of now is taken as it is (the clock was set back
+        // since).
         let with_rk = || {
             let mut e = old(true);
             e.send = None;
             e
         };
         let ring = |current_confirmed: bool, confirmed: EpochState, since: DateTime<Utc>| KeyringState { current: current.clone(), current_confirmed, confirmed: Some((confirmed, since)), confirmed_gone: None, retired: vec![] };
-        assert!(Keyring::restore(ring(false, with_rk(), s.now + crate::envelope::MAX_CLOCK_SKEW_FUTURE), s.now).is_ok());
+        let ahead = Keyring::restore(ring(false, with_rk(), s.now + TimeDelta::days(10)), s.now).unwrap();
+        assert!(ahead.confirmed().is_some(), "ahead: kept, its time as stored");
+        assert_eq!(ahead.snapshot().confirmed.map(|(_, since)| since), Some(s.now + TimeDelta::days(10)));
+        let current_itself = {
+            let mut e = current.clone();
+            e.send = None;
+            e
+        };
         for (why, st) in [
             ("beside a confirmed current", ring(true, with_rk(), s.now)),
             ("send key", ring(false, old(true), s.now)),
             ("no rk", ring(false, no_send.clone(), s.now)),
-            ("ahead", ring(false, with_rk(), s.now + crate::envelope::MAX_CLOCK_SKEW_FUTURE + TimeDelta::seconds(1))),
+            ("the current one", ring(false, current_itself, s.now)),
         ] {
             assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
         }
@@ -725,7 +737,9 @@ mod tests {
         let ring = Keyring::restore(gone(false, None), s.now).unwrap();
         assert_eq!(ring.confirmed_id(), Some([7; crate::handshake::EPOCH_ID_SIZE]));
         assert!(ring.confirmed().is_none());
-        for (why, st) in [("beside a confirmed current", gone(true, None)), ("beside a confirmed epoch", gone(false, Some((with_rk(), s.now))))] {
+        let mut names_current = gone(false, None);
+        names_current.confirmed_gone = Some(current.id);
+        for (why, st) in [("beside a confirmed current", gone(true, None)), ("beside a confirmed epoch", gone(false, Some((with_rk(), s.now)))), ("the current one", names_current)] {
             assert_eq!(Keyring::restore(st, s.now).unwrap_err(), HandshakeError::Config, "{why}");
         }
     }

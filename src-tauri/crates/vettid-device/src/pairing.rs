@@ -667,10 +667,11 @@ impl<T: Transport, C: Clock> Pairing<T, C> {
                         self.state.device_id = Some(paired.device_id.clone());
                         self.state.vault_id = paired.vault_id.clone();
                         // §10.2: this device's capabilities, after the epoch
-                        // it activated, queued for the session to send.
-                        if let Some(e) = self.features_entry(now) {
-                            self.state.outbox.push(e);
-                        }
+                        // it activated, queued for the session to send, in
+                        // the same write: if it can't be made, the pairing
+                        // fails before anything of it is stored.
+                        let features = self.features_entry(now)?;
+                        self.state.outbox.push(features);
                         self.state.epoch = self.epoch.snapshot();
                         // Stored before device.paired is acked (§8.3). Once
                         // stored, a failed ack is harmless.
@@ -696,15 +697,14 @@ impl<T: Transport, C: Clock> Pairing<T, C> {
     }
 
     /// `device.features` (§10.2) sealed under the epoch just activated, as
-    /// an outbox entry; `None` if it can't be made (the session sends one
-    /// after the next epoch then).
-    fn features_entry(&mut self, now: DateTime<Utc>) -> Option<OutboxEntry> {
+    /// an outbox entry.
+    fn features_entry(&mut self, now: DateTime<Utc>) -> Result<OutboxEntry, PairError> {
         let body = format!(
             "{{\"features\":[{}]}}",
             crate::session::FEATURES.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(",")
         );
         let mut inner = Inner {
-            id: new_ulid(now).ok()?,
+            id: new_ulid(now).map_err(|_| PairError::Keys)?,
             kind: crate::session::DEVICE_FEATURES.into(),
             ts: now,
             seq: None,
@@ -713,8 +713,8 @@ impl<T: Transport, C: Clock> Pairing<T, C> {
             features: Some(crate::session::features()),
             body: Zeroizing::new(body),
         };
-        let payload = self.epoch.seal(&mut inner).ok()?;
-        Some(OutboxEntry { kind: crate::session::DEVICE_FEATURES.into(), payload, created: now, exp: None, re: None, maybe_stored: false })
+        let payload = self.epoch.seal(&mut inner).map_err(PairError::Handshake)?;
+        Ok(OutboxEntry { kind: crate::session::DEVICE_FEATURES.into(), payload, created: now, exp: None, re: None, maybe_stored: false })
     }
 
     /// What one collected message is. Only the vault's relay key, under

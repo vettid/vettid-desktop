@@ -452,3 +452,330 @@ async fn an_answer_outlives_the_confirmed_epochs_keys() {
         assert!(s.keys.current_confirmed() && s.keys.confirmed_id().is_none());
     }
 }
+
+/// Keys past their keep go while the vault is silent, at a batch with
+/// nothing in it and at open, and leave the store too, not only memory.
+#[tokio::test]
+async fn old_keys_go_while_the_vault_is_silent() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let (mut s, ticks) = timed(&relay, &faults, &mut store);
+    rekey(&mut s, &mut store, &mut vault).await;
+    let e0 = s.keys.confirmed().map(Epoch::id).expect("the confirmed epoch");
+    vault.upkeep_now().await;
+    // The confirmed epoch's keys, past their 48 days: at an empty batch.
+    move_on(&ticks, &mut vault, CONFIRMED_KEEP + TimeDelta::days(1));
+    s.poll(&mut store).await.unwrap();
+    vault.upkeep_now().await; // hs.confirm again, and the relay token's refresh
+    assert!(s.keys.confirmed().is_none());
+    let stored = DeviceState::load_paired(&mut store).unwrap().unwrap();
+    assert!(stored.confirmed.is_none(), "gone from the store too");
+    assert_eq!(stored.confirmed_gone, Some(e0), "its id kept");
+    // A retired receive key, past its 16 days with the desktop closed: at
+    // open.
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.snapshot().retired.len(), 1, "the epoch confirmed before is retired");
+    let at = ticks.load(Ordering::SeqCst);
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::offset(at + TimeDelta::days(17).num_seconds()));
+    assert!(s.keys.snapshot().retired.is_empty());
+    assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.is_empty(), "gone from the store at open");
+}
+
+/// A late hs.fin establishes its answer and ends it and the older ones
+/// only: a newer answer, from the epoch now kept as the confirmed one,
+/// waits on, and its hs.fin then takes the desktop to the vault's epoch.
+#[tokio::test]
+async fn a_late_fin_keeps_the_newer_answer() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let e0 = s.keys.current().id();
+    // Rekey 1: answered, its hs.fin made but held back.
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    let late = vault.finish_rekey().await;
+    // The vault gives that epoch up and rekeys from E0 again: answered.
+    give_up(&mut vault);
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.awaiting.len(), 2);
+    // Rekey 1's hs.fin, late: established; rekey 2's answer waits on.
+    vault.deposit_raw(&late).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.confirmed().map(Epoch::id), Some(e0));
+    assert_eq!(s.awaiting.len(), 1, "the newer answer waits on");
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.current().id(), vault.handshake.as_ref().unwrap().1.id(), "in the vault's epoch");
+    assert_eq!(s.keys.confirmed().map(Epoch::id), Some(e0));
+}
+
+/// Queued means stored (§6.3.1): an hs.confirm a batch queued but couldn't
+/// store (the save refused) is queued again when the batch comes again,
+/// within the minute.
+#[tokio::test]
+async fn an_unstored_hs_confirm_is_queued_again() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.upkeep_now().await;
+    let mut m = event("test.old", "{}");
+    let env = vault.old.as_mut().unwrap().seal(&mut m).unwrap();
+    vault.deposit_raw(&env).await;
+    store.fail = true;
+    assert!(s.poll(&mut store).await.is_err());
+    assert!(vault.upkeep_now().await.is_empty(), "nothing went");
+    store.fail = false;
+    assert_eq!(s.poll(&mut store).await.unwrap().len(), 1, "the batch again");
+    assert_eq!(kinds(&vault.upkeep_now().await), [HS_CONFIRM]);
+}
+
+/// A confirmation is stored even when its message is left for the relay
+/// (a full inbox).
+#[tokio::test]
+async fn a_confirmation_is_stored_with_a_full_inbox() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    for n in 0..INBOX_CAP {
+        vault_deposit(&mut vault, event("test.inbox", &format!(r#"{{"n":{n}}}"#)), None).await;
+    }
+    while s.state.inbox.len() < INBOX_CAP {
+        s.poll(&mut store).await.unwrap();
+    }
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.upkeep_now().await;
+    assert!(!s.keys.current_confirmed());
+    vault.send("test.inbox", "{}".into()).await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty(), "no room");
+    assert_eq!(vault.device_waiting(), 1, "left for the relay");
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(s.keys.current_confirmed(), "the confirmation was stored");
+}
+
+/// An hs.confirm the relay refused for good no longer counts as queued:
+/// the next round queues it again, not 12 days later.
+#[tokio::test]
+async fn an_hs_confirm_that_never_went_is_queued_again() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    {
+        let mut f = faults.lock().unwrap();
+        f.deposit = Some(f.deposits_seen);
+    }
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(kinds(&vault.upkeep_now().await), [DEVICE_FEATURES], "the hs.confirm refused for good");
+    assert_eq!(s.state.confirm_queued_at, None);
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(kinds(&vault.upkeep_now().await), [HS_CONFIRM], "queued again at once");
+}
+
+/// One start with the clock set back doesn't move the confirmed epoch's
+/// time back: its keys stay their 48 days by the right clock.
+#[tokio::test]
+async fn a_start_with_the_clock_set_back_keeps_the_confirmed_keys() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    let e0 = s.keys.confirmed().map(Epoch::id).expect("the confirmed epoch");
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::offset(-TimeDelta::days(10).num_seconds()));
+    assert_eq!(s.keys.confirmed().map(Epoch::id), Some(e0), "a time ahead of the clock is taken");
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::offset(TimeDelta::days(47).num_seconds()));
+    assert_eq!(s.keys.confirmed().map(Epoch::id), Some(e0), "47 days by the right clock");
+    drop(s);
+    let s = session(&relay, &faults, &mut store, Ticking::offset(TimeDelta::days(49).num_seconds()));
+    assert!(s.keys.confirmed().is_none());
+    assert_eq!(s.keys.confirmed_id(), Some(e0));
+}
+
+/// Remove `"name":value` (a string or a bare value) from each object of
+/// `json` it is in, with one comma beside it.
+fn strip(json: &str, name: &str) -> String {
+    let key = format!(r#""{name}":"#);
+    let mut out = json.to_string();
+    while let Some(at) = out.find(&key) {
+        let start = at + key.len();
+        let end = if out[start..].starts_with('"') {
+            start + 1 + out[start + 1..].find('"').unwrap() + 1
+        } else {
+            start + out[start..].find([',', '}']).unwrap()
+        };
+        if out[end..].starts_with(',') {
+            out.replace_range(at..=end, "");
+        } else {
+            out.replace_range(at - 1..end, "");
+        }
+    }
+    out
+}
+
+/// A store from before (version 2) holding a waiting answer opens with
+/// its current epoch confirmed: the answer's hs.init came under it, which
+/// confirms it. At its hs.fin the epoch is kept as the confirmed one.
+#[tokio::test]
+async fn a_store_from_before_with_an_answer_opens_confirmed() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let e0 = s.keys.current().id();
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.awaiting.len(), 1);
+    drop(s);
+    let v3 = DeviceState::load(&mut store).unwrap().unwrap().to_json();
+    let mut v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1);
+    for f in ["epoch_confirmed", "base", "confirm_queued_at"] {
+        v2 = strip(&v2, f);
+    }
+    store.save(v2.as_bytes()).unwrap();
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(s.keys.current_confirmed(), "an answer waits: its hs.init confirmed the epoch");
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.confirmed().map(Epoch::id), Some(e0), "kept as the confirmed epoch");
+}
+
+/// An hs.confirm coming in (only a device sends one) is acked and dropped,
+/// never an event.
+#[tokio::test]
+async fn an_incoming_hs_confirm_is_dropped() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.send(HS_CONFIRM, "{}".into()).await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty());
+    assert_eq!(vault.device_waiting(), 0, "acked");
+    assert!(s.state.inbox.is_empty());
+}
+
+/// Gap F (§3.4.1 "The device exception"): closed past its token's end, the
+/// vault gives the new epoch up, and its rekey from the old one can't be
+/// deposited. Started again, the desktop asks under the epoch given up,
+/// which the vault drops, again 12 days later, and stays unconfirmed until
+/// it is paired again.
+#[tokio::test]
+async fn closed_past_its_token_the_desktop_stays_unconfirmed() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.upkeep_now().await;
+    let e1 = s.keys.current().id();
+    drop(s);
+    // At the token's end (10 to 30 days after it closed) the vault gives
+    // E1 up; nothing it sends can reach the desktop.
+    give_up(&mut vault);
+    let at = TimeDelta::days(20);
+    vault.ahead = at;
+    let (mut s, ticks) = {
+        let clock = Ticking::offset(at.num_seconds());
+        let ticks = clock.ticks.clone();
+        (session(&relay, &faults, &mut store, clock), ticks)
+    };
+    s.poll(&mut store).await.unwrap();
+    let asked = vault.upkeep_now().await;
+    assert_eq!(kinds(&asked), [HS_CONFIRM], "asked again: 12 days passed");
+    assert!(vault.given_up.iter().any(|e| e.id() == e1), "under the epoch the vault gave up, which it drops");
+    assert!(!s.keys.current_confirmed() && s.keys.current().id() == e1);
+    move_on(&ticks, &mut vault, TimeDelta::days(12));
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(kinds(&vault.upkeep_now().await), [HS_CONFIRM], "and again");
+    assert!(!s.keys.current_confirmed());
+}
+
+/// Rules held: a retired receive key's end is fitted to a clock set back
+/// (at most the retention from now); a stored answer from an epoch neither
+/// current nor confirmed stops waiting at open; a stored hs.confirm time
+/// ahead of a clock set back while the app runs comes back to now; a
+/// refused desktop asks nothing; a message under a retired epoch asks
+/// nothing.
+#[tokio::test]
+async fn the_smaller_rules_hold() {
+    // A retired key's end, with the clock set back 10 days at open.
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(s.keys.snapshot().retired.len(), 1);
+    drop(s);
+    let back = Ticking::offset(-TimeDelta::days(10).num_seconds());
+    let start = back.now();
+    let s = session(&relay, &faults, &mut store, back);
+    let (_, until) = s.keys.snapshot().retired[0].clone();
+    assert!(until <= start + RECEIVE_KEY_RETENTION + TimeDelta::seconds(5), "at most the retention from now");
+
+    // A stored answer whose epoch is neither current nor confirmed.
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    drop(s);
+    let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
+    state.awaiting[0].2 = [9; vettid_vms::handshake::EPOCH_ID_SIZE];
+    state.save(&mut store).unwrap();
+    let s = session(&relay, &faults, &mut store, Ticking::new());
+    assert!(s.awaiting.is_empty(), "stopped at open");
+    assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().awaiting.is_empty(), "and stored");
+
+    // hs.confirm's time ahead of a clock set back while the app runs.
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    s.state.confirm_queued_at = Some(Utc::now() + TimeDelta::days(30));
+    s.poll(&mut store).await.unwrap();
+    // (The test clock ticks a second at each read: within a day of now.)
+    assert!(s.state.confirm_queued_at.unwrap() <= Utc::now() + TimeDelta::days(1), "back to now");
+
+    // A refused desktop: a message under the confirmed epoch asks nothing.
+    vault.upkeep_now().await;
+    s.state.refused = true;
+    let mut m = event("test.old", "{}");
+    let env = vault.old.as_mut().unwrap().seal(&mut m).unwrap();
+    vault.deposit_raw(&env).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.state.outbox.iter().any(|o| o.kind == HS_CONFIRM), "refused: nothing queued");
+
+    // A message under a retired epoch asks nothing: a second rekey's
+    // hs.init, under E1, confirms E1 and retires E0; E2 is unconfirmed.
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    rekey(&mut s, &mut store, &mut vault).await;
+    let mut e0 = Epoch::restore(vault.old.as_ref().unwrap().snapshot());
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.upkeep_now().await;
+    assert!(!s.keys.current_confirmed());
+    assert_eq!(s.keys.snapshot().retired.len(), 1, "E0 retired");
+    let mut m = event("test.retired", "{}");
+    let env = e0.seal(&mut m).unwrap();
+    vault.deposit_raw(&env).await;
+    assert_eq!(s.poll(&mut store).await.unwrap().len(), 1, "taken");
+    assert!(vault.upkeep_now().await.is_empty(), "under a retired epoch: no hs.confirm");
+}
+
+/// With the current epoch confirmed and nothing else to store, a retired
+/// receive key past its 16 days goes at an empty batch and leaves the
+/// store too.
+#[tokio::test]
+async fn a_retired_key_goes_at_an_empty_batch() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let (mut s, ticks) = timed(&relay, &faults, &mut store);
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    vault.upkeep_now().await;
+    assert!(s.keys.current_confirmed());
+    assert_eq!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.len(), 1);
+    move_on(&ticks, &mut vault, RECEIVE_KEY_RETENTION + TimeDelta::days(1));
+    s.poll(&mut store).await.unwrap();
+    assert!(s.keys.snapshot().retired.is_empty());
+    assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.is_empty(), "gone from the store");
+}

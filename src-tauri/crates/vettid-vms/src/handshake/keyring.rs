@@ -198,11 +198,17 @@ impl Keyring {
 
     /// Delete the retired receive keys past their retention, and the
     /// confirmed epoch's keys past [`CONFIRMED_KEEP`] (its id is kept).
-    pub fn prune(&mut self, now: DateTime<Utc>) {
+    /// Returns whether anything went (the caller stores it, so the keys
+    /// leave the disk too).
+    pub fn prune(&mut self, now: DateTime<Utc>) -> bool {
+        let before = self.retired.len();
         self.retired.retain(|(_, until)| now <= *until);
+        let mut gone = self.retired.len() != before;
         if self.confirmed.as_ref().is_some_and(|(_, since)| now > *since + CONFIRMED_KEEP) {
             self.confirmed_gone = self.confirmed.take().map(|(e, _)| e.id());
+            gone = true;
         }
+        gone
     }
 
     /// Open a session-mode envelope in the one epoch whose receive kid it
@@ -247,24 +253,30 @@ impl Keyring {
     }
 
     /// A keyring from its stored form, at `now`; keys past their keep are
-    /// deleted. Refused: a retired epoch that still holds a send key or
-    /// `rk`, or whose deletion is further ahead than the retention (plus
-    /// the clock skew), or more than [`MAX_RETIRED`] of them; a confirmed
-    /// epoch beside a confirmed current one, or one with a send key, or
-    /// without `rk`, or first superseded ahead of `now` (plus the clock
-    /// skew); a kept confirmed id beside a confirmed current one or a
-    /// confirmed epoch.
+    /// deleted. Refused: a current epoch without its send key; a retired
+    /// epoch that still holds a send key or `rk`, or whose deletion is
+    /// further ahead than the retention (plus the clock skew), or more than
+    /// [`MAX_RETIRED`] of them; a confirmed epoch beside a confirmed current
+    /// one, or one with a send key, or without `rk`, or the current one
+    /// itself; a kept confirmed id beside a confirmed current one or a
+    /// confirmed epoch, or naming the current one. A confirmed epoch first
+    /// superseded ahead of `now` is taken as it is: the clock was set back
+    /// since, and moving the time back would delete its keys early once
+    /// the clock is right again.
     pub fn restore(s: KeyringState, now: DateTime<Utc>) -> Result<Self, HandshakeError> {
         let latest = now + RECEIVE_KEY_RETENTION + MAX_CLOCK_SKEW_FUTURE;
+        if s.current.send.is_none() {
+            return Err(HandshakeError::Config);
+        }
         if s.retired.iter().any(|(e, until)| e.send.is_some() || e.rk.is_some() || *until > latest) {
             return Err(HandshakeError::Config);
         }
-        if let Some((e, since)) = &s.confirmed {
-            if s.current_confirmed || e.send.is_some() || e.rk.is_none() || *since > now + MAX_CLOCK_SKEW_FUTURE {
+        if let Some((e, _)) = &s.confirmed {
+            if s.current_confirmed || e.send.is_some() || e.rk.is_none() || e.id == s.current.id {
                 return Err(HandshakeError::Config);
             }
         }
-        if s.confirmed_gone.is_some() && (s.current_confirmed || s.confirmed.is_some()) {
+        if s.confirmed_gone.is_some_and(|id| s.current_confirmed || s.confirmed.is_some() || id == s.current.id) {
             return Err(HandshakeError::Config);
         }
         let mut ring = Keyring {

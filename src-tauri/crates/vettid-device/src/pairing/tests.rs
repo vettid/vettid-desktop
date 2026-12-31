@@ -325,8 +325,13 @@ fn stored_confirmation() {
     let v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1);
     assert_eq!(v2.matches("epoch_confirmed").count() + v2.matches(r#""base""#).count(), 0);
     let read = DeviceState::from_json(v2.as_bytes()).unwrap();
-    assert!(!read.epoch_confirmed && read.confirmed.is_none() && read.confirm_queued_at.is_none());
+    assert!(read.epoch_confirmed, "an answer waits: its hs.init, under the current epoch, confirmed it");
+    assert!(read.confirmed.is_none() && read.confirm_queued_at.is_none());
     assert_eq!(read.awaiting[0].2, old.epoch.id, "based on the current epoch");
+    let mut none_waiting = old.clone();
+    none_waiting.awaiting.clear();
+    let v2_none = none_waiting.to_json().replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
+    assert!(!DeviceState::from_json(v2_none.as_bytes()).unwrap().epoch_confirmed, "no answer waits: unconfirmed");
     // Version 2 with any of version 3's fields: refused.
     for with in [
         v3.replacen(r#""v":3"#, r#""v":2"#, 1),

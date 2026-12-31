@@ -702,6 +702,13 @@ impl DeviceState {
             };
             Ok((state, r.string("init").map_err(c)?, base))
         })?;
+        // Before version 3, a waiting answer means an hs.init came under the
+        // current epoch, which §6.3.1 counts as confirming it (as this
+        // version does, before it answers): read as confirmed, so at its
+        // hs.fin the current epoch is kept as the confirmed one. With none
+        // waiting nothing shows it: unconfirmed, until the vault's next
+        // message under it.
+        let epoch_confirmed = epoch_confirmed || (version < 3 && !awaiting.is_empty());
         // Absent (a state stored before access sessions) is none. One that
         // doesn't read is not dropped (that would lift the ordering rule it
         // enforces), nor does it make the whole state corrupt.
