@@ -119,6 +119,10 @@ pub(crate) struct Faults {
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
+    /// What the transport says, as a pump would, of its newest collect
+    /// (came back full) and its last unanswered one.
+    pub(crate) newest_full: bool,
+    pub(crate) failed_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -267,6 +271,12 @@ impl Transport for Mem {
             tokio::task::yield_now().await;
         }
         Ok(msgs)
+    }
+    fn newest_full(&self) -> bool {
+        self.faults.lock().unwrap().newest_full
+    }
+    fn failed_at(&self) -> Option<tokio::time::Instant> {
+        self.faults.lock().unwrap().failed_at
     }
     async fn ack(&self, _base: &str, msg_id: &str) -> Result<(), RelayError> {
         {

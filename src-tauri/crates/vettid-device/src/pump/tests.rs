@@ -377,6 +377,39 @@ async fn a_queued_answer_after_a_failure_gives_no_since() {
     assert_eq!(got.1, None, "a failure came after the collect that brought it");
 }
 
+/// What the session needs to judge the mailbox read to its end
+/// (RELAY-PROTOCOL §6.3 "A short batch"): whether the newest collect that
+/// got through came back full, and when a collect last failed or was cut
+/// off unanswered (a wake).
+#[tokio::test(start_paused = true)]
+async fn it_tells_a_full_collect_and_the_last_unanswered_one() {
+    let (r, p, h) = pumped();
+    live(&p, &h).await;
+    assert!(!p.newest_full());
+    assert_eq!(p.failed_at(), None);
+    for i in 0..32 {
+        r.deposit_now(&format!("m{i}"));
+    }
+    settle().await;
+    assert!(p.newest_full(), "32 of 32: the relay may hold more");
+    let (got, _) = p.collect_since(BASE, 0, 32).await.unwrap();
+    assert_eq!(got.len(), 32);
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    assert!(!p.newest_full(), "an empty answer since");
+    assert_eq!(p.failed_at(), None);
+    // A collect that fails.
+    r.b.lock().unwrap().faults.push_back(Some(RelayError::Transport));
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    let failed = p.failed_at().expect("the failure");
+    assert!(failed <= Instant::now());
+    // A wake cuts the hung collect off: unanswered.
+    r.b.lock().unwrap().hang_next = true;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(p.failed_at(), Some(failed), "a hung collect isn't known as such yet");
+    h.restart();
+    assert!(p.failed_at().is_some_and(|t| t > failed), "cut off at the wake");
+}
+
 /// A call with no wait always makes a collect of its own (or takes one
 /// started after it): no call returns empty at once without one.
 #[tokio::test(start_paused = true)]

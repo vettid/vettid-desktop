@@ -3,7 +3,7 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onDestroy } from 'svelte';
   import { noticeOf } from '../tooSoon.js';
-  import { activateSession, sessionNotice, declinedNotice, endPending, vaultStore, askToEnd, endBusy } from '../stores/session';
+  import { activateSession, sessionNotice, declinedNotice, endPending, vaultStore, askToEnd, endBusy, keysWarning } from '../stores/session';
   import { clearKept } from '../stores/conversations.svelte.js';
   import { logoutWiped } from '../conversationView.js';
   import { vaultScreen, endOffered } from '../vaultState.js';
@@ -80,7 +80,11 @@
       const result = await invoke<{ revoke_sent: boolean; local_wiped: boolean; notice?: string | null }>('logout');
       // Wiped here: the conversations' kept sends and drafts go too. Not
       // wiped, everything stays.
-      if (logoutWiped(result)) clearKept();
+      // The vault keys' warning goes with the pairing.
+      if (logoutWiped(result)) {
+        clearKept();
+        keysWarning.set(null);
+      }
       if (result?.revoke_sent && result?.local_wiped && !result?.notice) {
         window.location.reload();
       } else {
