@@ -830,6 +830,13 @@ impl<T: Transport, C: Clock> Link<T, C> {
     async fn collect_refused(&mut self) {
         let got = self.session.poll(&mut self.store).await;
         match got {
+            // A token from the vault in this batch cleared the refusal
+            // (§8.6): the batch goes as any other (its call messages to the
+            // calls), not to Access alone: it is acked already.
+            Ok(msgs) if !self.refused() => {
+                let views = self.views_live(Utc::now());
+                self.take_in(msgs, views).await;
+            }
             Ok(msgs) => {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
@@ -2560,6 +2567,40 @@ mod tests {
         task.abort();
         let link = slot.lock().await;
         assert!(!link.as_ref().unwrap().refusal_polled, "a later refusal is noted again");
+    }
+
+    /// §8.6: a recheck that finds a token from the vault clears the
+    /// refusal, and the next refusal is noted (and collected) again.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_that_clears_the_refusal_notes_the_next_one_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let _ = link.read_status().await;
+        assert!(link.refused() && link.refusal_polled);
+        vault.issue_token();
+        link.recheck_refused().await;
+        assert!(!link.refused());
+        assert!(!link.refusal_polled, "reset by the recheck");
+    }
+
+    /// §8.6: a refusal cleared by another collect (not a recheck): the next
+    /// operation sees it, and a later refusal is noted again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_cleared_elsewhere_is_noted_again_after_the_next_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let _ = link.read_status().await;
+        assert!(link.refused() && link.refusal_polled);
+        vault.issue_token();
+        let _ = link.session.poll(&mut link.store).await;
+        assert!(!link.refused());
+        assert!(link.refusal_polled, "not reset yet");
+        let _ = link.read_status().await;
+        assert!(!link.refusal_polled, "reset by the next operation");
     }
 
     /// Aborting the task (lock, log-out, End session) stops the rechecks.
