@@ -1305,4 +1305,45 @@ fn a_second_report_of_one_offer_changes_nothing() {
     assert_eq!(events(&a.on_message(&accepted("first", t(21)), &ik_a(), at(t(21)))), ["OfferAccepted(1)"]);
 }
 
+/// A restore asked for and not made because a peer's offer came first is
+/// asked for again once that offer is over; one the media couldn't make
+/// is asked for again 30 s later.
+#[test]
+fn a_restore_not_made_is_asked_for_again() {
+    let w = World::new();
+    let mut a = restore_asked(&w);
+    let b2 = signed(&w, false, 2, UpdateRole::Offer, Media::Audio, "v=0 b2");
+    let out = a.on_message(&relay(&w, &b2, false, Some((t(81), t(51))), t(51)), &ik_a(), at(t(51)));
+    assert_eq!(events(&out), [format!("PeerOffer(2, Audio, {})", t(76))]);
+    assert_eq!(events(&a.update_tick_for_test(at(t(81)))), ["PeerOfferExpired(2)", "Restore"]);
+    let mut a = restore_asked(&w);
+    a.restore_not_made(CALL, at(t(51)));
+    assert!(a.update_tick_for_test(at(t(80))).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(at(t(81)))), ["Restore"]);
+}
+
+/// A member's change made while a restore is owed and not yet asked for
+/// is the restore: refused for good, it is not owed again; given up, it
+/// is.
+#[test]
+fn a_change_made_while_a_restore_is_owed_is_the_restore() {
+    let w = World::new();
+    for limit in [true, false] {
+        let mut a = restore_asked(&w);
+        let (_, id) = a_offers(&w, &mut a, Media::Audio, t(51));
+        let _ = a.on_message(&accepted(&id, t(52)), &ik_a(), at(t(52)));
+        let video = signed(&w, false, 2, UpdateRole::Answer, Media::Video, "v=0 b2");
+        assert_eq!(events(&a.on_message(&relay(&w, &video, false, None, t(53)), &ik_a(), at(t(53)))), ["Failed(2, Unusable)"]);
+        // Owed, not asked for (within 30 s of the last): the member's
+        // change goes, and is the restore.
+        let (_, id) = a_offers(&w, &mut a, Media::Audio, t(60));
+        if limit {
+            assert_eq!(events(&a.on_message(&refused(&id, "limit", "{}", t(61)), &ik_a(), at(t(61)))), ["Failed(3, Refused(\"limit\"))"]);
+            assert!(a.update_tick_for_test(at(t(300))).is_empty());
+        } else {
+            assert_eq!(events(&a.update_tick_for_test(at(t(90)))), ["Failed(3, NoResponse)", "Restore"]);
+        }
+    }
+}
+
 mod sim;

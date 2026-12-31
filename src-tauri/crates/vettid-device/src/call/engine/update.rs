@@ -496,6 +496,18 @@ impl CallEngine {
         out
     }
 
+    /// The driver could not make the restoring offer asked for
+    /// ([`UpdateEvent::Restore`]): the media couldn't make the
+    /// description. It is asked for again 30 s later.
+    pub fn restore_not_made(&mut self, call_id: &str, now: Now) {
+        let Some(a) = self.active.as_mut().filter(|a| a.call_id == call_id) else { return };
+        let u = &mut a.updates;
+        if u.restore == Restore::Told {
+            u.restore = Restore::Due;
+            u.last_restore = Some(now);
+        }
+    }
+
     /// The media could not apply the exchange `seq` it was handed
     /// ([`UpdateEvent::Answered`] or [`UpdateEvent::AnswerAccepted`]) and
     /// rolled it back: the peer has applied its side, so a restoring offer
@@ -727,9 +739,13 @@ impl CallEngine {
                 // vault drops a glare it wins): this device's own is not
                 // open there, and is rolled back first (an accepted one's
                 // seq counted at its acceptance).
-                // (A restore asked for and not yet made is asked for again
-                // when the driver's offer for it meets `Busy`.)
                 u.roll_back_own(&call_id, UpdateFailure::LostGlare, &mut out);
+                // A restore asked for and not yet made is asked for again
+                // once this offer is over (a driver that saw it first
+                // needn't call `update` to meet `Busy`).
+                if u.restore == Restore::Told {
+                    u.restore = Restore::Due;
+                }
                 u.peer = Some(PeerOffer { seq, media, from: received, left, answer: None });
                 // The member's prompt ends 5 s before exp; with less left,
                 // at once.

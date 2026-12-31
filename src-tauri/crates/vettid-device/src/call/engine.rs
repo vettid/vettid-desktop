@@ -180,17 +180,22 @@
 //!   window of a peer offer and its grace, 95 s
 //!   (`MAX_UPDATE_EXP` + [`UPDATE_GRACE`]); past it the
 //!   engine has given the update up. A retransmission keeps the `exp` of
-//!   the first send. One that can't be sent is dropped and not reported:
-//!   its answer is rolled back already, and a late `{}` for it asks for a
-//!   restore.
+//!   the first send. One that can't go out now is sent once the network
+//!   is back, while its `exp` runs (§10.10 has the answer sent once more);
+//!   it is not reported: its answer is rolled back already, and a late
+//!   `{}` for it asks for a restore.
 //!   An ICE restart's own candidates (`call.ice`) wait until its offer is
-//!   accepted ([`UpdateEvent::OfferAccepted`]), or for an answer the
-//!   vault's `{}` ([`UpdateEvent::AnswerAccepted`]), as both phones do.
-//!   A change the member or the network asked for that ends
+//!   accepted ([`UpdateEvent::OfferAccepted`]) or answered
+//!   ([`UpdateEvent::Answered`], which can come first), or for an answer
+//!   the vault's `{}` ([`UpdateEvent::AnswerAccepted`]), as both phones
+//!   do; at [`UpdateEvent::Failed`] or
+//!   [`UpdateEvent::AnswerRolledBack`] they are dropped.
+//!   An ICE restart, or an end of video still pending, that ends
 //!   [`UpdateFailure::NotSent`], [`UpdateFailure::NoResponse`] or
 //!   [`UpdateFailure::Unanswered`] is offered again by the driver once the
-//!   network is back (a restore it never offers again itself: the engine
-//!   asks for that).
+//!   network is back. A start of video that fails is told to the member
+//!   and not offered again (§10.10). A restore the driver never offers
+//!   again itself: the engine asks for that.
 //! - **What the media does with an update** ([`UpdateEvent`]). A
 //!   [`UpdateEvent::PeerOffer`] handed on before the call's media is up
 //!   (the engine's call is active once it is set up, before the first
@@ -208,7 +213,9 @@
 //!   and the member is told nothing; [`UpdateFailure::Busy`] means it is
 //!   offered again once [`CallEngine::update`] no longer answers `Busy`.
 //! - **A restore** ([`UpdateEvent::Restore`]): the driver offers the
-//!   call's current state with [`CallEngine::update`]. If that answers
+//!   call's current state with [`CallEngine::update`]; it always does, or
+//!   reports with [`CallEngine::restore_not_made`] that the media couldn't
+//!   make the description (asked for again 30 s later). If that answers
 //!   [`CallError::Busy`] (a peer's offer came first, or the wait after
 //!   `busy` runs), the driver drops it: the engine asks for it again once
 //!   an offer can go, unless an exchange that succeeds meanwhile has made

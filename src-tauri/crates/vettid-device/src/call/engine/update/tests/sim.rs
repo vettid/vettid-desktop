@@ -7,7 +7,8 @@
 //! instant): the highest `seq`, the one open offer, `busy`, a stale `seq`
 //! answered with `{highest}`, an answer only within its offer's `exp`, a
 //! request id answered again as it was the first time. The driver answers
-//! every peer offer at once, makes a restore when asked, offers an ICE
+//! every peer offer at once, sends a resend that couldn't go out once
+//! back online, makes a restore when asked, offers an ICE
 //! restart now and then, and does nothing about a failed offer: what has
 //! to be restored, the engine asks for.
 
@@ -95,6 +96,9 @@ struct Device {
     /// Messages from its vault, with when they arrive.
     inbox: Vec<(DateTime<Utc>, Inner)>,
     restore: bool,
+    /// Resends that couldn't go out: sent once back online, while their
+    /// `exp` runs.
+    resends: Vec<(DateTime<Utc>, String, String)>,
 }
 
 struct Run {
@@ -114,7 +118,7 @@ impl Run {
     fn new(seed: u64) -> Run {
         let w = World::new();
         let (a, b) = connected(&w);
-        let device = |engine, from_a| Device { engine, from_a, applied: 0, offline_until: t0(), inbox: Vec::new(), restore: false };
+        let device = |engine, from_a| Device { engine, from_a, applied: 0, offline_until: t0(), inbox: Vec::new(), restore: false, resends: Vec::new() };
         Run { rng: Rng(seed | 1), vaults: Vaults::default(), devices: [device(a, true), device(b, false)], w, requests: VecDeque::new(), ids: 0, chaos: true }
     }
 
@@ -151,6 +155,9 @@ impl Run {
                 Action::RetransmitUpdate { id, body } => {
                     if self.online(d, now) {
                         self.send(d, id, body.to_string(), now);
+                    } else {
+                        let exp = now + MAX_UPDATE_EXP + UPDATE_GRACE;
+                        self.devices[d].resends.push((exp, id, body.to_string()));
                     }
                 }
                 Action::UpdateEvent { event, .. } => match event {
@@ -210,6 +217,11 @@ impl Run {
                 self.devices[d].offline_until = now + TimeDelta::seconds(self.rng.between(5, 60));
             }
             if self.online(d, now) {
+                for (exp, id, body) in std::mem::take(&mut self.devices[d].resends) {
+                    if now < exp {
+                        self.send(d, id, body, now);
+                    }
+                }
                 let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.devices[d].inbox).into_iter().partition(|(when, _)| *when <= now);
                 self.devices[d].inbox = rest;
                 let ik = if d == 0 { ik_a() } else { ik_b() };
@@ -245,8 +257,8 @@ fn apart(seeds: std::ops::Range<u64>) -> Vec<u64> {
             now += TimeDelta::seconds(1);
         }
         run.chaos = false;
-        for d in 0..2 {
-            run.devices[d].offline_until = now;
+        for d in &mut run.devices {
+            d.offline_until = now;
         }
         for _ in 0..900 {
             run.second(now);
@@ -260,7 +272,7 @@ fn apart(seeds: std::ops::Range<u64>) -> Vec<u64> {
 }
 
 /// 50 seeds: with a restoring offer that fails forgotten (the restore not
-/// owed again), four of them end apart.
+/// owed again), five of them end apart.
 #[test]
 fn two_engines_with_gaps_and_late_messages_end_in_agreement() {
     assert_eq!(apart(0..50), Vec::<u64>::new());
