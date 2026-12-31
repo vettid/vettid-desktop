@@ -392,6 +392,20 @@ pub enum CallSend {
     Keepalive,
 }
 
+/// What [`Session::send_call_request`] may send: the call driver's
+/// requests, each once from memory, never waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallRequest {
+    /// `call.start`.
+    Start,
+    /// `call.update`.
+    Update,
+    /// `call.list` (the vault's level, the sweep of stale calls).
+    List,
+    /// `connection.get` (the other member of a call).
+    Connection,
+}
+
 /// A paired desktop's session with its vault. `Debug` prints nothing
 /// secret.
 pub struct Session<T: Transport, C: Clock> {
@@ -1421,6 +1435,51 @@ impl<T: Transport, C: Clock> Session<T, C> {
             CallSend::Keepalive => crate::call::engine::TYPE_KEEPALIVE,
         };
         self.send_once(store, kind, body, exp).await
+    }
+
+    /// The call driver's requests (its contract: it waits for no answer
+    /// under the link's lock): sealed with `exp`, under `id` if given (a
+    /// retransmission, §8.6), its id armed and stored, never its body, and
+    /// deposited once from memory, as a [`memory_only`] request is; it
+    /// never waits in the stored outbox, so it can't push another entry
+    /// out. Its answer comes with a later collect. `Ok` once the relay took
+    /// it. [`Session::last_request_id`] says whether it may have gone: `None`
+    /// when it surely didn't. The type is one of [`CallRequest`]'s by
+    /// construction.
+    pub async fn send_call_request(&mut self, store: &mut impl Persist, kind: CallRequest, id: Option<&str>, body: &str, exp: DateTime<Utc>) -> Result<String, SessionError> {
+        self.last_request = None;
+        if self.state.refused {
+            return Err(SessionError::Refused);
+        }
+        let kind = match kind {
+            CallRequest::Start => crate::call::engine::TYPE_START,
+            CallRequest::Update => crate::call::engine::TYPE_UPDATE,
+            CallRequest::List => crate::call::TYPE_CALL_LIST,
+            CallRequest::Connection => crate::call::TYPE_CONNECTION_GET,
+        };
+        let inner = self.inner(id, kind, body.to_string(), None, Some(exp))?;
+        self.request_once(store, inner).await
+    }
+
+    /// Store a call's `call.end` (`body`) in the outbox without depositing
+    /// it: it goes with the next exchange, in order. For the end of a call
+    /// before access ends (CALLS-PLAN §14.2 "Sessions"): the access end is
+    /// stored after it, and the two go in that order, with no wait on the
+    /// network for the call's end. `Ok` once stored.
+    pub fn store_call_end(&mut self, store: &mut impl Persist, body: &str) -> Result<String, SessionError> {
+        if self.state.refused {
+            return Err(SessionError::Refused);
+        }
+        let kind = crate::call::engine::TYPE_END;
+        let inner = self.inner(None, kind, body.to_string(), None, None)?;
+        let id = inner.id.clone();
+        let cp = self.checkpoint();
+        self.queue(kind, inner)?;
+        if let Err(e) = self.save(store) {
+            self.rollback(cp);
+            return Err(e.into());
+        }
+        Ok(id)
     }
 
     /// Deposit an ephemeral message, `vault.lock` or a memory-only event

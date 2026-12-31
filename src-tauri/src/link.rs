@@ -657,10 +657,6 @@ pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     pub calls: CallDriver,
 }
 
-/// A message that came in, and what [`Access::observe`] made of it if a
-/// call's read observed it already.
-type Incoming = (vettid_vms::envelope::Inner, Option<Result<Option<AccessEvent>, AccessError>>);
-
 /// What the refresh loop records of its own rounds, by the wall clock.
 /// Written without the link's lock, so that time a command spends holding
 /// the lock (a request waiting minutes for the phone) never reads as a
@@ -837,39 +833,24 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.take_in(held, true).await;
     }
 
-    /// What came in, in order, with what the calls' own reads collected
-    /// meanwhile: each to [`Access::observe`] (unless such a read observed
-    /// it already), then to the calls, then, unless it is a call's, to the
-    /// views if `views` ([`Link::route`] still checks that they may have
-    /// it). Without `views` the views get nothing, and read again once a
-    /// session is live.
+    /// What came in, in order: each to [`Access::observe`], then to the
+    /// calls, then, unless it is the calls' (a `call.*` type, or an answer
+    /// to one of their reads), to the views if `views` ([`Link::route`]
+    /// still checks that they may have it). Without `views` the views get
+    /// nothing, and read again once a session is live.
     async fn take_in(&mut self, msgs: Vec<vettid_vms::envelope::Inner>, views: bool) {
-        let mut work: std::collections::VecDeque<Incoming> = self.calls.take_aside().into_iter().map(|a| (a.message, Some(a.observed))).collect();
-        work.extend(msgs.into_iter().map(|m| (m, None)));
-        while let Some((m, observed)) = work.pop_front() {
-            let _ = self.take_one(&m, observed, views, &mut work).await;
+        for m in &msgs {
+            let _ = self.take_one(m, views).await;
         }
     }
 
-    /// One message of [`Link::take_in`]; what the calls' reads collected
-    /// for it goes to the end of `work`. What [`Access::observe`] made of
+    /// One message of [`Link::take_in`]. What [`Access::observe`] made of
     /// it.
-    async fn take_one(
-        &mut self,
-        m: &vettid_vms::envelope::Inner,
-        observed: Option<Result<Option<AccessEvent>, AccessError>>,
-        views: bool,
-        work: &mut std::collections::VecDeque<Incoming>,
-    ) -> Result<Option<AccessEvent>, AccessError> {
-        let e = match observed {
-            Some(e) => e,
-            None => self.access.observe(&mut self.session, &mut self.store, m),
-        };
+    async fn take_one(&mut self, m: &vettid_vms::envelope::Inner, views: bool) -> Result<Option<AccessEvent>, AccessError> {
+        let e = self.access.observe(&mut self.session, &mut self.store, m);
         self.noted(&e);
-        self.calls.on_message(&mut self.access, &mut self.session, &mut self.store, m).await;
-        work.extend(self.calls.take_aside().into_iter().map(|a| (a.message, Some(a.observed))));
-        // A call's message never reaches the views.
-        if !m.kind.starts_with("call.") {
+        // The calls' messages never reach the views.
+        if !self.calls.on_message(&mut self.access, &mut self.session, &mut self.store, m).await {
             if views {
                 self.route(m);
             } else if inbound::parse(m).is_some() {
@@ -880,22 +861,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     /// The calls follow this link's session (`live`: as the screen shows
-    /// it), and their deadlines due are applied; what that collected is
-    /// taken in.
+    /// it), and their deadlines due are applied. Nothing waits for the
+    /// network: their reads' answers come with the collects.
     async fn calls_round(&mut self, live: bool) {
         self.calls.set_session(&mut self.access, &mut self.session, &mut self.store, live).await;
         self.calls.tick(&mut self.access, &mut self.session, &mut self.store, Now::read(Utc::now())).await;
-        self.take_in(Vec::new(), live).await;
     }
 
     /// After a collect that got through, with a live session: the sweep of
-    /// stale calls, until it has run ([`CallDriver::sweep`]).
+    /// stale calls is asked, until it has run ([`CallDriver::sweep`],
+    /// which looks at the access session again).
     async fn calls_sweep(&mut self) {
         if self.calls.swept() {
             return;
         }
         self.calls.sweep(&mut self.access, &mut self.session, &mut self.store).await;
-        self.take_in(Vec::new(), true).await;
     }
 
     /// Whether the views may get what the vault sends now: the session is
@@ -1562,10 +1542,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
                         self.vault_answered();
                     }
                     let mut granted = false;
-                    let mut work: std::collections::VecDeque<Incoming> = msgs.into_iter().map(|m| (m, None)).collect();
-                    while let Some((m, observed)) = work.pop_front() {
-                        let m = &m;
-                        let e = self.take_one(m, observed, true, &mut work).await;
+                    for m in &msgs {
+                        let e = self.take_one(m, true).await;
                         match e {
                             Ok(Some(AccessEvent::Granted(_))) => granted = true,
                             // A denial from before this request's answer is
@@ -1624,12 +1602,11 @@ impl<T: Transport, C: Clock> Link<T, C> {
     ///
     /// A call placed or in progress here is ended first
     /// ([`CallDriver::end_access`], CALLS-PLAN §14.2 "Sessions"): its
-    /// `call.end{unavailable}` is stored and its deposit tried once, with
-    /// no answer waited for; access ends whatever became of it (the stored
-    /// end goes ahead of the access end in the outbox).
+    /// `call.end{unavailable}` is only stored, with nothing waited for;
+    /// the access end is stored after it, and the two are deposited in that
+    /// order. Access ends whatever became of the call's end.
     pub async fn end(&mut self) -> Result<EndOutcome, AccessError> {
         self.calls.end_access(&mut self.access, &mut self.session, &mut self.store).await;
-        self.take_in(Vec::new(), true).await;
         // A new end: an earlier one's settling no longer applies (#80).
         self.end_settled = None;
         self.end_seen = true;
@@ -1976,6 +1953,19 @@ pub fn next_collect_wait(last: std::time::Duration, c: Collected) -> std::time::
     }
 }
 
+/// The wait before the next round of [`collect_loop`] after `c`, the last
+/// wait having been `last`: after a failed collect its own backoff
+/// ([`next_collect_wait`]: a relay's `retry_after` stands); otherwise
+/// `every`, and at most [`TICK_EVERY`] while the calls need a tick (a call
+/// is placed, rings or is active here, or a read for one waits).
+pub fn round_wait(last: std::time::Duration, c: Collected, every: std::time::Duration, calls_tick: bool) -> std::time::Duration {
+    match c {
+        Collected::Ok | Collected::NoSession if calls_tick => every.min(TICK_EVERY),
+        Collected::Ok | Collected::NoSession => every,
+        Collected::Failed { .. } => next_collect_wait(last, c),
+    }
+}
+
 /// Collect the mailbox while an access session runs, and hand what came
 /// for the views to `deliver`, with the link's snapshot as the collect
 /// left it (Phase 5, 5.1). Ends when the link is gone. Polls stop on their
@@ -2031,15 +2021,7 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
             let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
             failed = matches!(c, Collected::Failed { .. });
-            wait = match c {
-                Collected::Ok | Collected::NoSession => every,
-                Collected::Failed { .. } => next_collect_wait(wait, c),
-            };
-            // A call's timers: a round at least every second while one is
-            // placed, rings or is active here.
-            if l.calls.holds_call() {
-                wait = wait.min(TICK_EVERY);
-            }
+            wait = round_wait(wait, c, every, l.calls.needs_tick());
             (l.take_inbound(), l.snapshot(Utc::now()))
         };
         deliver(batch, snap);

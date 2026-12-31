@@ -9,12 +9,13 @@
 //!
 //! - **Feeding it.** Every message a collect or a tend returns goes to
 //!   [`CallDriver::on_message`] after [`Access::observe`] and before the
-//!   views; `call.*` types never reach the views. An offer is checked
-//!   ([`engine::offer_fields`], then [`Incoming::check_offer`], which reads
-//!   the connection) before [`CallEngine::on_offer`]; an answer is
-//!   confirmed ([`CallEngine::take_ringing`], then [`Incoming::confirm`])
-//!   before [`CallEngine::answer`], or goes to
-//!   [`CallEngine::not_confirmed`] when the read refuses.
+//!   views; it takes every `call.*` type and every answer to its own
+//!   reads, and those never reach the views. An offer is checked before
+//!   it rings ([`CallEngine::could_ring`], then a read whose answer
+//!   [`Incoming::checked`] checks, then [`CallEngine::on_offer`]); an
+//!   answer is confirmed ([`CallEngine::take_ringing`], then a read whose
+//!   answer [`Incoming::confirmed`] checks) before [`CallEngine::answer`],
+//!   or goes to [`CallEngine::not_confirmed`].
 //! - **The actions**, one at a time, in order, as the engine's contract
 //!   says: `call.start` and `call.update` as requests from memory only,
 //!   with an envelope `exp` (a retransmission under the same id keeps the
@@ -24,63 +25,55 @@
 //!   once from memory (`MaybeSent` counts as sent; one that surely never
 //!   went ends the call with [`CallEngine::answer_failed`], and nothing
 //!   later in its list of actions is carried out); `call.end` durable (the
-//!   stored outbox); `call.keepalive` once, with its `exp`, a failure not
-//!   retried and not reported. A refused `call.start` that is held is
-//!   learned by [`Access`] from the same answer; one refused `bad_request`
-//!   is placed once more per call ([`Outgoing::after_refusal`]), only while
-//!   the member still wants it ([`CallWish`]). The rest are
-//!   [`CallEvent`]s.
+//!   stored outbox; one that can't be stored is tried again at each tick);
+//!   `call.keepalive` once, with its `exp`, a failure not retried and not
+//!   reported. A refused `call.start` that is held is learned by [`Access`]
+//!   from the same answer; one refused `bad_request` is placed once more
+//!   per call ([`Outgoing::after_refusal`]), only while the member still
+//!   wants it ([`CallWish`]). The rest are [`CallEvent`]s.
 //! - **Time.** [`CallDriver::tick`] every round; the link caps its wait at
-//!   [`TICK_EVERY`] while [`CallDriver::holds_call`].
+//!   [`TICK_EVERY`] while [`CallDriver::needs_tick`].
 //! - **Sessions.** [`CallDriver::set_session`] follows the link's;
-//!   [`CallDriver::end_access`] hangs up first; [`CallDriver::sweep`] runs
-//!   after the first collect that got through, and again, with a fresh
-//!   `call.list`, if it was skipped for a call here.
+//!   [`CallDriver::end_access`] hangs up first, storing the call's end
+//!   without waiting on the network; [`CallDriver::sweep`] asks after a
+//!   collect that got through, with a live session, and again, with a
+//!   fresh `call.list`, if it was skipped for a call here.
 //!
-//! # Reads under the link's lock
+//! # Reads: sent, never waited for
 //!
-//! The level (`call.list`, once per unlock), an offer's check and an
-//! answer's confirmation (`connection.get`), a call placed
-//! (`connection.get`, and the place again after `bad_request`) and the
-//! sweep's `call.list` each wait for the vault's answer while the link's
-//! lock is held (choice 2a), as [`Session::request`] waits. **The longest
-//! hold of one read is its deposit (the relay client gives a call at most
-//! 30 s), then [`REQUEST_TIMEOUT`] (30 s) of waiting, ending with a
-//! collect of at most 1 s**: about 31 s past the deposit for a vault that
-//! doesn't answer; one that answers takes a round trip. One call of the
-//! driver makes at most two reads in a row (the level, then the
-//! connection), so it holds the lock about 62 s past its deposits at the
-//! most. A call's own requests (`call.start`, `call.update`) wait for no
-//! answer: one collect of at most 1 s ([`SEND_WAIT`]); their answers come
-//! with later collects.
+//! The level (`call.list`, under each unlock, when a call first needs
+//! it), an offer's check and an answer's confirmation (`connection.get`),
+//! a call placed (`connection.get`, and once more after `bad_request`)
+//! and the sweep's `call.list` are each sent once, from memory
+//! ([`Session::send_call_request`]: never through the stored outbox), and
+//! the driver goes on. **No call of the driver waits for an answer.**
+//! What holds the link's lock is the request's deposit (the relay client
+//! gives it at most 30 s), as for every request of the link.
 //!
-//! The call's timers are not hurt by that, because the deadlines due are
-//! applied after **every** read, before its result is used (and the
-//! messages the read collected before them): a timer is late by at most
-//! one read, never by a whole driver call.
-//! - A `call.keepalive` goes at most one read late: at most about 61 s
-//!   after the last one while the relay takes deposits promptly, inside
-//!   the vault's 90 s (§10.10 "Liveness"). A relay that takes 30 s for a
-//!   deposit would hold the keep-alive's own deposit as long anyway.
-//! - The give-up of a `call.start` at 30 s is applied before anything
-//!   else ([`CallEngine::tick`]), so a call not placed ends at most one
-//!   read late; a retransmission sent late is no harm.
-//! - A ring's end, either side, is applied at most one read late, and the
-//!   engine applies the deadlines due before it uses any message or
-//!   answer: no answer after its ring is used, and an offer whose ring is
-//!   over by the end of its check doesn't ring. The screen has the ring's
-//!   own end ([`CallEvent::Ring`]'s `until`).
-//! - The update timers likewise: no answer is made to a peer offer past
-//!   its window.
-//!
-//! After each read the driver checks again that what it read for still
-//! stands, and acts only if it does: what the read collected meanwhile is
-//! taken first (a `call.end` for an offer being checked ends it, and the
-//! offer then doesn't ring), the access session is looked at again (no
-//! session: nothing rings, [`CallEngine::set_session`]), and the engine
-//! checks the call, the session and its time again
-//! ([`CallEngine::on_offer`], [`CallEngine::answer`]); a call is placed,
-//! or placed again, only while the member's [`CallWish`] stands.
+//! Each read sent is kept with what its answer is for, fixed when it went:
+//! the call, and the exact offer, answer or call it checks (the offer as
+//! it came; the offer taken from its ring with this device's key and SDP;
+//! the parties placed). The answer comes with a later collect, is matched
+//! by its id ([`CallDriver::on_message`]), and is acted on only if that
+//! still stands: the access session is looked at again first, the engine
+//! checks the call, the session and its time ([`CallEngine::on_offer`],
+//! [`CallEngine::answer`]), and a call is placed, or placed again, only
+//! while the member's [`CallWish`] stands. An answer to a read given up
+//! is taken and dropped (the last [`MAX_READS`] times four ids are kept
+//! for that); the link drops any other response.
+//! - At most [`MAX_READS`] reads wait, and one for each call and purpose:
+//!   past that a read is refused, and nothing waiting is pushed out.
+//! - A read whose request surely never went is given up at once; one with
+//!   no answer by [`REQUEST_TIMEOUT`] at the tick after; an offer's check
+//!   also once the offer's ring time is over, or a `call.end` for it
+//!   comes. An offer whose check is under way counts among the calls that
+//!   ring ([`MAX_RINGING`]).
+//! - When the session ends, every read is given up (they all need one);
+//!   what a running call needs (its keep-alives, updates and end) goes on.
+//! - Given up: an offer doesn't ring; an answer not confirmed rings again
+//!   if the reading may pass, or ends ([`CallEngine::not_confirmed`]); a
+//!   call not placed is [`CallEvent::NotPlaced`]; a call not placed again
+//!   ends `bad_request`; the sweep is tried again after [`SWEEP_RETRY`].
 //!
 //! Nothing here logs. Keys, SDPs, candidates and bodies print nothing in
 //! `Debug`.
@@ -96,21 +89,18 @@ use vettid_vms::envelope::{new_ulid, Inner, Status};
 use vettid_vms::strict_json;
 use zeroize::Zeroizing;
 
-use super::engine::{self, Action, CallEngine, Cause, Established, NotAnswered, Now, SdpCheck, UpdateEvent, START_GIVE_UP, TYPE_ANSWER, TYPE_KEEPALIVE, TYPE_OFFER, TYPE_START, TYPE_UPDATE, UPDATE_GRACE};
-use super::{CallError, CallLevel, CallLevels, Incoming, Outgoing, TYPE_CALL_LIST};
-use crate::access::{Access, AccessError, AccessEvent, STATUS_EXP_MARGIN};
+use super::engine::{
+    self, Action, CallEngine, Cause, Established, NotAnswered, Now, SdpCheck, UpdateEvent, MAX_RINGING, START_GIVE_UP, TYPE_ANSWER, TYPE_END, TYPE_KEEPALIVE, TYPE_OFFER, UPDATE_GRACE,
+};
+use super::{valid_connection_id, CallError, CallLevel, CallLevels, Incoming, LevelAsk, Outgoing, PeerAsk, LEVEL_LIST};
+use crate::access::{Access, VaultState, STATUS_EXP_MARGIN};
 use crate::pairing::Clock;
-use crate::session::{CallSend, Session, SessionError, REQUEST_TIMEOUT};
+use crate::session::{CallRequest, CallSend, Session, SessionError, REQUEST_TIMEOUT};
 use crate::store::Persist;
 use crate::transport::Transport;
 
-/// A call's own request (`call.start`, `call.update`) waits for no
-/// answer: one collect of at most 1 s, then its answer comes with a later
-/// collect (the engine takes it however late).
-pub const SEND_WAIT: TimeDelta = TimeDelta::zero();
-
-/// While a call is placed, rings or is active here, the link's loop runs
-/// at least this often, for the call's timers.
+/// While a call is placed, rings or is active here, or a read for one
+/// waits, the link's loop runs at least this often, for the timers.
 pub const TICK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The sweep's `call.list`: the most calls a vault lists (1–200), newest
@@ -124,8 +114,22 @@ pub const SWEEP_RETRY: TimeDelta = TimeDelta::seconds(60);
 /// At most this many events wait for the screen; past it the oldest go.
 pub const EVENTS_KEEP: usize = 256;
 
+/// At most this many reads wait for their answers: an offer's check for
+/// each call that may ring, an answer's confirmation, a call placed (or
+/// placed again) and the sweep.
+pub const MAX_READS: usize = MAX_RINGING + 4;
+
+/// At most this many `call.end`s that couldn't be stored wait to be tried
+/// again; past it a new one isn't kept.
+pub const ENDS_KEEP: usize = 16;
+
+/// At most this many ids of reads given up are kept, to drop their late
+/// answers.
+const GONE_KEEP: usize = 4 * MAX_READS;
+
 /// At most this many own requests' `exp`s are kept for their
-/// retransmissions (the newest).
+/// retransmissions (the newest). A retransmission whose `exp` is no longer
+/// kept isn't sent: an `exp` is never made anew.
 const EXPS_KEEP: usize = 16;
 
 /// The engine's own times for a `call.update` (`engine/update.rs`, not
@@ -162,12 +166,22 @@ pub enum CallEvent {
     /// An incoming call rings until `until` (this device's wall clock).
     Ring { call_id: String, media: Media, until: DateTime<Utc> },
     StopRinging { call_id: String },
+    /// The call the member placed ([`CallDriver::place`]) has its id, and
+    /// its `call.start` goes.
+    Placing { call_id: String },
+    /// The call the member placed wasn't placed: the reads refused it, or
+    /// none came in time. (A call withdrawn meanwhile is placed silently
+    /// not at all.)
+    NotPlaced { why: CallError },
     /// The vault placed the call: it rings at the peer.
     Placed { call_id: String, ice: IceConfig, withheld: bool },
     /// The vault refused the call (`bad_request`) after a key changed: it
     /// was placed once more, as `new_call_id` (§10.10).
     PlacedAgain { call_id: String, new_call_id: String },
     PeerRinging { call_id: String },
+    /// The answer, confirmed, wasn't made ([`CallEngine::answer`]); unless
+    /// [`NotAnswered::NotWaiting`], the call rings on.
+    NotAnswered { call_id: String, why: NotAnswered },
     /// The call is set up: its key and the peer's SDP.
     Connected { call_id: String, established: Established },
     /// The peer's candidates (a `call.ice` body).
@@ -183,9 +197,12 @@ impl std::fmt::Debug for CallEvent {
         match self {
             Self::Ring { call_id, media, until } => write!(f, "Ring({call_id}, {media:?}, {until})"),
             Self::StopRinging { call_id } => write!(f, "StopRinging({call_id})"),
+            Self::Placing { call_id } => write!(f, "Placing({call_id})"),
+            Self::NotPlaced { why } => write!(f, "NotPlaced({why:?})"),
             Self::Placed { call_id, withheld, .. } => write!(f, "Placed({call_id}, withheld: {withheld})"),
             Self::PlacedAgain { call_id, new_call_id } => write!(f, "PlacedAgain({call_id} -> {new_call_id})"),
             Self::PeerRinging { call_id } => write!(f, "PeerRinging({call_id})"),
+            Self::NotAnswered { call_id, why } => write!(f, "NotAnswered({call_id}, {why:?})"),
             Self::Connected { call_id, .. } => write!(f, "Connected({call_id})"),
             Self::Candidates { call_id, .. } => write!(f, "Candidates({call_id})"),
             Self::UpdateEvent { call_id, event } => write!(f, "UpdateEvent({call_id}, {event:?})"),
@@ -194,20 +211,14 @@ impl std::fmt::Debug for CallEvent {
     }
 }
 
-/// A message one of the driver's reads collected that is not a call's
-/// to take as it comes (an offer, or none of the calls'), with what
-/// [`Access::observe`] made of it: the driver observed it already. The
-/// link takes it as any other message from there on (the offer back to
-/// [`CallDriver::on_message`], the rest to the views).
-pub struct Aside {
-    pub message: Inner,
-    pub observed: Result<Option<AccessEvent>, AccessError>,
-}
-
-impl std::fmt::Debug for Aside {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Aside({})", self.message.kind)
-    }
+/// A call the member wants placed, until it has its id: what the reads
+/// need to place it.
+struct Wanted {
+    connection_id: String,
+    device: SigningKey,
+    media: Media,
+    sdp: Zeroizing<String>,
+    wish: CallWish,
 }
 
 /// The call this device placed, until its `call.start` answer: what it
@@ -221,16 +232,70 @@ struct Placing {
     sdp: Zeroizing<String>,
     wish: CallWish,
     /// Placed again already: never a third time, whatever is refused
-    /// ([`Outgoing::after_refusal`] holds this too, for the call placed
+    /// ([`Outgoing::ask_again`] holds this too, for the call placed
     /// again).
     again: bool,
+}
+
+/// What needs the vault's level, once it is read.
+enum Then {
+    /// An offer's check: the offer as it came, and when.
+    Check { offer: Inner, received: Now },
+    /// A call the member places.
+    Place(Wanted),
+}
+
+/// What a read's answer is for, fixed when it was sent.
+enum For {
+    /// The vault's level, then what needs it.
+    Level { ask: LevelAsk, then: Then },
+    /// An offer's check (rule 6): the offer as it came, and when.
+    Check { offer: Inner, received: Now, ask: PeerAsk },
+    /// The read before answering: the offer taken from its ring, with this
+    /// device's key and SDP for the answer.
+    Confirm { incoming: Box<Incoming>, device: SigningKey, sdp: Zeroizing<String> },
+    /// The connection of a call the member places.
+    Place { ask: PeerAsk, wanted: Wanted },
+    /// The connection once more after `bad_request`: the call refused, and
+    /// the parties it was placed with.
+    PlaceAgain { call_id: String, to: Outgoing },
+    /// The sweep's `call.list`, for this device's id.
+    Sweep { own: String },
+}
+
+/// The purpose of a read: one at a time for each call and purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// An offer's level and check.
+    Offer,
+    Confirm,
+    /// A call placed: its level and connection.
+    Place,
+    PlaceAgain,
+    Sweep,
+}
+
+/// A read sent, waiting for its answer.
+struct Read {
+    /// Its request's inner id.
+    id: String,
+    /// Given up at the tick after this.
+    until: Now,
+    slot: Slot,
+    /// The call it is for, if it has an id yet.
+    call: Option<String>,
+    what: For,
 }
 
 /// The sweep of stale calls (§10.10 "Liveness").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sweep {
-    /// Still to run, not before `not_before` if a try failed.
+    /// Still to ask, not before `not_before` if a try failed.
     Due { not_before: Option<Now> },
+    /// Its `call.list` waits for the answer.
+    Asked,
+    /// Its `call.end`s wait to be stored.
+    Ending,
     Done,
 }
 
@@ -242,19 +307,25 @@ pub struct CallDriver {
     levels: CallLevels,
     clock: Box<dyn Fn() -> Now + Send + Sync>,
     /// The link's session is live (as last told, and as the access session
-    /// still says after each read).
+    /// still says at each answer and tick).
     session: bool,
     placing: Option<Placing>,
-    /// Each own request's inner id and envelope `exp`, newest last.
-    exps: VecDeque<(String, DateTime<Utc>)>,
-    /// Resends of an update that couldn't go out: sent again at each tick
-    /// while their `exp` runs (§10.10 has the answer sent once more).
-    resends: Vec<(String, Zeroizing<String>, DateTime<Utc>)>,
+    /// Each own request's inner id, its call and its envelope `exp`, newest
+    /// last.
+    exps: VecDeque<(String, String, DateTime<Utc>)>,
+    /// Resends of an update that couldn't go out, with their call and
+    /// first `exp`: sent again at each tick while that runs (§10.10 has
+    /// the answer sent once more), dropped when the call ends.
+    resends: Vec<(String, String, Zeroizing<String>, DateTime<Utc>)>,
+    /// `call.end` bodies that couldn't be stored: tried again at each tick.
+    ends: VecDeque<Zeroizing<String>>,
+    reads: Vec<Read>,
+    /// The ids of reads given up, newest last: a late answer to one is
+    /// the calls', and dropped.
+    gone: VecDeque<String>,
     events: VecDeque<CallEvent>,
-    /// What a read collected for the link ([`CallDriver::take_aside`]).
-    aside: Vec<Aside>,
     sweep: Sweep,
-    /// How long the sweep's `call.list` waits for its answer.
+    /// How long a read waits for its answer.
     read_wait: TimeDelta,
 }
 
@@ -265,6 +336,7 @@ impl std::fmt::Debug for CallDriver {
             .field("levels", &self.levels)
             .field("session", &self.session)
             .field("placing", &self.placing.is_some())
+            .field("reads", &self.reads.len())
             .field("events", &self.events.len())
             .field("sweep", &self.sweep)
             .finish_non_exhaustive()
@@ -287,12 +359,6 @@ fn update_seq_role(body: &str) -> Option<(u64, UpdateRole)> {
     Some((seq, role))
 }
 
-/// A `call.*` message the engine takes as it comes (not an offer, which
-/// is checked first).
-fn engine_message(m: &Inner) -> bool {
-    m.kind.starts_with("call.") && !is_offer(m)
-}
-
 fn is_offer(m: &Inner) -> bool {
     m.kind == TYPE_OFFER && m.response.is_none()
 }
@@ -307,6 +373,16 @@ fn update_ttl(role: UpdateRole) -> TimeDelta {
         UpdateRole::Offer => UPDATE_NO_RESPONSE,
         UpdateRole::Answer => MAX_UPDATE_EXP + UPDATE_GRACE,
     }) + STATUS_EXP_MARGIN
+}
+
+/// `d` after `now`, on both clocks.
+fn later(now: Now, d: TimeDelta) -> Now {
+    Now { wall: now.wall + d, mono: now.mono + d.to_std().unwrap_or_default() }
+}
+
+/// Whether `t` has come by `now`, on either clock (the earlier wins).
+fn passed(t: Now, now: Now) -> bool {
+    now.mono >= t.mono || now.wall >= t.wall
 }
 
 /// Actions to carry out, each tagged with the list it came in.
@@ -335,15 +411,16 @@ impl CallDriver {
             placing: None,
             exps: VecDeque::new(),
             resends: Vec::new(),
+            ends: VecDeque::new(),
+            reads: Vec::new(),
+            gone: VecDeque::new(),
             events: VecDeque::new(),
-            aside: Vec::new(),
             sweep: Sweep::Due { not_before: None },
             read_wait: REQUEST_TIMEOUT,
         }
     }
 
-    /// The sweep's `call.list` waits `wait` for its answer
-    /// ([`REQUEST_TIMEOUT`] otherwise).
+    /// A read waits `wait` for its answer ([`REQUEST_TIMEOUT`] otherwise).
     pub fn set_read_wait(&mut self, wait: TimeDelta) {
         self.read_wait = wait;
     }
@@ -368,10 +445,16 @@ impl CallDriver {
         self.engine.needs_collect()
     }
 
-    /// A call is placed, rings or is active here: its timers need a tick
-    /// at least every [`TICK_EVERY`].
+    /// A call is placed, rings or is active here.
     pub fn holds_call(&self) -> bool {
         self.engine.outgoing().is_some() || self.engine.active().is_some() || self.engine.ringing().next().is_some()
+    }
+
+    /// A call is held here, or a read for one waits: the timers need a
+    /// tick at least every [`TICK_EVERY`]. (The sweep's read alone needs
+    /// none.)
+    pub fn needs_tick(&self) -> bool {
+        self.holds_call() || self.reads.iter().any(|r| r.slot != Slot::Sweep)
     }
 
     /// Whether the sweep has run (or is skipped for good).
@@ -384,12 +467,6 @@ impl CallDriver {
         self.events.drain(..).collect()
     }
 
-    /// What the driver's reads collected for the link (see [`Aside`]), in
-    /// order, since the last call.
-    pub fn take_aside(&mut self) -> Vec<Aside> {
-        std::mem::take(&mut self.aside)
-    }
-
     fn event(&mut self, e: CallEvent) {
         self.events.push_back(e);
         while self.events.len() > EVENTS_KEEP {
@@ -397,95 +474,163 @@ impl CallDriver {
         }
     }
 
-    fn remember_exp(&mut self, id: &str, exp: DateTime<Utc>) {
-        self.exps.retain(|(i, _)| i != id);
-        self.exps.push_back((id.to_owned(), exp));
+    /// Take out the reads `which` picks; their ids are remembered as given
+    /// up.
+    fn take_reads(&mut self, which: impl Fn(&Read) -> bool) -> Vec<Read> {
+        let (out, keep): (Vec<Read>, Vec<Read>) = std::mem::take(&mut self.reads).into_iter().partition(which);
+        self.reads = keep;
+        for r in &out {
+            self.gone.push_back(r.id.clone());
+            while self.gone.len() > GONE_KEEP {
+                self.gone.pop_front();
+            }
+        }
+        out
+    }
+
+    fn remember_exp(&mut self, id: &str, call_id: &str, exp: DateTime<Utc>) {
+        self.exps.retain(|(i, _, _)| i != id);
+        self.exps.push_back((id.to_owned(), call_id.to_owned(), exp));
         while self.exps.len() > EXPS_KEEP {
             self.exps.pop_front();
         }
     }
 
     fn exp_of(&self, id: &str) -> Option<DateTime<Utc>> {
-        self.exps.iter().find(|(i, _)| i == id).map(|(_, e)| *e)
+        self.exps.iter().find(|(i, _, _)| i == id).map(|(_, _, e)| *e)
     }
 
     // -----------------------------------------------------------------------
     // Feeding it.
 
     /// The link's session is live or not (§6.8): nothing rings without
-    /// one, and a call that rings stops, with nothing sent.
+    /// one, and a call that rings stops, with nothing sent; every read
+    /// waiting is given up.
     pub async fn set_session<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, live: bool) {
         self.session = live;
-        let out = self.engine.set_session(live);
+        let mut out = self.engine.set_session(live);
+        if !live {
+            out.extend(self.give_up_all(access, CallError::NoSession));
+        }
         self.run(access, s, store, out).await;
     }
 
-    /// The time passed: the deadlines due at `now`.
+    /// The access session may have ended since the link said it was live:
+    /// then as [`CallDriver::set_session`] with `false`.
+    fn recheck_session(&mut self, access: &mut Access) -> Vec<Action> {
+        if !self.session || access.active_at(self.now().wall) {
+            return Vec::new();
+        }
+        self.session = false;
+        let mut out = self.engine.set_session(false);
+        let why = if matches!(access.vault(), VaultState::Held { .. }) { CallError::Held } else { CallError::NoSession };
+        out.extend(self.give_up_all(access, why));
+        out
+    }
+
+    /// The time passed: the deadlines due at `now`, the reads given up
+    /// whose time is over, and what couldn't go out tried again.
     pub async fn tick<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, now: Now) {
+        let mut out = self.recheck_session(access);
+        self.store_ends(s, store).await;
+        if self.sweep == Sweep::Ending && self.ends.is_empty() {
+            self.sweep = Sweep::Done;
+        }
         // A resend that couldn't go out goes again while its `exp` runs.
         let again: Vec<Action> = std::mem::take(&mut self.resends)
             .into_iter()
-            .filter(|(_, _, exp)| now.wall < *exp)
-            .map(|(id, body, _)| Action::RetransmitUpdate { id, body })
+            .filter(|(_, _, _, exp)| now.wall < *exp)
+            .map(|(id, _, body, _)| Action::RetransmitUpdate { id, body })
             .collect();
-        self.run(access, s, store, again).await;
-        let out = self.engine.tick(now);
+        out.extend(again);
+        // Reads with no answer in time, and offers whose ring is over.
+        let over = self.take_reads(|r| {
+            passed(r.until, now)
+                || match &r.what {
+                    For::Check { offer, received, .. } | For::Level { then: Then::Check { offer, received }, .. } => !engine::offer_in_time(offer, *received, now),
+                    _ => false,
+                }
+        });
+        for r in over {
+            out.extend(self.give_up(access, r.what, CallError::Session(SessionError::TimedOut)));
+        }
+        out.extend(self.engine.tick(now));
         self.run(access, s, store, out).await;
     }
 
-    /// A message a collect or a tend returned, after [`Access::observe`]:
-    /// a call's goes to the engine (an offer once checked); any other is
-    /// left alone.
-    pub async fn on_message<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, m: &Inner) {
-        if is_offer(m) {
-            return self.offer(access, s, store, m).await;
+    /// A message a collect or a tend returned, after [`Access::observe`].
+    /// `true` if it is the calls': an answer to one of the driver's reads
+    /// (acted on if what it was for still stands), or a `call.*` type (an
+    /// offer once checked, the rest to the engine). The views get none of
+    /// those; any other is left alone.
+    pub async fn on_message<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, m: &Inner) -> bool {
+        if let Some(r) = &m.response {
+            if let Some(i) = self.reads.iter().position(|x| x.id == r.re) {
+                let read = self.reads.remove(i);
+                let out = self.answered(access, s, store, read, m).await;
+                self.run(access, s, store, out).await;
+                return true;
+            }
+            // An answer to a read given up: dropped.
+            if self.gone.contains(&r.re) {
+                return true;
+            }
         }
-        if !engine_message(m) {
-            return;
+        if !m.kind.starts_with("call.") {
+            return false;
+        }
+        if is_offer(m) {
+            let received = self.now();
+            let out = self.check(access, s, store, m.clone(), received, None).await;
+            self.run(access, s, store, out).await;
+            return true;
+        }
+        // A `call.end` for an offer whose check is under way ends it: it
+        // won't ring.
+        if m.kind == TYPE_END && m.response.is_none() {
+            if let Some(id) = body_call_id(&m.body) {
+                self.take_reads(|r| r.slot == Slot::Offer && r.call.as_deref() == Some(id.as_str()));
+            }
         }
         // An `owner_check_required` answer was learned by observe.
         let out = self.engine.on_message(m, &s.vault_ik(), self.now());
         self.run(access, s, store, out).await;
+        true
     }
 
-    /// An offer: its level and connection read, then to the engine.
-    async fn offer<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, m: &Inner) {
-        let received = self.now();
-        let Some(f) = engine::offer_fields(m) else { return };
-        // No ring without a session (§6.8): nothing is read for it.
-        if !self.session {
-            return;
+    /// An offer, received at `received`: checked before anything is read
+    /// for it, then its level (unless `level` or [`CallLevels::known`]
+    /// has it) and its connection read.
+    async fn check<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, offer: Inner, received: Now, level: Option<CallLevel>) -> Vec<Action> {
+        // No ring without a session (§6.8), nor for an offer whose SDP the
+        // check refuses: it can't ring, whatever the reads say (the engine
+        // checks it again). Until DC3 the check refuses every SDP, so a
+        // member's build reads nothing for an offer.
+        if !self.session || !self.sdp_could_ring(&offer) {
+            return Vec::new();
         }
-        // Nor for an offer whose SDP the check refuses: it can't ring,
-        // whatever the reads say (the engine checks it again). Until DC3
-        // the check refuses every SDP, so a member's build reads nothing
-        // for an offer and holds the link's lock for none.
-        if !self.sdp_could_ring(m) {
-            return;
+        let (Some(f), Some(call_id)) = (engine::offer_fields(&offer), body_call_id(&offer.body)) else { return Vec::new() };
+        let connection_id = f.connection_id().to_owned();
+        // Its time, a call already here or ended, and room among the
+        // calls that ring, the offers being checked counted. (One whose
+        // check is under way already is refused by `read`.)
+        let waiting = self.reads.iter().filter(|r| r.slot == Slot::Offer).count();
+        if !self.engine.could_ring(&offer, waiting, received, self.now()) {
+            return Vec::new();
         }
-        let level = match self.levels.known(access) {
-            Some(level) => level,
-            None => {
-                let r = self.levels.level(access, s, store).await;
-                self.after_read(access, s, store).await;
-                match r {
-                    Ok(level) => level,
-                    Err(_) => return,
+        match level.or_else(|| self.levels.known(access)) {
+            Some(level) => match Incoming::ask(level, &connection_id) {
+                Ok(ask) => {
+                    let body = ask.body();
+                    self.read(access, s, store, CallRequest::Connection, &body, Slot::Offer, Some(call_id), For::Check { offer, received, ask }).await
                 }
+                Err(_) => Vec::new(),
+            },
+            None => {
+                let ask = self.levels.ask(access);
+                self.read(access, s, store, CallRequest::List, LEVEL_LIST, Slot::Offer, Some(call_id), For::Level { ask, then: Then::Check { offer, received } }).await
             }
-        };
-        if level != CallLevel::Form2 || !self.session {
-            return;
         }
-        let checked = Incoming::check_offer(level, access, s, store, f.connection_id(), &f.share()).await;
-        // What came meanwhile first: a `call.end` for this call is taken
-        // before the offer could ring.
-        self.after_read(access, s, store).await;
-        let Ok(checked) = checked else { return };
-        // The engine checks again that the offer stands: the session, a
-        // call.end taken meanwhile, its ring time.
-        let out = self.engine.on_offer(m, checked, &s.vault_ik(), received, self.now());
-        self.run(access, s, store, out).await;
     }
 
     /// Whether the offer's SDP passes the SDP check (the media as named;
@@ -497,43 +642,137 @@ impl CallDriver {
         Media::parse(&media).is_some_and(|media| (self.sdp_ok)(media, &sdp))
     }
 
-    /// The messages a read collected, taken now, in order: a call's to the
-    /// engine (after [`Access::observe`], as the link would), the rest kept
-    /// for the link ([`CallDriver::take_aside`]). Then the access session
-    /// is looked at again (it may have ended meanwhile: then nothing
-    /// rings), and the deadlines due are applied. Their actions are
-    /// returned, to run.
-    fn held<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) -> Vec<Action> {
-        let mut out = Vec::new();
-        for m in s.take_held() {
-            let observed = access.observe(s, store, &m);
-            if engine_message(&m) {
-                out.extend(self.engine.on_message(&m, &s.vault_ik(), self.now()));
-            } else {
-                self.aside.push(Aside { message: m, observed });
-            }
+    // -----------------------------------------------------------------------
+    // The reads.
+
+    /// Send a read of `kind` for `what` and go on. Refused (and given up)
+    /// past [`MAX_READS`] or while one for the same call and purpose
+    /// waits; given up at once if its request surely never went.
+    #[allow(clippy::too_many_arguments)]
+    async fn read<T: Transport, C: Clock>(
+        &mut self,
+        access: &mut Access,
+        s: &mut Session<T, C>,
+        store: &mut impl Persist,
+        kind: CallRequest,
+        body: &str,
+        slot: Slot,
+        call: Option<String>,
+        what: For,
+    ) -> Vec<Action> {
+        if self.reads.len() >= MAX_READS || self.reads.iter().any(|r| r.slot == slot && r.call == call) {
+            return self.give_up(access, what, CallError::Busy);
         }
         let now = self.now();
-        if self.session && !access.active_at(now.wall) {
-            self.session = false;
-            out.extend(self.engine.set_session(false));
+        let sent = s.send_call_request(store, kind, None, body, now.wall + self.read_wait + STATUS_EXP_MARGIN).await;
+        match s.last_request_id().map(str::to_owned) {
+            Some(id) => {
+                self.reads.push(Read { id, until: later(now, self.read_wait), slot, call, what });
+                Vec::new()
+            }
+            None => {
+                let why = sent.err().unwrap_or(SessionError::TimedOut);
+                self.give_up(access, what, CallError::Session(why))
+            }
         }
-        out.extend(self.engine.tick(now));
+    }
+
+    /// Give up every read (the session ended).
+    fn give_up_all(&mut self, access: &mut Access, why: CallError) -> Vec<Action> {
+        let mut out = Vec::new();
+        for r in self.take_reads(|_| true) {
+            out.extend(self.give_up(access, r.what, why.clone()));
+        }
         out
     }
 
-    /// After a read: what it collected meanwhile, then the deadlines due.
-    async fn after_read<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) {
-        let out = self.held(access, s, store);
-        self.run(access, s, store, out).await;
+    /// A read with no answer to act on, for `why`.
+    fn give_up(&mut self, access: &mut Access, what: For, why: CallError) -> Vec<Action> {
+        match what {
+            For::Level { then: Then::Check { .. }, .. } | For::Check { .. } => Vec::new(),
+            For::Level { then: Then::Place(_), .. } | For::Place { .. } => {
+                self.event(CallEvent::NotPlaced { why });
+                Vec::new()
+            }
+            For::Confirm { incoming, .. } => {
+                let call_id = incoming.call_id().to_owned();
+                match (*incoming).confirmed(access, Err(why)) {
+                    Err(not) => self.engine.not_confirmed(&call_id, not),
+                    Ok(_) => Vec::new(),
+                }
+            }
+            For::PlaceAgain { call_id, .. } => self.refused_for_good(call_id),
+            For::Sweep { .. } => {
+                self.sweep = self.sweep_retry();
+                Vec::new()
+            }
+        }
+    }
+
+    /// The answer `m` to `read`: acted on if what it is for still stands.
+    async fn answered<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, read: Read, m: &Inner) -> Vec<Action> {
+        // The session first: without one, every read is given up.
+        let mut out = self.recheck_session(access);
+        if !self.session {
+            let why = if matches!(access.vault(), VaultState::Held { .. }) { CallError::Held } else { CallError::NoSession };
+            out.extend(self.give_up(access, read.what, why));
+            return out;
+        }
+        let now = self.now();
+        match read.what {
+            For::Level { ask, then } => {
+                let level = self.levels.answered(ask, access, m);
+                match then {
+                    Then::Check { offer, received } => {
+                        if let Ok(level) = level {
+                            out.extend(self.check(access, s, store, offer, received, Some(level)).await);
+                        }
+                    }
+                    Then::Place(wanted) => match level {
+                        Ok(level) => out.extend(self.ask_place(access, s, store, level, wanted).await),
+                        Err(why) => self.event(CallEvent::NotPlaced { why }),
+                    },
+                }
+            }
+            For::Check { offer, received, ask } => {
+                let Some(f) = engine::offer_fields(&offer) else { return out };
+                if let Ok(checked) = Incoming::checked(&ask, access, s, &f.share(), m) {
+                    // The engine checks again that the offer stands: the
+                    // session, a call.end taken meanwhile, its ring time.
+                    out.extend(self.engine.on_offer(&offer, checked, &s.vault_ik(), received, now));
+                }
+            }
+            For::Confirm { incoming, device, sdp } => {
+                let call_id = incoming.call_id().to_owned();
+                match (*incoming).confirmed(access, Ok(m)) {
+                    // The engine checks again that the call still waits
+                    // for its answer: its ring, the session, no other call.
+                    Ok(offer) => match self.engine.answer(&device, offer, &sdp, now) {
+                        Ok(actions) => out.extend(actions),
+                        Err(why) => self.event(CallEvent::NotAnswered { call_id, why }),
+                    },
+                    Err(not) => out.extend(self.engine.not_confirmed(&call_id, not)),
+                }
+            }
+            For::Place { ask, wanted } => out.extend(self.placed(access, s, &ask, wanted, m)),
+            For::PlaceAgain { call_id, to } => out.extend(self.placed_again(access, s, call_id, to, m)),
+            For::Sweep { own } => {
+                self.run(access, s, store, std::mem::take(&mut out)).await;
+                self.swept_list(access, s, store, &own, m).await;
+            }
+        }
+        out
     }
 
     // -----------------------------------------------------------------------
     // The member's choices (DC3 calls them; no command does yet).
 
-    /// Place a call to `connection_id`: the level and the connection read
-    /// (§10.10), then `call.start`. `Ok(None)`: the member withdrew `wish`
-    /// during a read, and nothing was placed. The call's id otherwise.
+    /// Place a call to `connection_id`: the level (unless known) and the
+    /// connection read (§10.10), then `call.start`. `Err` for what is
+    /// refused at once, with nothing sent; otherwise the outcome comes as
+    /// [`CallEvent::Placing`] (with the call's id) or
+    /// [`CallEvent::NotPlaced`]. Nothing is placed once the member
+    /// withdrew `wish`.
     #[allow(clippy::too_many_arguments)]
     pub async fn place<T: Transport, C: Clock>(
         &mut self,
@@ -545,37 +784,147 @@ impl CallDriver {
         media: Media,
         sdp: &str,
         wish: &CallWish,
-    ) -> Result<Option<String>, CallError> {
+    ) -> Result<(), CallError> {
         if !self.session {
             return Err(CallError::NoSession);
         }
-        if self.engine.outgoing().is_some() || self.engine.active().is_some() {
+        if self.engine.outgoing().is_some() || self.engine.active().is_some() || self.placing.is_some() || self.reads.iter().any(|r| r.slot == Slot::Place) {
             return Err(CallError::Busy);
         }
-        let level = self.levels.level(access, s, store).await;
-        self.after_read(access, s, store).await;
-        let level = level?;
-        if !wish.stands() {
-            return Ok(None);
+        if !valid_connection_id(connection_id) {
+            return Err(CallError::BadConnectionId);
         }
-        let to = Outgoing::place(level, access, s, store, connection_id).await;
-        self.after_read(access, s, store).await;
-        let to = to?;
-        // Still wanted: the engine checks the session and that no other
-        // call came up meanwhile.
-        if !wish.stands() {
-            return Ok(None);
+        let wanted = Wanted { connection_id: connection_id.to_owned(), device: device.clone(), media, sdp: Zeroizing::new(sdp.to_owned()), wish: wish.clone() };
+        let out = match self.levels.known(access) {
+            Some(level) => self.ask_place(access, s, store, level, wanted).await,
+            None => {
+                let ask = self.levels.ask(access);
+                self.read(access, s, store, CallRequest::List, LEVEL_LIST, Slot::Place, None, For::Level { ask, then: Then::Place(wanted) }).await
+            }
+        };
+        self.run(access, s, store, out).await;
+        Ok(())
+    }
+
+    /// The read of the connection of a call the member places, at `level`.
+    async fn ask_place<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, level: CallLevel, wanted: Wanted) -> Vec<Action> {
+        if !wanted.wish.stands() {
+            return Vec::new();
+        }
+        match Outgoing::ask(level, &wanted.connection_id) {
+            Ok(ask) => {
+                let body = ask.body();
+                self.read(access, s, store, CallRequest::Connection, &body, Slot::Place, None, For::Place { ask, wanted }).await
+            }
+            Err(why) => {
+                self.event(CallEvent::NotPlaced { why });
+                Vec::new()
+            }
+        }
+    }
+
+    /// The connection's answer for a call the member places: placed, with
+    /// a fresh id, if the member still wants it and no other call came up.
+    fn placed<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &Session<T, C>, ask: &PeerAsk, wanted: Wanted, m: &Inner) -> Vec<Action> {
+        if !wanted.wish.stands() {
+            return Vec::new();
+        }
+        let to = match Outgoing::placed(ask, access, s, m) {
+            Ok(to) => to,
+            Err(why) => {
+                self.event(CallEvent::NotPlaced { why });
+                return Vec::new();
+            }
+        };
+        if self.engine.outgoing().is_some() || self.engine.active().is_some() || self.placing.is_some() {
+            self.event(CallEvent::NotPlaced { why: CallError::Busy });
+            return Vec::new();
         }
         let now = self.now();
-        let call_id = new_ulid(now.wall).map_err(|_| CallError::Invalid)?;
-        let out = self.engine.place(device, &to, &call_id, media, sdp, now)?;
-        self.placing = Some(Placing { call_id: call_id.clone(), outgoing: Some(to), device: device.clone(), media, sdp: Zeroizing::new(sdp.to_owned()), wish: wish.clone(), again: false });
-        self.run(access, s, store, out).await;
-        Ok(Some(call_id))
+        let Ok(call_id) = new_ulid(now.wall) else {
+            self.event(CallEvent::NotPlaced { why: CallError::Invalid });
+            return Vec::new();
+        };
+        // The engine checks the session and the SDP.
+        match self.engine.place(&wanted.device, &to, &call_id, wanted.media, &wanted.sdp, now) {
+            Ok(out) => {
+                let Wanted { device, media, sdp, wish, .. } = wanted;
+                self.placing = Some(Placing { call_id: call_id.clone(), outgoing: Some(to), device, media, sdp, wish, again: false });
+                self.event(CallEvent::Placing { call_id });
+                out
+            }
+            Err(why) => {
+                self.event(CallEvent::NotPlaced { why });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Whether the call placed as `call_id` may be placed again: still
+    /// wanted, with a live session and no other call here.
+    fn place_wanted(&self, call_id: &str) -> bool {
+        self.session && self.engine.outgoing().is_none() && self.engine.active().is_none() && self.placing.as_ref().is_some_and(|p| p.call_id == call_id && p.wish.stands())
+    }
+
+    /// The vault refused the call placed as `call_id` with `bad_request`:
+    /// after a rotation of either vault's key, the connection is read once
+    /// more ([`Outgoing::ask_again`]) and the call placed once more
+    /// (§10.10), once per call (a refusal of a retransmission, or of the
+    /// call placed again, places nothing more), only while
+    /// [`CallDriver::place_wanted`], before the read and at its answer.
+    async fn refused<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, call_id: String) -> Vec<Action> {
+        let to = match self.placing.as_mut().filter(|p| p.call_id == call_id && !p.again) {
+            Some(p) => {
+                p.again = true;
+                p.outgoing.take()
+            }
+            None => None,
+        };
+        let Some((to, ask)) = to.filter(|_| self.place_wanted(&call_id)).and_then(|to| to.ask_again().map(|ask| (to, ask))) else {
+            return self.refused_for_good(call_id);
+        };
+        let body = ask.body();
+        self.read(access, s, store, CallRequest::Connection, &body, Slot::PlaceAgain, Some(call_id.clone()), For::PlaceAgain { call_id, to }).await
+    }
+
+    /// The connection's answer after `bad_request`: the call placed again
+    /// as a new call if the parties changed and it is still wanted.
+    fn placed_again<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &Session<T, C>, call_id: String, to: Outgoing, m: &Inner) -> Vec<Action> {
+        if !self.place_wanted(&call_id) {
+            return self.refused_for_good(call_id);
+        }
+        let Ok(Some(to)) = to.after_refusal(access, s, m) else { return self.refused_for_good(call_id) };
+        let now = self.now();
+        let Ok(new_call_id) = new_ulid(now.wall) else { return self.refused_for_good(call_id) };
+        let p = self.placing.as_mut().expect("place_wanted");
+        match self.engine.place(&p.device, &to, &new_call_id, p.media, &p.sdp, now) {
+            Ok(start) => {
+                p.call_id = new_call_id.clone();
+                p.outgoing = Some(to);
+                self.event(CallEvent::PlacedAgain { call_id, new_call_id });
+                start
+            }
+            Err(_) => self.refused_for_good(call_id),
+        }
+    }
+
+    /// The call placed as `call_id` ends as the vault refused it.
+    fn refused_for_good(&mut self, call_id: String) -> Vec<Action> {
+        if self.placing.as_ref().is_some_and(|p| p.call_id == call_id) {
+            self.placing = None;
+        }
+        self.event(CallEvent::Ended { call_id, cause: Cause::Refused("bad_request") });
+        Vec::new()
     }
 
     /// Answer `call_id`, which rings here, with this device's `sdp`: the
-    /// connection read again ([`Incoming::confirm`]), then `call.answer`.
+    /// connection read again ([`Incoming::confirm_ask`]), then, at its
+    /// answer, `call.answer`. `Err` if the call can't be answered now
+    /// (nothing is read); otherwise the outcome comes as events
+    /// ([`CallEvent::Connected`], [`CallEvent::Ended`],
+    /// [`CallEvent::NotAnswered`]). Until the read's answer has checked
+    /// out, no key is made, nothing is connected, and a second answer of
+    /// the same call is refused (its offer is taken).
     #[allow(clippy::too_many_arguments)]
     pub async fn answer<T: Transport, C: Clock>(
         &mut self,
@@ -595,23 +944,10 @@ impl CallDriver {
                 NotAnswered::NotWaiting
             });
         };
-        let confirmed = incoming.confirm(access, s, store).await;
-        // A call.end that came meanwhile is taken first: then the offer
-        // no longer waits, and nothing is answered.
-        let held = self.held(access, s, store);
-        let out = match confirmed {
-            Ok(offer) => match self.engine.answer(device, offer, sdp, self.now()) {
-                Ok(out) => out,
-                Err(e) => {
-                    self.run(access, s, store, held).await;
-                    return Err(e);
-                }
-            },
-            Err(why) => self.engine.not_confirmed(call_id, why),
-        };
-        let mut all = held;
-        all.extend(out);
-        self.run(access, s, store, all).await;
+        let body = incoming.confirm_ask().body();
+        let what = For::Confirm { incoming: Box::new(incoming), device: device.clone(), sdp: Zeroizing::new(sdp.to_owned()) };
+        let out = self.read(access, s, store, CallRequest::Connection, &body, Slot::Confirm, Some(call_id.to_owned()), what).await;
+        self.run(access, s, store, out).await;
         Ok(())
     }
 
@@ -683,31 +1019,36 @@ impl CallDriver {
 
     /// Access is ended on purpose (CALLS-PLAN §14.2 "Sessions"): the call
     /// placed or in progress here is ended first, its
-    /// `call.end{unavailable}` stored in the outbox and its deposit tried
-    /// once (no answer is waited for), and nothing rings any more. The
-    /// caller ends access after this whatever became of the `call.end`.
+    /// `call.end{unavailable}` stored in the outbox and not deposited (the
+    /// caller's end of access, stored after it, deposits both in that
+    /// order), every read is given up, and nothing rings any more. No
+    /// network is waited on. The caller ends access after this whatever
+    /// became of the `call.end`.
     pub async fn end_access<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) {
         if let Some(p) = self.placing.take() {
             p.wish.withdraw();
         }
         self.session = false;
-        let out = self.engine.end_access();
-        self.run(access, s, store, out).await;
+        let mut out = self.engine.end_access();
+        out.extend(self.give_up_all(access, CallError::NoSession));
+        self.run_mode(access, s, store, out, false).await;
     }
 
-    /// The sweep of stale calls (§10.10 "Liveness"): one `call.list` read,
-    /// and the calls the vault still holds with this device as their device
-    /// ended. Run after a collect that got through, with a live session;
-    /// once done, it does nothing. With a call here (placed, ringing or
-    /// active) it doesn't read; if a call came up during the read
-    /// ([`CallEngine::sweep`] answers `None`) it runs again, with a fresh
-    /// `call.list`, once no call is here. An unanswered `call.list`, or one
-    /// refused for now, is tried again after [`SWEEP_RETRY`];
-    /// `unsupported_type` (no calls at this vault) and `bad_request` end it.
+    /// The sweep of stale calls (§10.10 "Liveness"): one `call.list`
+    /// asked, and at its answer the calls the vault still holds with this
+    /// device as their device ended. Asked after a collect that got
+    /// through, with a live session (the access session is looked at too,
+    /// here and at the answer); once done, it does nothing. With a call
+    /// here (placed, ringing or active) it asks nothing; if a call came up
+    /// before the answer ([`CallEngine::sweep`] answers `None`) it asks
+    /// again, with a fresh `call.list`, once no call is here. One with no
+    /// answer in time, or refused for now, is asked again after
+    /// [`SWEEP_RETRY`]; `unsupported_type` (no calls at this vault) and
+    /// `bad_request` end it. It is done once its `call.end`s are stored.
     pub async fn sweep<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist) {
         let Sweep::Due { not_before } = self.sweep else { return };
         let now = self.now();
-        if !self.session || self.holds_call() || not_before.is_some_and(|nb| now.mono < nb.mono && now.wall < nb.wall) {
+        if !self.session || !access.active_at(now.wall) || self.holds_call() || not_before.is_some_and(|nb| !passed(nb, now)) {
             return;
         }
         let Some(own) = s.device_id().map(str::to_owned) else {
@@ -715,48 +1056,65 @@ impl CallDriver {
             self.sweep = Sweep::Done;
             return;
         };
-        let r = s.request_expiring(store, TYPE_CALL_LIST, SWEEP_LIST, self.read_wait, self.read_wait + STATUS_EXP_MARGIN).await;
-        // What came meanwhile first: a call that came up meanwhile stops
-        // the sweep (the engine checks).
-        let mut out = self.held(access, s, store);
-        let now = self.now();
-        let retry = Sweep::Due { not_before: Some(Now { wall: now.wall + SWEEP_RETRY, mono: now.mono + SWEEP_RETRY.to_std().unwrap_or_default() }) };
-        self.sweep = match &r {
-            Ok(answer) => {
-                access.learn_held_answer(answer);
-                match answer.response.as_ref().map(|r| &r.status) {
-                    Some(Status::Ok) => match self.engine.sweep(&answer.body, &own) {
-                        Some(ended) => {
-                            out.extend(ended);
-                            Sweep::Done
-                        }
-                        // Skipped: a call is here; again once none is.
-                        None => Sweep::Due { not_before: None },
-                    },
-                    Some(Status::Error { code, .. }) if code == "unsupported_type" || code == "bad_request" => Sweep::Done,
-                    _ => retry,
-                }
-            }
-            Err(_) => retry,
-        };
+        self.sweep = Sweep::Asked;
+        let out = self.read(access, s, store, CallRequest::List, SWEEP_LIST, Slot::Sweep, None, For::Sweep { own }).await;
         self.run(access, s, store, out).await;
+    }
+
+    fn sweep_retry(&self) -> Sweep {
+        Sweep::Due { not_before: Some(later(self.now(), SWEEP_RETRY)) }
+    }
+
+    /// The sweep's `call.list` answer `m`, for this device's id `own`.
+    async fn swept_list<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, own: &str, m: &Inner) {
+        access.learn_held_answer(m);
+        self.sweep = match m.response.as_ref().map(|r| &r.status) {
+            Some(Status::Ok) => match self.engine.sweep(&m.body, own) {
+                Some(ended) => {
+                    if self.run(access, s, store, ended).await {
+                        Sweep::Done
+                    } else {
+                        Sweep::Ending
+                    }
+                }
+                // Skipped: a call is here; again once none is.
+                None => Sweep::Due { not_before: None },
+            },
+            Some(Status::Error { code, .. }) if code == "unsupported_type" || code == "bad_request" => Sweep::Done,
+            _ => self.sweep_retry(),
+        };
+    }
+
+    /// Try again to store the `call.end`s that couldn't be.
+    async fn store_ends<T: Transport, C: Clock>(&mut self, s: &mut Session<T, C>, store: &mut impl Persist) {
+        let mut keep = VecDeque::new();
+        for body in std::mem::take(&mut self.ends) {
+            match s.send(store, TYPE_END, &body, false).await {
+                // Stored; or this device is refused, and nothing goes.
+                Ok(_) | Err(SessionError::Refused) => {}
+                Err(_) => keep.push_back(body),
+            }
+        }
+        self.ends = keep;
     }
 
     // -----------------------------------------------------------------------
     // The actions.
 
-    /// A response this driver's own request got while it waited: to
-    /// [`Access`] (a held vault), then the engine.
-    fn answered<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &Session<T, C>, answer: &Inner) -> Vec<Action> {
-        access.learn_held_answer(answer);
-        self.engine.on_message(answer, &s.vault_ik(), self.now())
+    /// Carry out `actions` one at a time, in order (see
+    /// [`CallDriver::run_mode`]), depositing what is stored.
+    async fn run<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, actions: Vec<Action>) -> bool {
+        self.run_mode(access, s, store, actions, true).await
     }
 
     /// Carry out `actions` one at a time, in order; what each gives back
     /// comes after the ones already queued. Each list the engine gives is
     /// tagged, so that nothing later in a list is carried out once its
-    /// `call.answer` surely never went.
-    async fn run<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, actions: Vec<Action>) {
+    /// `call.answer` surely never went. Without `deposit`, a `call.end` is
+    /// only stored. `true` if every `call.end` was stored; one that wasn't
+    /// is tried again at each tick.
+    async fn run_mode<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, actions: Vec<Action>, deposit: bool) -> bool {
+        let mut stored = true;
         let mut queue = Queue::new();
         let mut next_list = 0;
         enqueue(&mut queue, &mut next_list, actions);
@@ -764,34 +1122,24 @@ impl CallDriver {
             match a {
                 Action::Start { call_id, body } => {
                     let exp = self.now().wall + START_GIVE_UP + STATUS_EXP_MARGIN;
-                    let r = s.request_at(store, None, TYPE_START, &body, SEND_WAIT, exp).await;
+                    let _ = s.send_call_request(store, CallRequest::Start, None, &body, exp).await;
                     // Sent, or it may have arrived: its id is kept; surely
-                    // never went: none.
+                    // never went: none. Its answer comes with a collect.
                     let done = match s.last_request_id().map(str::to_owned) {
                         Some(id) => {
-                            self.remember_exp(&id, exp);
+                            self.remember_exp(&id, &call_id, exp);
                             self.engine.started(&call_id, &id, self.now())
                         }
                         None => self.engine.start_failed(&call_id),
                     };
                     enqueue(&mut queue, &mut next_list, done);
-                    if let Ok(answer) = &r {
-                        let out = self.answered(access, s, answer);
-                        enqueue(&mut queue, &mut next_list, out);
-                    }
-                    let out = self.held(access, s, store);
-                    enqueue(&mut queue, &mut next_list, out);
                 }
                 Action::Retransmit { id, body } => {
-                    // Under the first one's id and exp; a failure is no
-                    // matter (the give-up at 30 s stands).
-                    let exp = self.exp_of(&id).unwrap_or_else(|| self.now().wall + START_GIVE_UP + STATUS_EXP_MARGIN);
-                    if let Ok(answer) = s.request_at(store, Some(&id), TYPE_START, &body, SEND_WAIT, exp).await {
-                        let out = self.answered(access, s, &answer);
-                        enqueue(&mut queue, &mut next_list, out);
+                    // Under the first one's id and exp, or not at all; a
+                    // failure is no matter (the give-up at 30 s stands).
+                    if let Some(exp) = self.exp_of(&id) {
+                        let _ = s.send_call_request(store, CallRequest::Start, Some(&id), &body, exp).await;
                     }
-                    let out = self.held(access, s, store);
-                    enqueue(&mut queue, &mut next_list, out);
                 }
                 Action::Send { kind: TYPE_ANSWER, body } => match s.send_call_once(store, CallSend::Answer, &body, None).await {
                     // Sent, or it may have arrived: never sent again (a
@@ -810,8 +1158,18 @@ impl CallDriver {
                 },
                 Action::Send { kind, body } => {
                     // Durable (`call.end`): stored in the outbox, which
-                    // keeps trying.
-                    let _ = s.send(store, kind, &body, false).await;
+                    // keeps trying; one that can't be stored is kept and
+                    // tried again at each tick.
+                    let r = if !deposit && kind == TYPE_END { s.store_call_end(store, &body).map(drop) } else { s.send(store, kind, &body, false).await.map(drop) };
+                    match r {
+                        Ok(()) | Err(SessionError::Refused) => {}
+                        Err(_) => {
+                            stored = false;
+                            if kind == TYPE_END && self.ends.len() < ENDS_KEEP {
+                                self.ends.push_back(body);
+                            }
+                        }
+                    }
                 }
                 Action::SendOnce { kind: TYPE_KEEPALIVE, body, exp } => {
                     // A keep-alive whose send fails is not sent again and
@@ -823,10 +1181,10 @@ impl CallDriver {
                 Action::Update { call_id, body } => {
                     let Some((seq, role)) = update_seq_role(&body) else { continue };
                     let exp = self.now().wall + update_ttl(role);
-                    let r = s.request_at(store, None, TYPE_UPDATE, &body, SEND_WAIT, exp).await;
+                    let _ = s.send_call_request(store, CallRequest::Update, None, &body, exp).await;
                     match s.last_request_id().map(str::to_owned) {
                         Some(id) => {
-                            self.remember_exp(&id, exp);
+                            self.remember_exp(&id, &call_id, exp);
                             self.engine.update_sent(&call_id, seq, role, &id, self.now());
                         }
                         None => {
@@ -834,38 +1192,19 @@ impl CallDriver {
                             enqueue(&mut queue, &mut next_list, out);
                         }
                     }
-                    if let Ok(answer) = &r {
-                        let out = self.answered(access, s, answer);
-                        enqueue(&mut queue, &mut next_list, out);
-                    }
-                    let out = self.held(access, s, store);
-                    enqueue(&mut queue, &mut next_list, out);
                 }
                 Action::RetransmitUpdate { id, body } => {
-                    let exp = self.exp_of(&id).unwrap_or_else(|| {
-                        let role = update_seq_role(&body).map_or(UpdateRole::Answer, |(_, r)| r);
-                        self.now().wall + update_ttl(role)
-                    });
-                    let r = s.request_at(store, Some(&id), TYPE_UPDATE, &body, SEND_WAIT, exp).await;
+                    // Under the first one's id and exp, or not at all.
+                    let (Some(exp), Some(call_id)) = (self.exp_of(&id), body_call_id(&body)) else { continue };
+                    let _ = s.send_call_request(store, CallRequest::Update, Some(&id), &body, exp).await;
                     if s.last_request_id().is_none() {
                         // It surely never went: again at the next tick.
-                        self.resends.push((id, body, exp));
-                    } else if let Ok(answer) = &r {
-                        let out = self.answered(access, s, answer);
-                        enqueue(&mut queue, &mut next_list, out);
+                        self.resends.push((id, call_id, body, exp));
                     }
-                    let out = self.held(access, s, store);
-                    enqueue(&mut queue, &mut next_list, out);
                 }
                 Action::Ended { call_id, cause: Cause::Refused(code) } if code == "bad_request" && self.placing.as_ref().is_some_and(|p| p.call_id == call_id) => {
-                    let (out, again) = self.place_again(access, s, store, &call_id).await;
-                    match again {
-                        Some(new_call_id) => self.event(CallEvent::PlacedAgain { call_id, new_call_id }),
-                        None => {
-                            self.placing = None;
-                            self.event(CallEvent::Ended { call_id, cause: Cause::Refused(code) });
-                        }
-                    }
+                    self.forget_call(&call_id);
+                    let out = self.refused(access, s, store, call_id).await;
                     enqueue(&mut queue, &mut next_list, out);
                 }
                 Action::Ended { call_id, cause } => {
@@ -873,9 +1212,10 @@ impl CallDriver {
                     if self.placing.as_ref().is_some_and(|p| p.call_id == call_id) {
                         self.placing = None;
                     }
+                    self.forget_call(&call_id);
+                    self.take_reads(|r| r.call.as_deref() == Some(call_id.as_str()));
                     // `Cause::Held`: Access learned the hold from the same
-                    // answer (observe, or `answered` for one this driver
-                    // waited for).
+                    // answer (observe).
                     // DC3 (choice 3a): for `Cause::Superseded` (glare) the
                     // cause is kept in the event and nothing is answered;
                     // answering the winning call unasked, with never more
@@ -898,42 +1238,13 @@ impl CallDriver {
                 Action::UpdateEvent { call_id, event } => self.event(CallEvent::UpdateEvent { call_id, event }),
             }
         }
+        stored
     }
 
-    /// The vault refused the call placed as `call_id` with `bad_request`:
-    /// after a rotation of either vault's key, read the connection once
-    /// more and place the call once more (§10.10), once per call (a
-    /// refusal of a retransmission, or of the call placed again, places
-    /// nothing more). Only while the member still wants it, with a live
-    /// session and no other call here, before the read and after it. The
-    /// actions to run, and the new call's id if it was placed again.
-    async fn place_again<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, call_id: &str) -> (Vec<Action>, Option<String>) {
-        let Some(p) = self.placing.as_mut().filter(|p| p.call_id == call_id && !p.again) else { return (Vec::new(), None) };
-        p.again = true;
-        let Some(to) = p.outgoing.take() else { return (Vec::new(), None) };
-        let wanted = |d: &Self| d.session && d.engine.outgoing().is_none() && d.engine.active().is_none() && d.placing.as_ref().is_some_and(|p| p.call_id == call_id && p.wish.stands());
-        if !wanted(self) {
-            return (Vec::new(), None);
-        }
-        let read = to.after_refusal(access, s, store).await;
-        // What came meanwhile first.
-        let mut out = self.held(access, s, store);
-        let Ok(Some(to)) = read else { return (out, None) };
-        if !wanted(self) {
-            return (out, None);
-        }
-        let now = self.now();
-        let Ok(new_call_id) = new_ulid(now.wall) else { return (out, None) };
-        let p = self.placing.as_mut().expect("wanted");
-        match self.engine.place(&p.device, &to, &new_call_id, p.media, &p.sdp, now) {
-            Ok(start) => {
-                p.call_id = new_call_id.clone();
-                p.outgoing = Some(to);
-                out.extend(start);
-                (out, Some(new_call_id))
-            }
-            Err(_) => (out, None),
-        }
+    /// A call ended: its requests' `exp`s and resends are let go.
+    fn forget_call(&mut self, call_id: &str) {
+        self.exps.retain(|(_, c, _)| c != call_id);
+        self.resends.retain(|(_, c, _, _)| c != call_id);
     }
 }
 

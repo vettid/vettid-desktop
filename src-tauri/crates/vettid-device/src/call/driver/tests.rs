@@ -4,7 +4,6 @@
 //! keys of the test's own (CALLS-PLAN §14.4 DC1, the engine's "driver's
 //! contract").
 
-use std::collections::VecDeque;
 use std::sync::atomic::AtomicI64;
 use std::sync::Mutex;
 
@@ -16,7 +15,8 @@ use vettid_vms::strict_json::Builder;
 use vettid_vms::suite::sign::sign;
 
 use super::*;
-use crate::call::TYPE_CONNECTION_GET;
+use crate::call::engine::{TYPE_START, TYPE_UPDATE};
+use crate::call::{TYPE_CALL_LIST, TYPE_CONNECTION_GET};
 use crate::access::{VaultState, TYPE_ENDED, TYPE_STATUS};
 use crate::call::engine::{Reason, UpdateFailure, TYPE_END, TYPE_ICE, TYPE_KEEPALIVE, TYPE_RINGING};
 use crate::store::MemStore;
@@ -123,8 +123,12 @@ async fn rig() -> Rig {
     let c = clock.clone();
     let mut d = CallDriver::with_clock(sdp_any, Box::new(move || c.now()));
     d.set_session(&mut a, &mut s, &mut store, true).await;
-    let (level, _) = tokio::join!(d.levels.level(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
-    assert_eq!(level, Ok(CallLevel::Form2));
+    let ask = d.levels.ask(&a);
+    let (got, _) = tokio::join!(
+        s.request_expiring(&mut store, TYPE_CALL_LIST, LEVEL_LIST, REQUEST_TIMEOUT, crate::call::REQUEST_TTL),
+        answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#)
+    );
+    assert_eq!(d.levels.answered(ask, &mut a, &got.unwrap()), Ok(CallLevel::Form2));
     Rig { vault, faults, s, store, a, d, clock }
 }
 
@@ -207,6 +211,11 @@ fn start_answer(vault: &Vault, call_id: &str) -> String {
 /// delivers it: vouched by the peer's vault, with this vault's ICE
 /// configuration; it rings for 45 s.
 fn offer(vault: &Vault, call_id: &str) -> Inner {
+    offer_for(vault, call_id, 45)
+}
+
+/// [`offer`], ringing for `secs` seconds.
+fn offer_for(vault: &Vault, call_id: &str, secs: i64) -> Inner {
     let parties = Parties { caller: peer_vault().verifying_key().to_bytes(), callee: vault.ik.verifying_key().to_bytes() };
     let suites = SuiteList::new(&[1]).unwrap();
     let (o, _pending) = vettid_vms::call::place(&peer_device(), call_id, Media::Audio, suites.clone(), parties).unwrap();
@@ -221,7 +230,7 @@ fn offer(vault: &Vault, call_id: &str) -> Inner {
         .string("media", "audio")
         .string("sdp", SDP_PEER)
         .base64("ek", &o.ek[..])
-        .string("exp", &format_ts(Utc::now() + TimeDelta::seconds(45)))
+        .string("exp", &format_ts(Utc::now() + TimeDelta::seconds(secs)))
         .string("ice_config", &config)
         .string("ice_sig", &isig)
         .base64("peer_ik", &peer_vault().verifying_key().to_bytes())
@@ -248,9 +257,8 @@ fn end_of(call_id: &str, reason: &str) -> Inner {
 // The link's side: what a collect returns, to Access, then the driver.
 
 /// Collect until nothing waits, as the link does: each message to
-/// [`Access::observe`] (unless a driver's read observed it), then to the
-/// driver; what its reads collected meanwhile after. The messages that
-/// are not a call's (the views').
+/// [`Access::observe`], then to the driver. The messages that are not the
+/// calls' (the views').
 async fn pump_in(d: &mut CallDriver, a: &mut Access, s: &mut S, store: &mut MemStore) -> Vec<Inner> {
     let mut views = Vec::new();
     loop {
@@ -258,14 +266,9 @@ async fn pump_in(d: &mut CallDriver, a: &mut Access, s: &mut S, store: &mut MemS
         if msgs.is_empty() {
             return views;
         }
-        let mut work: VecDeque<(Inner, bool)> = msgs.into_iter().map(|m| (m, false)).collect();
-        while let Some((m, seen)) = work.pop_front() {
-            if !seen {
-                let _ = a.observe(s, store, &m);
-            }
-            d.on_message(a, s, store, &m).await;
-            work.extend(d.take_aside().into_iter().map(|x| (x.message, true)));
-            if !m.kind.starts_with("call.") {
+        for m in msgs {
+            let _ = a.observe(s, store, &m);
+            if !d.on_message(a, s, store, &m).await {
                 views.push(m);
             }
         }
@@ -288,46 +291,77 @@ fn ended(events: &[CallEvent]) -> Vec<(&str, &Cause)> {
         .collect()
 }
 
+/// The peer's vault key, as this member's vault has it on record.
+fn peer() -> [u8; 32] {
+    peer_vault().verifying_key().to_bytes()
+}
+
 /// An offer comes and is checked: it rings.
 async fn ringing(r: &mut Rig, call_id: &str) {
     let m = offer(&r.vault, call_id);
     deposit(&mut r.vault, m).await;
-    let peer = peer_vault().verifying_key().to_bytes();
-    let (_, req) = tokio::join!(pump!(r), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
+    pump!(r).await;
+    assert!(r.d.take_events().is_empty(), "nothing rings before the check's answer");
+    let req = answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
     assert_eq!(req.body.as_str(), format!(r#"{{"connection_id":"{CONN}"}}"#));
+    pump!(r).await;
     let ev = r.d.take_events();
     assert!(matches!(&ev[..], [CallEvent::Ring { call_id: c, media: Media::Audio, .. }] if c == call_id), "{ev:?}");
     assert_eq!(r.vault.waiting(), 0, "nothing is sent for an offer");
 }
 
-/// It rings, and the member answers: the connection read again, then the
-/// answer.
+/// It rings, and the member answers: the connection read again; at its
+/// answer, the call is answered.
 async fn answered(r: &mut Rig) {
     ringing(r, CALL_IN).await;
-    let peer = peer_vault().verifying_key().to_bytes();
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.answer(&dev, CALL_IN, SDP_OWN)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    got.unwrap();
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
 }
 
-/// The member places a call: the connection read, then `call.start`.
-/// Returns its id and the `call.start` as the vault got it.
+/// The member places a call: the connection read; at its answer,
+/// `call.start`. Returns its id and the `call.start` as the vault got it.
 async fn placed(r: &mut Rig, wish: &CallWish) -> (String, Inner) {
-    let peer = peer_vault().verifying_key().to_bytes();
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.place(&dev, CONN, Media::Audio, SDP_OWN, wish)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    let call_id = got.unwrap().expect("placed");
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, wish)).await.unwrap();
+    assert_eq!(r.vault.waiting(), 1, "the read only");
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    let [CallEvent::Placing { call_id }] = &ev[..] else { panic!("{ev:?}") };
     let start = receive(&mut r.vault).await;
     assert_eq!(start.kind, TYPE_START);
-    assert_eq!(field(&start.body, "call_id"), call_id);
-    (call_id, start)
+    assert_eq!(&field(&start.body, "call_id"), call_id);
+    (call_id.clone(), start)
+}
+
+/// A store that refuses every save while `fail` is set.
+struct Failing<'a> {
+    inner: &'a mut MemStore,
+    fail: bool,
+}
+
+impl Persist for Failing<'_> {
+    fn save(&mut self, data: &[u8]) -> Result<(), crate::store::StoreError> {
+        if self.fail {
+            return Err(crate::store::StoreError::Io);
+        }
+        self.inner.save(data)
+    }
+
+    fn load(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, crate::store::StoreError> {
+        self.inner.load()
+    }
+
+    fn clear(&mut self) -> Result<(), crate::store::StoreError> {
+        self.inner.clear()
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Ringing.
 
-/// An offer is checked (one `connection.get`), rings, nothing is sent for
-/// it, and it stops at its end.
+/// An offer is checked (one `connection.get`, sent and not waited for),
+/// rings at its answer, nothing is sent for it, and it stops at its end.
 #[tokio::test]
 async fn an_offer_rings_and_stops_at_its_end() {
     let mut r = rig().await;
@@ -341,24 +375,38 @@ async fn an_offer_rings_and_stops_at_its_end() {
     assert!(!r.d.holds_call());
 }
 
+/// The driver waits for no answer: an offer's on_message returns with
+/// the read sent, though the vault never answers.
+#[tokio::test]
+async fn an_offers_read_is_sent_and_not_waited_for() {
+    let mut r = rig().await;
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    let msgs = r.s.poll(&mut r.store).await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(2), on!(r.on_message(&msgs[0]))).await.expect("no wait");
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_CONNECTION_GET]);
+    assert!(r.d.needs_tick(), "a read for a call waits: a tick every second");
+}
+
 /// A `call.end` that arrives while the offer's check waits for the vault
-/// is taken before the ring could start: it doesn't ring, and nothing is
-/// sent.
+/// ends it: it doesn't ring, and nothing is sent.
 #[tokio::test]
 async fn a_call_end_during_the_check_is_taken_before_the_ring() {
     let mut r = rig().await;
     let m = offer(&r.vault, CALL_IN);
     deposit(&mut r.vault, m).await;
-    let peer = peer_vault().verifying_key().to_bytes();
-    let vault = &mut r.vault;
-    let script = async move {
-        let req = receive(vault).await;
-        assert_eq!(req.kind, TYPE_CONNECTION_GET);
-        // The caller hangs up meanwhile; its end comes first.
-        deposit(vault, end_of(CALL_IN, "hangup")).await;
-        deposit(vault, response(&req, Status::Ok, &connection(&peer))).await;
-    };
-    tokio::join!(pump_in(&mut r.d, &mut r.a, &mut r.s, &mut r.store), script);
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    assert_eq!(req.kind, TYPE_CONNECTION_GET);
+    // The caller hangs up meanwhile; its end comes first, and the check is
+    // given up.
+    deposit(&mut r.vault, end_of(CALL_IN, "hangup")).await;
+    pump!(r).await;
+    assert!(r.d.reads.is_empty(), "the check is given up at the end");
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    let views = pump!(r).await;
+    assert!(views.is_empty(), "the late answer is the calls', not the views'");
     let ev = r.d.take_events();
     assert!(ev.is_empty(), "no ring: {ev:?}");
     assert!(r.d.engine().ringing().next().is_none());
@@ -371,18 +419,34 @@ async fn a_session_that_ends_during_the_check_rings_nothing() {
     let mut r = rig().await;
     let m = offer(&r.vault, CALL_IN);
     deposit(&mut r.vault, m).await;
-    let peer = peer_vault().verifying_key().to_bytes();
-    let vault = &mut r.vault;
-    let script = async move {
-        let req = receive(vault).await;
-        deposit(vault, event(TYPE_ENDED, r#"{"reason":"ended"}"#)).await;
-        deposit(vault, response(&req, Status::Ok, &connection(&peer))).await;
-    };
-    tokio::join!(pump_in(&mut r.d, &mut r.a, &mut r.s, &mut r.store), script);
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    deposit(&mut r.vault, event(TYPE_ENDED, r#"{"reason":"ended"}"#)).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    let views = pump!(r).await;
     assert!(!r.a.active_at(Utc::now()));
     let ev = r.d.take_events();
     assert!(ev.is_empty(), "no ring: {ev:?}");
-    // The session's end went to the views' side too (it is not a call's).
+    // The session's end goes to the views' side too (it is not the calls').
+    assert_eq!(kinds(&views), [TYPE_ENDED]);
+}
+
+/// The link's session ends while an offer's check waits: the read is
+/// given up, and its late answer rings nothing.
+#[tokio::test]
+async fn a_read_is_given_up_when_the_session_ends() {
+    let mut r = rig().await;
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    on!(r.set_session(false)).await;
+    assert!(!r.d.needs_tick(), "nothing waits");
+    on!(r.set_session(true)).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    let views = pump!(r).await;
+    assert!(r.d.take_events().is_empty(), "no ring");
+    assert!(views.is_empty(), "an answer to a read given up is dropped, never the views'");
 }
 
 /// Without a session nothing is read for an offer, and nothing rings.
@@ -412,6 +476,85 @@ async fn an_offer_the_sdp_check_refuses_is_read_nothing_for() {
     assert_eq!(r.vault.waiting(), 0, "no level read, no connection.get");
 }
 
+/// Before any read: an offer past its ring time, one for a call ended here
+/// already, and the same offer twice are read nothing for (one read);
+/// offers being checked count among the calls that ring.
+#[tokio::test]
+async fn an_offer_is_checked_before_anything_is_read() {
+    let mut r = rig().await;
+    // Past its ring time by this device's clock.
+    r.clock.at(46);
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    assert_eq!(r.vault.waiting(), 0, "past its time: nothing read");
+    r.clock.at(0);
+    // Twice (two events): one read.
+    for _ in 0..2 {
+        let m = offer(&r.vault, CALL_IN);
+        deposit(&mut r.vault, m).await;
+    }
+    pump!(r).await;
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_CONNECTION_GET], "one read for the call");
+    // With MAX_RINGING offers being checked, another is read nothing for.
+    let ids = ["01JB2Z6V9K3M4N5P6Q7R8S9T53", "01JB2Z6V9K3M4N5P6Q7R8S9T54", "01JB2Z6V9K3M4N5P6Q7R8S9T55", "01JB2Z6V9K3M4N5P6Q7R8S9T56"];
+    for id in ids {
+        let m = offer(&r.vault, id);
+        deposit(&mut r.vault, m).await;
+    }
+    pump!(r).await;
+    assert_eq!(sent(&mut r.vault).await.len(), MAX_RINGING - 1, "the fifth isn't read for");
+    // A declined call's offer, again: nothing read.
+    let mut r = rig().await;
+    ringing(&mut r, CALL_IN).await;
+    on!(r.decline(CALL_IN)).await;
+    sent(&mut r.vault).await;
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    assert_eq!(r.vault.waiting(), 0, "ended here: nothing read");
+}
+
+/// A check with no answer is given up after REQUEST_TIMEOUT, or at the
+/// offer's ring end if sooner; its late answer rings nothing.
+#[tokio::test]
+async fn an_unanswered_check_is_given_up() {
+    let mut r = rig().await;
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    r.clock.at(29);
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.needs_tick(), "still waits at 29 s");
+    r.clock.at(30);
+    on!(r.tick(r.clock.now())).await;
+    assert!(!r.d.needs_tick(), "given up at 30 s");
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    pump!(r).await;
+    assert!(r.d.take_events().is_empty(), "too late: no ring");
+}
+
+/// An offer's check is given up at the offer's ring end, before its own
+/// time is over.
+#[tokio::test]
+async fn a_check_is_given_up_at_the_offers_ring_end() {
+    let mut r = rig().await;
+    let m = offer_for(&r.vault, CALL_IN, 10);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    r.clock.at(9);
+    on!(r.tick(r.clock.now())).await;
+    assert_eq!(r.d.reads.len(), 1, "it may still ring");
+    r.clock.at(11);
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.reads.is_empty(), "its ring is over");
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    pump!(r).await;
+    assert!(r.d.take_events().is_empty());
+}
+
 /// A ring stops when the session ends, with nothing sent.
 #[tokio::test]
 async fn a_ring_stops_when_the_session_ends() {
@@ -423,12 +566,40 @@ async fn a_ring_stops_when_the_session_ends() {
     assert_eq!(r.vault.waiting(), 0, "nothing sent");
 }
 
+/// At most MAX_READS reads wait; past that one is refused, and none
+/// waiting is pushed out.
+#[tokio::test]
+async fn reads_past_the_cap_are_refused() {
+    let mut r = rig().await;
+    // Four offers being checked, a call placed: five reads.
+    let ids = ["01JB2Z6V9K3M4N5P6Q7R8S9T53", "01JB2Z6V9K3M4N5P6Q7R8S9T54", "01JB2Z6V9K3M4N5P6Q7R8S9T55", "01JB2Z6V9K3M4N5P6Q7R8S9T56"];
+    for id in ids {
+        let m = offer(&r.vault, id);
+        deposit(&mut r.vault, m).await;
+    }
+    pump!(r).await;
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &CallWish::new())).await.unwrap();
+    assert_eq!(r.d.reads.len(), 5);
+    // Up to the cap with sweeps' and confirmations' kind of reads is not
+    // reachable from outside; fill it directly and ask once more.
+    while r.d.reads.len() < MAX_READS {
+        let n = r.d.reads.len();
+        r.d.reads.push(Read { id: format!("x{n}"), until: later(r.clock.now(), TimeDelta::seconds(30)), slot: Slot::Sweep, call: Some(format!("{n}")), what: For::Sweep { own: "dev-1".into() } });
+    }
+    sent(&mut r.vault).await;
+    on!(r.sweep()).await;
+    assert_eq!(r.vault.waiting(), 0, "refused: nothing sent");
+    assert_eq!(r.d.reads.len(), MAX_READS, "nothing pushed out");
+    assert!(matches!(r.d.sweep, Sweep::Due { not_before: Some(_) }), "given up: tried again later");
+}
+
 // ---------------------------------------------------------------------------
 // Answering.
 
-/// Answered: the connection read again, `call.answer` sent from memory,
-/// the call set up with the caller's candidates kept while it rang, and
-/// the first keep-alive at once.
+/// Answered: the connection read again (answer returns with the read
+/// sent), then, at its answer, `call.answer` sent from memory, the call
+/// set up with the caller's candidates kept while it rang, and the first
+/// keep-alive at once.
 #[tokio::test]
 async fn an_answer_sends_call_answer_and_connects() {
     let mut r = rig().await;
@@ -436,10 +607,12 @@ async fn an_answer_sends_call_answer_and_connects() {
     deposit(&mut r.vault, ephemeral(TYPE_ICE, &Builder::new().string("call_id", CALL_IN).string("candidate", "c1").finish())).await;
     pump!(r).await;
     assert!(r.d.take_events().is_empty(), "candidates are kept while it rings");
-    let peer = peer_vault().verifying_key().to_bytes();
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.answer(&dev, CALL_IN, SDP_OWN)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    got.unwrap();
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    assert!(r.d.take_events().is_empty(), "nothing connected before the read's answer");
+    assert_eq!(on!(r.answer(&own_device(), CALL_IN, "v=0 other")).await, Err(NotAnswered::NotWaiting), "a second answer doesn't replace the one being checked");
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    assert_eq!(r.vault.waiting(), 0, "nothing more was sent");
+    pump!(r).await;
     let ev = r.d.take_events();
     assert!(
         matches!(&ev[..], [CallEvent::StopRinging { .. }, CallEvent::Connected { established: Established::Callee { .. }, .. }, CallEvent::Candidates { .. }]),
@@ -461,14 +634,49 @@ async fn an_answer_sends_call_answer_and_connects() {
 async fn an_answer_whose_read_refuses_ends_not_encrypted() {
     let mut r = rig().await;
     ringing(&mut r, CALL_IN).await;
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.answer(&dev, CALL_IN, SDP_OWN)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&key(9))));
-    got.unwrap();
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&key(9))).await;
+    pump!(r).await;
     let ev = r.d.take_events();
     assert!(matches!(&ev[..], [CallEvent::StopRinging { .. }, CallEvent::Ended { cause: Cause::NotEncrypted, .. }]), "{ev:?}");
     let out = sent(&mut r.vault).await;
     assert_eq!(kinds(&out), [TYPE_END]);
     assert_eq!(field(&out[0].body, "reason"), "not_encrypted");
+}
+
+/// The read before answering surely never went: given up at once, and the
+/// call rings on (the reading may pass), so the member can answer again.
+#[tokio::test]
+async fn an_answer_whose_read_never_went_rings_on() {
+    let mut r = rig().await;
+    ringing(&mut r, CALL_IN).await;
+    let n = r.faults.lock().unwrap().deposits_seen;
+    r.faults.lock().unwrap().deposit = Some(n);
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    assert!(r.d.take_events().is_empty(), "it rings on");
+    assert!(r.d.reads.is_empty(), "given up at once");
+    // It rings on: answered again, it goes.
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_ANSWER, TYPE_KEEPALIVE]);
+}
+
+/// The caller hangs up while the read before answering waits: nothing is
+/// answered, and nothing is sent.
+#[tokio::test]
+async fn a_call_end_during_the_confirmation_answers_nothing() {
+    let mut r = rig().await;
+    ringing(&mut r, CALL_IN).await;
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    let req = receive(&mut r.vault).await;
+    deposit(&mut r.vault, end_of(CALL_IN, "hangup")).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    assert!(ev.iter().all(|e| !matches!(e, CallEvent::Connected { .. })), "{ev:?}");
+    assert_eq!(ended(&ev).len(), 1, "{ev:?}");
+    assert_eq!(r.vault.waiting(), 0, "no call.answer");
 }
 
 /// A `call.answer` that surely never went: nothing later in its list (no
@@ -480,10 +688,9 @@ async fn an_answer_that_surely_never_went_ends_the_call_failed() {
     // The read's deposit, then the answer's: refused for good.
     let n = r.faults.lock().unwrap().deposits_seen;
     r.faults.lock().unwrap().deposit = Some(n + 1);
-    let peer = peer_vault().verifying_key().to_bytes();
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.answer(&dev, CALL_IN, SDP_OWN)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    got.unwrap();
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
     let ev = r.d.take_events();
     assert!(matches!(&ev[..], [CallEvent::StopRinging { .. }, CallEvent::Ended { cause: Cause::Local(Reason::Failed), .. }]), "{ev:?}");
     let out = sent(&mut r.vault).await;
@@ -500,10 +707,9 @@ async fn an_answer_that_may_have_arrived_counts_as_sent() {
     ringing(&mut r, CALL_IN).await;
     let n = r.faults.lock().unwrap().deposits_seen;
     r.faults.lock().unwrap().lost_at = Some(n + 1);
-    let peer = peer_vault().verifying_key().to_bytes();
-    let dev = own_device();
-    let (got, _) = tokio::join!(on!(r.answer(&dev, CALL_IN, SDP_OWN)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    got.unwrap();
+    on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
     let ev = r.d.take_events();
     assert!(matches!(&ev[..], [CallEvent::StopRinging { .. }, CallEvent::Connected { .. }]), "{ev:?}");
     assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_ANSWER, TYPE_KEEPALIVE], "once");
@@ -593,13 +799,10 @@ fn peer_update_offer(vault: &Vault, call_id: &str, seq: u64, window: i64) -> Inn
     event(TYPE_UPDATE, &body)
 }
 
-/// An answer to the peer's update with no `{}` by the offer's `exp` is
-/// rolled back and sent once more under its id; a resend that can't go
-/// out then goes at the next tick, with its first `exp`.
-#[tokio::test]
-async fn a_resend_that_cant_go_out_goes_at_the_next_tick() {
-    let mut r = rig().await;
-    answered(&mut r).await;
+/// The call answered, a peer update offer answered, no `{}` by its `exp`:
+/// rolled back, and its resend fails. Returns the first answer.
+async fn a_resend_that_failed(r: &mut Rig) -> Inner {
+    answered(r).await;
     sent(&mut r.vault).await;
     r.d.take_events();
     let m = peer_update_offer(&r.vault, CALL_IN, 1, 20);
@@ -610,7 +813,6 @@ async fn a_resend_that_cant_go_out_goes_at_the_next_tick() {
     on!(r.update_answer(&own_device(), CALL_IN, 1, Media::Audio, "v=0 own-answer")).await.unwrap();
     let first = receive(&mut r.vault).await;
     assert_eq!((first.kind.as_str(), field(&first.body, "role").as_str()), (TYPE_UPDATE, "answer"));
-    // No `{}` by the offer's exp: rolled back, and the resend fails.
     let n = r.faults.lock().unwrap().deposits_seen;
     r.faults.lock().unwrap().deposit = Some(n);
     r.clock.at(20);
@@ -619,14 +821,44 @@ async fn a_resend_that_cant_go_out_goes_at_the_next_tick() {
     assert!(matches!(&ev[..], [CallEvent::UpdateEvent { event: UpdateEvent::AnswerRolledBack { seq: 1 }, .. }]), "{ev:?}");
     assert_eq!(r.faults.lock().unwrap().deposits_seen, n + 1, "tried once");
     assert_eq!(r.vault.waiting(), 0);
-    // At the next tick it goes, under its id and with its first exp.
+    first
+}
+
+/// A resend that can't go out goes at the next tick, under its id and with
+/// its first `exp`, once.
+#[tokio::test]
+async fn a_resend_that_cant_go_out_goes_at_the_next_tick() {
+    let mut r = rig().await;
+    let first = a_resend_that_failed(&mut r).await;
     r.clock.at(21);
     on!(r.tick(r.clock.now())).await;
     let again = sent(&mut r.vault).await;
     assert_eq!(kinds(&again), [TYPE_UPDATE]);
     assert_eq!((&again[0].id, &again[0].exp), (&first.id, &first.exp));
-    // Once: nothing more at the tick after.
     r.clock.at(22);
+    on!(r.tick(r.clock.now())).await;
+    assert_eq!(r.vault.waiting(), 0, "once");
+}
+
+/// A resend isn't sent past its first `exp`, nor once its call ended.
+#[tokio::test]
+async fn a_resend_goes_only_while_its_exp_and_its_call_last() {
+    let mut r = rig().await;
+    let first = a_resend_that_failed(&mut r).await;
+    let exp = first.exp.unwrap();
+    r.clock.at((exp - r.clock.now().wall).num_seconds() + 21);
+    assert!(r.clock.now().wall >= exp);
+    r.d.resends.iter().for_each(|(_, _, _, e)| assert!((*e - exp).num_milliseconds().abs() < 1, "the first exp"));
+    // The call's keep-alive timers fire too: only the update matters.
+    on!(r.tick(r.clock.now())).await;
+    assert!(!kinds(&sent(&mut r.vault).await).contains(&TYPE_UPDATE), "past its exp");
+
+    let mut r = rig().await;
+    a_resend_that_failed(&mut r).await;
+    on!(r.hang_up(CALL_IN)).await;
+    sent(&mut r.vault).await;
+    assert!(r.d.resends.is_empty() && r.d.exps.is_empty(), "let go with the call");
+    r.clock.at(21);
     on!(r.tick(r.clock.now())).await;
     assert_eq!(r.vault.waiting(), 0);
 }
@@ -652,6 +884,58 @@ async fn a_call_placed_rings_at_the_peer() {
     let ev = r.d.take_events();
     assert!(matches!(&ev[..], [CallEvent::Placed { withheld: false, .. }, CallEvent::PeerRinging { .. }]), "{ev:?}");
     assert!(r.d.placing.is_none(), "the parties and the SDP are let go at the start answer");
+}
+
+/// The level unknown: the place reads it first, then the connection, each
+/// sent and answered in the round.
+#[tokio::test]
+async fn a_call_placed_reads_the_level_first() {
+    let mut r = rig().await;
+    r.d.levels.forget();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &CallWish::new())).await.unwrap();
+    let req = answer(&mut r.vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#).await;
+    assert_eq!(req.body.as_str(), LEVEL_LIST);
+    pump!(r).await;
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
+    assert!(matches!(&r.d.take_events()[..], [CallEvent::Placing { .. }]));
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_START]);
+}
+
+/// The member withdraws the call while its read waits: nothing is placed.
+#[tokio::test]
+async fn a_call_withdrawn_during_its_read_isnt_placed() {
+    let mut r = rig().await;
+    let wish = CallWish::new();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &wish)).await.unwrap();
+    let req = receive(&mut r.vault).await;
+    wish.withdraw();
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    pump!(r).await;
+    assert!(r.d.take_events().is_empty());
+    assert_eq!(r.vault.waiting(), 0, "no call.start");
+    assert!(r.d.placing.is_none() && !r.d.needs_collect());
+}
+
+/// A held vault answers the read for a call placed: Access learns the
+/// hold (from the answer, at observe and at the check), and the call
+/// isn't placed.
+#[tokio::test]
+async fn a_held_read_is_learned_and_places_nothing() {
+    let mut r = rig().await;
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &CallWish::new())).await.unwrap();
+    let req = receive(&mut r.vault).await;
+    let held = response(&req, error("owner_check_required"), "{}");
+    deposit(&mut r.vault, held.clone()).await;
+    pump!(r).await;
+    assert!(matches!(r.a.vault(), VaultState::Held { .. }));
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::NotPlaced { why: CallError::Held }]), "{ev:?}");
+    assert_eq!(r.vault.waiting(), 0, "no call.start");
+    // The check learns it by itself too (a driver fed without observe).
+    let mut a = Access::new();
+    assert!(Outgoing::placed(&Outgoing::ask(CallLevel::Form2, CONN).unwrap(), &mut a, &r.s, &held).is_err());
+    assert!(matches!(a.vault(), VaultState::Held { .. }));
 }
 
 /// Unanswered: sent again under its id at 10 s and 20 s, then given up at
@@ -687,11 +971,12 @@ async fn a_start_that_never_went_ends_the_call() {
     let n = r.faults.lock().unwrap().deposits_seen;
     // The read's deposit, then the start's.
     r.faults.lock().unwrap().deposit = Some(n + 1);
-    let peer = peer_vault().verifying_key().to_bytes();
-    let (dev, wish) = (own_device(), CallWish::new());
-    let (got, _) = tokio::join!(on!(r.place(&dev, CONN, Media::Audio, SDP_OWN, &wish)), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer)));
-    let call_id = got.unwrap().unwrap();
-    assert_eq!(ended(&r.d.take_events()), [(call_id.as_str(), &Cause::NotPlaced)]);
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &CallWish::new())).await.unwrap();
+    answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&peer())).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    let [CallEvent::Placing { call_id }, CallEvent::Ended { call_id: e, cause: Cause::NotPlaced }] = &ev[..] else { panic!("{ev:?}") };
+    assert_eq!(call_id, e);
     assert_eq!(r.vault.waiting(), 0, "no call.end for a start that never went");
     assert!(!r.d.needs_collect());
 }
@@ -722,8 +1007,11 @@ async fn bad_request_places_the_call_again_once() {
     // Both copies are refused.
     deposit(&mut r.vault, response(&start, error("bad_request"), "{}")).await;
     deposit(&mut r.vault, response(&again, error("bad_request"), "{}")).await;
-    let (_, req) = tokio::join!(pump!(r), answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&key(8))));
+    pump!(r).await;
+    let req = answer(&mut r.vault, TYPE_CONNECTION_GET, Status::Ok, connection(&key(8))).await;
     assert_eq!(field(&req.body, "connection_id"), CONN);
+    assert_eq!(r.vault.waiting(), 0, "one read for both refusals");
+    pump!(r).await;
     let second = receive(&mut r.vault).await;
     assert_eq!(second.kind, TYPE_START);
     let second_id = field(&second.body, "call_id");
@@ -738,23 +1026,20 @@ async fn bad_request_places_the_call_again_once() {
     assert_eq!(r.vault.waiting(), 0, "not a third time, and nothing read for it");
 }
 
-/// The member hangs up while the connection is read again: the call is not
-/// placed again.
+/// The member withdraws the call while the connection is read again: the
+/// call is not placed again.
 #[tokio::test]
 async fn bad_request_places_again_only_while_wanted() {
     let mut r = rig().await;
     let wish = CallWish::new();
     let (first, start) = placed(&mut r, &wish).await;
     deposit(&mut r.vault, response(&start, error("bad_request"), "{}")).await;
-    let w = wish.clone();
-    let vault = &mut r.vault;
-    let script = async move {
-        let req = receive(vault).await;
-        assert_eq!(req.kind, TYPE_CONNECTION_GET);
-        w.withdraw();
-        deposit(vault, response(&req, Status::Ok, &connection(&key(8)))).await;
-    };
-    tokio::join!(pump_in(&mut r.d, &mut r.a, &mut r.s, &mut r.store), script);
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    assert_eq!(req.kind, TYPE_CONNECTION_GET);
+    wish.withdraw();
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&key(8)))).await;
+    pump!(r).await;
     assert_eq!(ended(&r.d.take_events()), [(first.as_str(), &Cause::Refused("bad_request"))]);
     assert_eq!(r.vault.waiting(), 0, "no second call.start");
 }
@@ -799,9 +1084,10 @@ async fn glare_keeps_the_cause_and_answers_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Access ended on purpose.
+// Access ended on purpose, and ends that can't be stored.
 
-/// The call is ended first, `unavailable`, and nothing rings any more.
+/// The call is ended first, `unavailable`, stored and not deposited (the
+/// end of access deposits it, ahead of its own); nothing rings any more.
 #[tokio::test]
 async fn end_access_ends_the_call_first() {
     let mut r = rig().await;
@@ -809,24 +1095,47 @@ async fn end_access_ends_the_call_first() {
     sent(&mut r.vault).await;
     r.d.take_events();
     on!(r.end_access()).await;
+    assert_eq!(r.vault.waiting(), 0, "not deposited by end_access");
+    assert_eq!(r.s.outbox_len(), 1, "stored");
+    assert_eq!(ended(&r.d.take_events()), [(CALL_IN, &Cause::AccessEnded)]);
+    assert!(!r.d.needs_collect() && !r.d.holds_call());
+    // The next exchange deposits it.
+    pump!(r).await;
     let out = sent(&mut r.vault).await;
     assert_eq!(kinds(&out), [TYPE_END]);
     assert_eq!(field(&out[0].body, "reason"), "unavailable");
-    assert_eq!(ended(&r.d.take_events()), [(CALL_IN, &Cause::AccessEnded)]);
-    assert!(!r.d.needs_collect() && !r.d.holds_call());
 }
 
-/// With the relay out of reach the end is stored, and end_access returns
-/// without waiting: access ends all the same.
+/// With a relay that takes forever, end_access returns at once: the end
+/// is only stored, and access ends all the same.
 #[tokio::test]
 async fn end_access_doesnt_wait_for_the_network() {
     let mut r = rig().await;
     let (call_id, _) = placed(&mut r, &CallWish::new()).await;
-    r.faults.lock().unwrap().temporary = 100;
-    tokio::time::timeout(std::time::Duration::from_secs(5), on!(r.end_access())).await.expect("no wait");
+    let n = r.faults.lock().unwrap().deposits_seen;
+    r.faults.lock().unwrap().hang_at = Some(n);
+    tokio::time::timeout(std::time::Duration::from_secs(2), on!(r.end_access())).await.expect("no wait");
     assert_eq!(ended(&r.d.take_events()), [(call_id.as_str(), &Cause::AccessEnded)]);
     assert_eq!(r.s.outbox_len(), 1, "the call.end waits in the outbox");
     assert!(!r.d.needs_collect());
+}
+
+/// A `call.end` that can't be stored is kept, and stored at a later tick.
+#[tokio::test]
+async fn an_end_that_cant_be_stored_is_tried_again_at_the_tick() {
+    let mut r = rig().await;
+    let (call_id, _) = placed(&mut r, &CallWish::new()).await;
+    {
+        let mut failing = Failing { inner: &mut r.store, fail: true };
+        r.d.hang_up(&mut r.a, &mut r.s, &mut failing, &call_id).await;
+        assert_eq!(r.d.ends.len(), 1, "kept");
+    }
+    assert_eq!(r.vault.waiting(), 0);
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.ends.is_empty());
+    let out = sent(&mut r.vault).await;
+    assert_eq!(kinds(&out), [TYPE_END]);
+    assert_eq!(field(&out[0].body, "call_id"), call_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,15 +1160,21 @@ const STALE_A: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T71";
 const STALE_B: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T72";
 const OTHERS: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T73";
 
-/// Once: the calls the vault still holds with this device as their device
-/// are ended (`failed` if active, `timeout` if outgoing past `exp`);
-/// another device's are left alone. A second sweep reads nothing.
+/// Once: the sweep's `call.list` is sent from memory and not waited for;
+/// at its answer the calls the vault still holds with this device as their
+/// device are ended (`failed` if active, `timeout` if outgoing past
+/// `exp`); another device's are left alone. A second sweep reads nothing.
 #[tokio::test]
 async fn the_sweep_runs_once() {
     let mut r = rig().await;
+    on!(r.sweep()).await;
+    assert!(!r.d.swept() && !r.d.needs_tick(), "asked; the sweep alone needs no tick");
+    assert_eq!(r.s.outbox_len(), 0, "from memory only");
     let body = list(&[(STALE_A, "in", "active", "dev-1"), (STALE_B, "out", "ringing", "dev-1"), (OTHERS, "in", "active", "dev-app")]);
-    let (_, req) = tokio::join!(on!(r.sweep()), answer(&mut r.vault, TYPE_CALL_LIST, Status::Ok, body));
+    let req = answer(&mut r.vault, TYPE_CALL_LIST, Status::Ok, body).await;
     assert_eq!(req.body.as_str(), SWEEP_LIST);
+    let views = pump!(r).await;
+    assert!(views.is_empty(), "the list is the calls'");
     let out = sent(&mut r.vault).await;
     let ends: Vec<(String, String)> = out.iter().map(|m| (field(&m.body, "call_id"), field(&m.body, "reason"))).collect();
     assert_eq!(ends, [(STALE_A.to_string(), "failed".to_string()), (STALE_B.to_string(), "timeout".to_string())]);
@@ -869,9 +1184,70 @@ async fn the_sweep_runs_once() {
     assert_eq!(r.vault.waiting(), 0, "once");
 }
 
+/// A message that comes while the sweep's answer waits is the views',
+/// once, in its place.
+#[tokio::test]
+async fn a_message_during_the_sweep_reaches_the_views_once() {
+    let mut r = rig().await;
+    on!(r.sweep()).await;
+    let req = receive(&mut r.vault).await;
+    deposit(&mut r.vault, event("message.new", r#"{"id":"m-1"}"#)).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &list(&[]))).await;
+    let views = pump!(r).await;
+    assert_eq!(kinds(&views), ["message.new"]);
+    assert!(r.d.swept());
+}
+
+/// The sweep isn't done until its `call.end`s are stored: one that can't
+/// be is kept, and the sweep is done once it is stored at a tick.
+#[tokio::test]
+async fn the_sweep_is_done_once_its_ends_are_stored() {
+    let mut r = rig().await;
+    on!(r.sweep()).await;
+    let req = receive(&mut r.vault).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &list(&[(STALE_A, "in", "active", "dev-1")]))).await;
+    let msgs = r.s.poll(&mut r.store).await.unwrap();
+    {
+        let mut failing = Failing { inner: &mut r.store, fail: true };
+        for m in &msgs {
+            let _ = r.a.observe(&mut r.s, &mut failing, m);
+            r.d.on_message(&mut r.a, &mut r.s, &mut failing, m).await;
+        }
+    }
+    assert!(!r.d.swept(), "its end isn't stored");
+    assert_eq!(r.d.sweep, Sweep::Ending);
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.swept());
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_END]);
+}
+
+/// The sweep asks nothing without a session, live as the access session
+/// says too; one whose session ends before the answer is given up.
+#[tokio::test]
+async fn the_sweep_needs_a_session() {
+    let mut r = rig().await;
+    on!(r.set_session(false)).await;
+    on!(r.sweep()).await;
+    assert_eq!(r.vault.waiting(), 0);
+    on!(r.set_session(true)).await;
+    on!(r.sweep()).await;
+    let req = receive(&mut r.vault).await;
+    deposit(&mut r.vault, event(TYPE_ENDED, r#"{"reason":"ended"}"#)).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &list(&[(STALE_A, "in", "active", "dev-1")]))).await;
+    pump!(r).await;
+    assert!(!r.d.swept(), "given up: the session ended");
+    assert!(ended(&r.d.take_events()).is_empty());
+    assert_eq!(r.vault.waiting(), 0, "nothing ended");
+    // The access session over: not asked, whatever the link last said.
+    on!(r.set_session(true)).await;
+    r.clock.at(SWEEP_RETRY.num_seconds());
+    on!(r.sweep()).await;
+    assert_eq!(r.vault.waiting(), 0);
+}
+
 /// With a call here the sweep reads nothing and waits; once no call is
-/// here it runs, with a fresh `call.list`. A `call.list` refused for now
-/// is tried again after a while.
+/// here it runs, with a fresh `call.list`. A `call.list` refused for now,
+/// or unanswered, is tried again after a while.
 #[tokio::test]
 async fn the_sweep_runs_again_once_no_call_is_here() {
     let mut r = rig().await;
@@ -884,12 +1260,24 @@ async fn the_sweep_runs_again_once_no_call_is_here() {
     r.d.take_events();
 
     // Refused for now: again after SWEEP_RETRY.
-    let (_, _) = tokio::join!(on!(r.sweep()), answer(&mut r.vault, TYPE_CALL_LIST, error("internal"), "{}"));
+    on!(r.sweep()).await;
+    answer(&mut r.vault, TYPE_CALL_LIST, error("internal"), "{}").await;
+    pump!(r).await;
     assert!(!r.d.swept());
     on!(r.sweep()).await;
     assert_eq!(r.vault.waiting(), 0, "not at once");
+    // Unanswered: given up at its time, and again after SWEEP_RETRY.
     r.clock.at(SWEEP_RETRY.num_seconds());
-    let (_, _) = tokio::join!(on!(r.sweep()), answer(&mut r.vault, TYPE_CALL_LIST, Status::Ok, list(&[(STALE_A, "in", "active", "dev-1")])));
+    on!(r.sweep()).await;
+    receive(&mut r.vault).await;
+    r.clock.at(SWEEP_RETRY.num_seconds() + 30);
+    on!(r.tick(r.clock.now())).await;
+    on!(r.sweep()).await;
+    assert_eq!(r.vault.waiting(), 0, "not at once");
+    r.clock.at(2 * SWEEP_RETRY.num_seconds() + 30);
+    on!(r.sweep()).await;
+    answer(&mut r.vault, TYPE_CALL_LIST, Status::Ok, list(&[(STALE_A, "in", "active", "dev-1")])).await;
+    pump!(r).await;
     assert!(r.d.swept());
     assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_END]);
     assert_eq!(ended(&r.d.take_events()), [(STALE_A, &Cause::Stale(Reason::Failed))]);

@@ -688,6 +688,16 @@ pub fn offer_fields(m: &Inner) -> Option<OfferFields> {
     })
 }
 
+/// Whether the `call.offer` event `m`, received at `received`, is still
+/// within its ring time at `now`: before its `exp`, and less than `exp`
+/// minus `ts` (at most [`MAX_RING`]) since it was received.
+pub fn offer_in_time(m: &Inner, received: Now, now: Now) -> bool {
+    let Ok(b) = strict_json::parse_object(m.body.as_bytes()) else { return false };
+    let Some(exp) = b.string("exp").ok().and_then(|e| vettid_vms::envelope::parse_ts(&e)) else { return false };
+    let ring = (exp - m.ts).min(MAX_RING);
+    ring > TimeDelta::zero() && now.wall < exp && now.since(received) < ring
+}
+
 /// The `call_id` of an event body, if it has a valid one.
 fn call_id_of(body: &str) -> Option<String> {
     let o = strict_json::parse_object(body.as_bytes()).ok()?;
@@ -1125,6 +1135,29 @@ impl CallEngine {
 
     // -----------------------------------------------------------------------
     // The called device.
+
+    /// Whether the `call.offer` event `m`, received at `received`, could
+    /// still ring at `now`, before the driver reads anything for it: a
+    /// live session, room among the calls that ring with the `waiting`
+    /// offers whose check is under way counted, a valid `call_id` that
+    /// isn't ringing, placed, set up or ended here, and its ring time not
+    /// over. [`CallEngine::on_offer`] checks all of it again.
+    pub fn could_ring(&self, m: &Inner, waiting: usize, received: Now, now: Now) -> bool {
+        if !self.session || m.kind != TYPE_OFFER || m.response.is_some() || self.incoming.len() + waiting >= MAX_RINGING {
+            return false;
+        }
+        let Ok(b) = strict_json::parse_object(m.body.as_bytes()) else { return false };
+        let Ok(call_id) = b.string("call_id") else { return false };
+        if !valid_ulid(&call_id)
+            || self.is_ended(&call_id)
+            || self.incoming.iter().any(|c| c.call_id == call_id)
+            || self.outgoing.as_ref().is_some_and(|o| o.call_id == call_id)
+            || self.is_active(&call_id)
+        {
+            return false;
+        }
+        offer_in_time(m, received, now)
+    }
 
     /// A `call.offer` event `m`, received at `received`, and the offer as
     /// [`super::Incoming::check_offer`] checked it from that event (rule 6
