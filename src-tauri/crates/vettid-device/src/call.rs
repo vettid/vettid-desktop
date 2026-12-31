@@ -444,6 +444,7 @@ pub struct NotConfirmed {
     pub again: Option<Box<Incoming>>,
 }
 
+pub mod driver;
 pub mod engine;
 
 #[cfg(test)]

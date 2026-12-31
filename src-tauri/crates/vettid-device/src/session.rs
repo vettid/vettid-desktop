@@ -384,6 +384,14 @@ impl From<RelayError> for SessionError {
     }
 }
 
+/// What [`Session::send_call_once`] may send: the call engine's two
+/// messages that go once, from memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSend {
+    Answer,
+    Keepalive,
+}
+
 /// A paired desktop's session with its vault. `Debug` prints nothing
 /// secret.
 pub struct Session<T: Transport, C: Clock> {
@@ -1401,6 +1409,18 @@ impl<T: Transport, C: Clock> Session<T, C> {
     pub async fn resend(&mut self, store: &mut impl Persist, id: &str, kind: &str, body: &str, request: bool) -> Result<String, SessionError> {
         let inner = self.inner(Some(id), kind, body.to_string(), None, None)?;
         self.send_inner(store, inner, request).await
+    }
+
+    /// The call engine's sends from memory (its contract: `call.answer`
+    /// and `call.keepalive` go once, never through the stored outbox), by
+    /// [`Session::send_once`]. The type is one of these two by
+    /// construction, so a caller outside this file can send no other.
+    pub async fn send_call_once(&mut self, store: &mut impl Persist, kind: CallSend, body: &str, exp: Option<DateTime<Utc>>) -> Result<String, SessionError> {
+        let kind = match kind {
+            CallSend::Answer => crate::call::engine::TYPE_ANSWER,
+            CallSend::Keepalive => crate::call::engine::TYPE_KEEPALIVE,
+        };
+        self.send_once(store, kind, body, exp).await
     }
 
     /// Deposit an ephemeral message, `vault.lock` or a memory-only event

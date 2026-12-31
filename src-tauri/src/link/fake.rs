@@ -332,6 +332,9 @@ impl FakeVault {
         let session = Session::open(&mut store, move |_| t, SystemClock).expect("open").expect("paired");
         let mut link = Link::new(session, store);
         link.access = Access::with_timeout(FAKE_ANSWER_WAIT);
+        // Its tests are not the sweep's: this vault answers no call.list
+        // unless a test scripts one.
+        link.calls.skip_sweep();
         (fake, link)
     }
 
@@ -344,6 +347,7 @@ impl FakeVault {
         let t = fake.clone();
         let mut link = Link::open_with(store, move |_| t).map_err(|e| e.0).expect("open").expect("paired");
         link.access = Access::with_timeout(FAKE_ANSWER_WAIT);
+        link.calls.skip_sweep();
         (fake, link)
     }
 
