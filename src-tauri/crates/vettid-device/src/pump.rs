@@ -162,8 +162,14 @@ struct St {
     /// With no live session: a waiter's own long-poll to start, and its
     /// wait (cleared when it starts or the waiter leaves).
     demand: Option<(u64, u64)>,
-    /// The newest collect that got through since the last wake.
+    /// The newest collect that got through since the last wake, and
+    /// whether it came back full ([`COLLECT_MAX`]: the relay may hold
+    /// more).
     ok: Option<Stamp>,
+    ok_full: bool,
+    /// When the last collect that failed or went unanswered (dropped)
+    /// ended.
+    failed_at: Option<Instant>,
     /// The last failure, numbered when it ended, and its error.
     fail_n: Option<u64>,
     last_err: Option<RelayError>,
@@ -432,7 +438,8 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                     t.abort();
                 }
                 let (live_until, running, requests, restarts) = (st.live_until, st.running.take(), st.requests, st.restarts);
-                *st = St { live_until, running, requests, restarts, ..St::default() };
+                // The collects cut off went unanswered (§6.3).
+                *st = St { live_until, running, requests, restarts, failed_at: Some(Instant::now()), ..St::default() };
             }
             st.base = Some(base.to_string());
         }
@@ -482,8 +489,11 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         }
         for f in [st.parked.take(), st.probe.take()].into_iter().flatten() {
             f.task.abort();
+            // Cut off: unanswered (§6.3).
+            st.failed_at = Some(now);
         }
         st.ok = None;
+        st.ok_full = false;
         st.level = 0;
         // What the relay asked for holds on, with its error: by the wall
         // clock (time asleep counts), never longer than its timer had left
@@ -577,7 +587,9 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
         };
         if slot.as_ref().map(|f| f.n) != Some(n) {
             // Dropped meanwhile (a wake, a new base, the end): it counts
-            // for nothing, and what it brought comes again after its lease.
+            // for nothing, and what it brought comes again after its lease
+            // (so it counts as unanswered, §6.3).
+            st.failed_at = Some(Instant::now());
             return;
         }
         *slot = None;
@@ -608,6 +620,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                 }
                 if st.ok.is_none_or(|o| n > o.n) && st.restart_n.is_none_or(|r| n > r) {
                     st.ok = Some(stamp);
+                    st.ok_full = msgs.len() >= COLLECT_MAX as usize;
                 }
                 for m in msgs {
                     if st.queued.insert(m.msg_id.clone()) {
@@ -647,6 +660,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                     }
                 }
                 st.fail_n = Some(order::next());
+                st.failed_at = Some(now);
                 st.last_err = Some(e.clone());
                 Err(e)
             }
@@ -776,6 +790,7 @@ impl<T: Transport + Send + Sync + 'static> Pump<T> {
                     if now >= guard_end {
                         // Its probe didn't end in time: the network hangs.
                         st.fail_n = Some(order::next());
+                        st.failed_at = Some(now);
                         st.last_err = Some(RelayError::Transport);
                         return Err(RelayError::Transport);
                     }
@@ -839,6 +854,12 @@ impl<T: Transport + Send + Sync + 'static> Transport for Pumped<T> {
     }
     async fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> Result<(Vec<Message>, Option<Stamp>), RelayError> {
         self.p.collect_since(base, wait_secs, max).await
+    }
+    fn newest_full(&self) -> bool {
+        self.p.lock().ok_full
+    }
+    fn failed_at(&self) -> Option<Instant> {
+        self.p.lock().failed_at
     }
     /// To the worker, and `Ok` at once: the engine acks only after it
     /// stored the batch, under the link's lock, and treats every ack as

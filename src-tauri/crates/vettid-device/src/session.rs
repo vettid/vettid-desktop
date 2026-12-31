@@ -181,7 +181,18 @@ const REFRESH_EVERY: TimeDelta = TimeDelta::hours(1);
 pub const REQUEST_TIMEOUT: TimeDelta = TimeDelta::seconds(30);
 /// The longest long-poll wait per collect.
 const POLL_WAIT_SECS: i64 = 25;
-const POLL_MAX: u32 = 32;
+/// The most messages one collect asks for: the pump's, so that a short
+/// batch means the same for both.
+const POLL_MAX: u32 = crate::pump::COLLECT_MAX;
+/// RELAY-PROTOCOL §6.3 "A short batch": after a collect attempt that
+/// failed or went unanswered (and from the start, which knows nothing of
+/// the run before), a short batch shows the mailbox read to its end only
+/// from a collect that started the visibility timeout (60 s at
+/// vettid-relay; the session doesn't read the mailbox's own), plus the
+/// longest wait ([`POLL_WAIT_SECS`]), plus 5 s, later. An empty answer to a
+/// waiting collect may rest on a look up to 5 minutes earlier
+/// (vettid-relay's default), so that is added too.
+pub const DRAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(300 + 60 + POLL_WAIT_SECS as u64 + 5);
 /// Backoff before the outbox is tried again after a temporary failure.
 const OUTBOX_BACKOFF: TimeDelta = TimeDelta::seconds(5);
 const OUTBOX_MAX_BACKOFF: TimeDelta = TimeDelta::minutes(5);
@@ -420,6 +431,19 @@ pub struct Session<T: Transport, C: Clock> {
     /// 0), so a held outbox goes out as soon as the relay is back, not a
     /// long-poll later (#86, lead review).
     probe_next: bool,
+    /// A collect since this session started got through, left nothing
+    /// waiting at the relay (fewer than [`POLL_MAX`] messages, and so did
+    /// the relay collect behind it: a full batch may still hide a rekey),
+    /// started [`DRAIN_AFTER`] or more after the session opened and after
+    /// the last collect attempt that failed or went unanswered, and was
+    /// stored: only then are the vault's keys judged
+    /// ([`Session::vault_keys_stale`]). Never cleared.
+    collected_all: bool,
+    /// When this session opened (monotonic).
+    opened: tokio::time::Instant,
+    /// When this session's last own collect attempt that failed, or was
+    /// cut off unanswered at a request's deadline, ended.
+    unsure_at: Option<tokio::time::Instant>,
     /// The [`crate::order`] numbers of the last collect that failed, the
     /// last refused clock, and the outbox hold that a collect may lift:
     /// only a collect that started after each counts for it.
@@ -538,6 +562,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
             clock_seen: None,
             collect_backoff: COLLECT_BACKOFF,
             probe_next: false,
+            collected_all: false,
+            opened: tokio::time::Instant::now(),
+            unsure_at: None,
             fail_n: None,
             clock_n: None,
             hold_n: None,
@@ -677,11 +704,17 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// [`VAULT_KEYS_STALE_AFTER`] with none established since: this device
     /// can't confirm the vault's keys, and the app tells the member (pair
     /// again). Judged by the clock now, so a caller asks on a timer, and
-    /// only after a collect got through since it started (a device that
-    /// reaches nothing has no rekeys to judge); an established rekey clears
-    /// it.
+    /// only once this session has read the mailbox to its end
+    /// (`collected_all`: a device that reaches nothing, or hasn't read its
+    /// mailbox to the end, may still have the rekey that fixes it). Not
+    /// while the repair is under way: an answer to a rekey under the
+    /// vault's current identity, less than [`VAULT_KEYS_STALE_AFTER`] old,
+    /// waits for its `hs.fin`. An established rekey clears it.
     pub fn vault_keys_stale(&self) -> bool {
-        self.state.vault.rekey_refused_since.is_some_and(|t| self.clock.now() - t >= VAULT_KEYS_STALE_AFTER)
+        let now = self.clock.now();
+        let current = self.vault_ik();
+        let repairing = self.awaiting.iter().any(|w| !w.responder.is_done() && w.responder.verify_ik().as_bytes() == &current && now - w.responder.since() < VAULT_KEYS_STALE_AFTER);
+        self.collected_all && !repairing && self.state.vault.rekey_refused_since.is_some_and(|t| now - t >= VAULT_KEYS_STALE_AFTER)
     }
 
     /// Why identity links, or a rekey's identity, were refused since the
@@ -1682,7 +1715,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         let wait = if self.probe_next { 0 } else { wait_secs };
         let call = self.transport.collect_since(&self.state.relay_url, wait, POLL_MAX);
         let collected = match deadline {
-            Some(d) => tokio::time::timeout_at(d, call).await.unwrap_or(Ok((Vec::new(), None))),
+            Some(d) => tokio::time::timeout_at(d, call).await.unwrap_or_else(|_| {
+                // Cut off unanswered: what it leased is hidden until its
+                // lease ends (§6.3).
+                self.unsure_at = Some(tokio::time::Instant::now());
+                Ok((Vec::new(), None))
+            }),
             None => call.await,
         };
         if let Err(e) = &collected {
@@ -1693,6 +1731,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             Err(e) => {
                 self.probe_next = true;
                 self.fail_n = Some(crate::order::next());
+                self.unsure_at = Some(tokio::time::Instant::now());
                 // The inbox is local and stored: what wasn't returned yet
                 // is returned now, even with the relay out of reach.
                 let pending = self.unreturned();
@@ -1725,6 +1764,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // Reset only after a good long-poll: a relay that answers the probe
         // but fails again keeps backing off (review L1).
         let fresh = self.evidence(since);
+        // Read to the end (§6.3 "A short batch"): a short batch, from a
+        // relay collect that wasn't full, that got through since the last
+        // failure, and started long enough after the start and after the
+        // last attempt that failed or went unanswered. `fresh` is implied
+        // by that window (a failure sets `fail_n` and `unsure_at` together,
+        // and a stamp's number and time are taken together); kept as said
+        // plainly.
+        let unsure = [Some(self.opened), self.unsure_at, self.transport.failed_at()].into_iter().flatten().max().unwrap_or(self.opened);
+        let all = fresh && msgs.len() < POLL_MAX as usize && !self.transport.newest_full() && since.is_some_and(|s| s.mono >= unsure + DRAIN_AFTER);
         if wait > 0 && fresh {
             self.collect_backoff = COLLECT_BACKOFF;
         }
@@ -1770,6 +1818,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 return Err(e.into());
             }
         }
+        // Handled and stored: what a rekey in it changed is known now.
+        self.collected_all |= all;
         for id in acks {
             // Best effort: what isn't acked comes again, and is a duplicate.
             let _ = self.transport.ack(&self.state.relay_url, &id).await;

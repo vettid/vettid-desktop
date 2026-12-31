@@ -31,6 +31,21 @@ pub trait Transport {
     /// ([`crate::pump::Pumped`]) gives the number of the newest one that
     /// succeeded, which can be before the call.
     fn collect_since(&self, base: &str, wait_secs: u64, max: u32) -> impl Future<Output = Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError>> + Send;
+    /// For a transport that answers from collects made earlier: whether
+    /// the newest one that got through (the one
+    /// [`Transport::collect_since`] names) came back full, so the relay may
+    /// hold more than was handed out. `false` for one that collects at the
+    /// call: its batch says it.
+    fn newest_full(&self) -> bool {
+        false
+    }
+    /// For a transport that collects on its own: when its last collect
+    /// attempt that failed or went unanswered ended (monotonic), as
+    /// RELAY-PROTOCOL §6.3 "A short batch" counts from it. `None` for one
+    /// that collects only at the call: the caller sees those.
+    fn failed_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
     /// Ack a message of this device's mailbox at `base`.
     fn ack(&self, base: &str, msg_id: &str) -> impl Future<Output = Result<(), RelayError>> + Send;
     /// Fetch (and so spend) a claim at `base`.
