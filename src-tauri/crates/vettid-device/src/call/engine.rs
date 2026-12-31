@@ -174,6 +174,23 @@
 //!   answer is rolled back ([`UpdateEvent::AnswerRolledBack`]).
 //!   [`Action::RetransmitUpdate`] goes again under its id. Every response
 //!   is passed on, however late.
+//!   The request's envelope `exp` is how long the engine waits on it, plus
+//!   the session's usual margin: 30 s for an offer
+//!   (`UPDATE_NO_RESPONSE`), and for an answer the longest
+//!   window of a peer offer and its grace, 95 s
+//!   (`MAX_UPDATE_EXP` + [`UPDATE_GRACE`]); past it the
+//!   engine has given the update up. A retransmission keeps the `exp` of
+//!   the first send. One that can't be sent is dropped and not reported:
+//!   its answer is rolled back already, and a late `{}` for it asks for a
+//!   restore.
+//!   An ICE restart's own candidates (`call.ice`) wait until its offer is
+//!   accepted ([`UpdateEvent::OfferAccepted`]), or for an answer the
+//!   vault's `{}` ([`UpdateEvent::AnswerAccepted`]), as both phones do.
+//!   A change the member or the network asked for that ends
+//!   [`UpdateFailure::NotSent`], [`UpdateFailure::NoResponse`] or
+//!   [`UpdateFailure::Unanswered`] is offered again by the driver once the
+//!   network is back (a restore it never offers again itself: the engine
+//!   asks for that).
 //! - **What the media does with an update** ([`UpdateEvent`]). A
 //!   [`UpdateEvent::PeerOffer`] handed on before the call's media is up
 //!   (the engine's call is active once it is set up, before the first
@@ -195,7 +212,11 @@
 //!   [`CallError::Busy`] (a peer's offer came first, or the wait after
 //!   `busy` runs), the driver drops it: the engine asks for it again once
 //!   an offer can go, unless an exchange that succeeds meanwhile has made
-//!   it unneeded.
+//!   it unneeded. The offer made is the restore: if it fails (not sent,
+//!   no response, unanswered, a stale `seq`, `busy`, a peer's offer, any
+//!   refusal but `limit`, `not_found` and `unsupported_type`), the engine
+//!   asks for it again. It asks at most once every 30 s from the last
+//!   restoring offer made (`RESTORE_SPACING`).
 //! - **The session.** The driver tells the engine whether this device's
 //!   access session is live ([`CallEngine::set_session`]; none until it
 //!   does), and ends access on purpose through [`CallEngine::end_access`]:

@@ -33,7 +33,12 @@
 //!   given up, or one it can't use; a late `{}` to an answer rolled back;
 //!   a description the media failed to apply). It is asked for once
 //!   nothing else is in hand, and not while the wait after `busy` runs; an
-//!   exchange that succeeds meanwhile makes it unneeded.
+//!   exchange that succeeds meanwhile makes it unneeded. The offer made
+//!   for it knows it is the restore: unless it succeeds or is refused for
+//!   good (`limit`, `not_found`, `unsupported_type`), the restore is owed
+//!   again. A restore is asked for at most once every 30 s from the last
+//!   restoring offer made, so that answers that never apply can't use up
+//!   the vault's cap of 10 offers in 10 minutes.
 //! - **A refused, dropped or unanswered update changes nothing**; the
 //!   call goes on.
 //!
@@ -85,6 +90,13 @@ pub const SENDS_VIDEO: bool = false;
 /// At most this many own offers rolled back that may yet be answered, and
 /// answers rolled back that may yet be accepted, are kept (the newest).
 const MAX_KEPT: usize = 4;
+/// A restore is asked for no sooner than this after the last restoring
+/// offer was made.
+pub const RESTORE_SPACING: TimeDelta = TimeDelta::seconds(30);
+/// Refusals of an offer that end a restore for good: the call is gone
+/// (`not_found`), the cap is used up (`limit`), or the vault has no
+/// `call.update` (`unsupported_type`). Any other failure owes it again.
+const FINAL_FOR_A_RESTORE: &[&str] = &["limit", "not_found", "unsupported_type"];
 
 /// Why an update of this device's didn't happen. The call goes on as it
 /// was; the member is told only for a change they asked for.
@@ -170,6 +182,9 @@ pub(super) struct OwnOffer {
     /// From the vault's `{exp, now}`: the answer is given up this long
     /// after the response was received (its window plus the grace).
     deadline: Option<(Now, TimeDelta)>,
+    /// Made while a restore was owed: it is the restore, owed again if it
+    /// fails.
+    restoring: bool,
 }
 
 pub(super) struct PeerOffer {
@@ -233,6 +248,8 @@ pub(super) struct Updates {
     /// A peer offer was handled (answered, or over) since this device's
     /// last offer was made: a callee's wait after `busy` is over then.
     peer_handled: bool,
+    /// When the last restoring offer was made ([`RESTORE_SPACING`]).
+    last_restore: Option<Now>,
 }
 
 impl Updates {
@@ -306,6 +323,7 @@ impl Updates {
     /// have been accepted.
     fn roll_back_own(&mut self, call_id: &str, failure: UpdateFailure, out: &mut Vec<Action>) {
         let Some(o) = self.own.take() else { return };
+        self.own_over(o.restoring, &failure);
         if let Some((id, _)) = o.sent {
             // The vault may have counted it: the next seq is above it
             // (within the 16 above the confirmed one).
@@ -313,6 +331,14 @@ impl Updates {
             self.keep_maybe(o.seq, id);
         }
         out.push(ev(call_id, UpdateEvent::Failed { seq: o.seq, failure }));
+    }
+
+    /// An own offer failed: if it was the restore, the restore is owed
+    /// again, unless the vault refused it for good.
+    fn own_over(&mut self, restoring: bool, failure: &UpdateFailure) {
+        if restoring && !matches!(failure, UpdateFailure::Refused(code) if FINAL_FOR_A_RESTORE.contains(code)) {
+            self.owe_restore();
+        }
     }
 
     /// The peer's offer is over (its `exp` passed, or a newer one came).
@@ -343,9 +369,15 @@ impl Updates {
     }
 
     /// The restoring offer, if one is owed and nothing stands in its way:
-    /// no offer of either side in hand, and no wait after `busy`.
+    /// no offer of either side in hand, no wait after `busy`, and none
+    /// made in the last 30 s.
     fn restore_if_due(&mut self, call_id: &str, now: Now) -> Option<Action> {
-        if self.restore != Restore::Due || self.own.is_some() || self.peer.is_some() || self.waiting_after_busy(now) {
+        if self.restore != Restore::Due
+            || self.own.is_some()
+            || self.peer.is_some()
+            || self.waiting_after_busy(now)
+            || self.last_restore.is_some_and(|at| now.since(at) < RESTORE_SPACING)
+        {
             return None;
         }
         self.restore = Restore::Told;
@@ -403,8 +435,13 @@ impl CallEngine {
                 .base64("update_sig", &sig)
                 .finish(),
         );
-        u.own = Some(OwnOffer { seq, media, made: now, sent: None, deadline: None });
-        // This offer carries the current state: it is the restore.
+        // This offer carries the current state: if one is owed, it is the
+        // restore (owed again if it fails).
+        let restoring = u.restore != Restore::No;
+        if restoring {
+            u.last_restore = Some(now);
+        }
+        u.own = Some(OwnOffer { seq, media, made: now, sent: None, deadline: None, restoring });
         u.restore = Restore::No;
         u.peer_handled = false;
         Ok(vec![Action::Update { call_id: call_id.to_owned(), body }])
@@ -531,7 +568,7 @@ impl CallEngine {
                     }
                 },
                 Status::Error { code, .. } => {
-                    u.own = None;
+                    let restoring = u.own.take().is_some_and(|o| o.restoring);
                     let failure = if code == "busy" {
                         u.busy(side, now);
                         UpdateFailure::Busy
@@ -546,6 +583,7 @@ impl CallEngine {
                     } else {
                         UpdateFailure::Refused(update_code(code))
                     };
+                    u.own_over(restoring, &failure);
                     out.push(ev(&call_id, UpdateEvent::Failed { seq, failure }));
                 }
             }
@@ -689,10 +727,9 @@ impl CallEngine {
                 // vault drops a glare it wins): this device's own is not
                 // open there, and is rolled back first (an accepted one's
                 // seq counted at its acceptance).
+                // (A restore asked for and not yet made is asked for again
+                // when the driver's offer for it meets `Busy`.)
                 u.roll_back_own(&call_id, UpdateFailure::LostGlare, &mut out);
-                if u.restore == Restore::Told {
-                    u.restore = Restore::Due;
-                }
                 u.peer = Some(PeerOffer { seq, media, from: received, left, answer: None });
                 // The member's prompt ends 5 s before exp; with less left,
                 // at once.

@@ -1154,3 +1154,155 @@ fn a_restore_met_by_a_late_busy_is_asked_for_after_the_wait() {
     assert!(a.update_tick_for_test(at(t(102))).is_empty());
     assert_eq!(events(&a.update_tick_for_test(at(t(103)))), ["Restore"]);
 }
+
+/// A at `t(50)` has just been asked for a restore: its offer 1 was given
+/// up, and B's answer to it came late.
+fn restore_asked(w: &World) -> CallEngine {
+    let (mut a, mut b) = connected(w);
+    let (offer, id) = a_offers(w, &mut a, Media::Audio, t(10));
+    let _ = a.on_message(&accepted(&id, t(11)), &ik_a(), at(t(11)));
+    let _ = b.on_message(&relay(w, &offer, true, Some((t(41), t(11))), t(12)), &ik_b(), at(t(12)));
+    let answer = update_body(&b.update_answer(&w.b_device, CALL, 1, Media::Audio, "v=0", at(t(13))).unwrap());
+    let _ = a.update_tick_for_test(at(t(46)));
+    assert_eq!(events(&a.on_message(&relay(w, &answer, false, None, t(50)), &ik_a(), at(t(50)))), ["Restore"]);
+    a
+}
+
+/// A restoring offer that fails is owed again, 30 s after it was made;
+/// one refused for good is not.
+#[test]
+fn a_restoring_offer_that_fails_is_owed_again() {
+    let w = World::new();
+    // Never sent.
+    let mut a = restore_asked(&w);
+    let _ = a.update(&w.a_device, CALL, Media::Audio, "v=0 restore", at(t(51))).unwrap();
+    assert_eq!(events(&a.update_failed(CALL, 2, UpdateRole::Offer, at(t(52)))), ["Failed(2, NotSent)"]);
+    assert!(a.update_tick_for_test(at(t(80))).is_empty(), "not within 30 s of the last");
+    assert_eq!(events(&a.update_tick_for_test(at(t(81)))), ["Restore"]);
+    // No response.
+    let mut a = restore_asked(&w);
+    let _ = a_offers(&w, &mut a, Media::Audio, t(51));
+    assert_eq!(events(&a.update_tick_for_test(at(t(81)))), ["Failed(2, NoResponse)", "Restore"]);
+    // Accepted, unanswered.
+    let mut a = restore_asked(&w);
+    let (_, id) = a_offers(&w, &mut a, Media::Audio, t(51));
+    let _ = a.on_message(&accepted(&id, t(52)), &ik_a(), at(t(52)));
+    assert_eq!(events(&a.update_tick_for_test(at(t(87)))), ["Failed(2, Unanswered)", "Restore"]);
+    // Refused: a stale seq, bad_request, busy; each owed again.
+    for (code, body, failure, again) in [
+        ("bad_request", r#"{"highest":5}"#, "Failed(2, Stale)", 81),
+        ("bad_request", "{}", "Failed(2, Refused(\"bad_request\"))", 81),
+        ("internal", "{}", "Failed(2, Refused(\"internal\"))", 81),
+        ("busy", "{}", "Failed(2, Busy)", 82),
+    ] {
+        let mut a = restore_asked(&w);
+        let (_, id) = a_offers(&w, &mut a, Media::Audio, t(51));
+        assert_eq!(events(&a.on_message(&refused(&id, code, body, t(52)), &ik_a(), at(t(52)))), [failure]);
+        assert!(a.update_tick_for_test(at(t(again - 1))).is_empty(), "{code}");
+        assert_eq!(events(&a.update_tick_for_test(at(t(again)))), ["Restore"], "{code}");
+    }
+    // Refused for good: not owed again.
+    for code in ["limit", "not_found", "unsupported_type"] {
+        let mut a = restore_asked(&w);
+        let (_, id) = a_offers(&w, &mut a, Media::Audio, t(51));
+        assert_eq!(events(&a.on_message(&refused(&id, code, "{}", t(52)), &ik_a(), at(t(52)))), [format!("Failed(2, Refused(\"{code}\"))")]);
+        assert!(a.update_tick_for_test(at(t(300))).is_empty(), "{code}");
+    }
+    // Rolled back by B's offer, which then expires unanswered.
+    let mut a = restore_asked(&w);
+    let _ = a_offers(&w, &mut a, Media::Audio, t(51));
+    let b3 = signed(&w, false, 3, UpdateRole::Offer, Media::Audio, "v=0 b3");
+    let out = a.on_message(&relay(&w, &b3, false, Some((t(82), t(52))), t(52)), &ik_a(), at(t(52)));
+    assert_eq!(events(&out), ["Failed(2, LostGlare)".to_owned(), format!("PeerOffer(3, Audio, {})", t(77))]);
+    assert_eq!(events(&a.update_tick_for_test(at(t(82)))), ["PeerOfferExpired(3)", "Restore"]);
+    // An offer made with no restore owed is not one.
+    let (mut a, _) = connected(&w);
+    let _ = a_offers(&w, &mut a, Media::Audio, t(10));
+    assert_eq!(events(&a.update_tick_for_test(at(t(40)))), ["Failed(1, NoResponse)"]);
+    assert!(a.update_tick_for_test(at(t(200))).is_empty());
+}
+
+/// Restores owed because the peer's answers can't be used, or the media
+/// can't apply them, go at most every 30 s.
+#[test]
+fn restores_go_at_most_every_30_s() {
+    let w = World::new();
+    let mut a = restore_asked(&w);
+    let (_, id) = a_offers(&w, &mut a, Media::Audio, t(51));
+    let _ = a.on_message(&accepted(&id, t(52)), &ik_a(), at(t(52)));
+    let video = signed(&w, false, 2, UpdateRole::Answer, Media::Video, "v=0 b2");
+    assert_eq!(events(&a.on_message(&relay(&w, &video, false, None, t(53)), &ik_a(), at(t(53)))), ["Failed(2, Unusable)"]);
+    assert!(a.update_tick_for_test(at(t(80))).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(at(t(81)))), ["Restore"]);
+    // The next restore is answered, and the media can't apply it.
+    let (_, id) = a_offers(&w, &mut a, Media::Audio, t(82));
+    let _ = a.on_message(&accepted(&id, t(83)), &ik_a(), at(t(83)));
+    let answer = signed(&w, false, 3, UpdateRole::Answer, Media::Audio, "v=0 b3");
+    assert_eq!(events(&a.on_message(&relay(&w, &answer, false, None, t(84)), &ik_a(), at(t(84)))), ["Answered(3, Audio)"]);
+    assert!(a.update_not_applied(CALL, 3, at(t(85))).is_empty());
+    assert!(a.update_tick_for_test(at(t(111))).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(at(t(112)))), ["Restore"]);
+}
+
+/// A's offers 1 to 16 sent and given up with no response: the next is
+/// held at 16 above the confirmed 0. Their ids, and the time after.
+fn sixteen_lost(w: &World) -> (CallEngine, Vec<String>, DateTime<Utc>) {
+    let (mut a, _) = connected(w);
+    let mut ids = Vec::new();
+    let mut now = t(10);
+    for seq in 1..=16 {
+        let (body, id) = a_offers(w, &mut a, Media::Audio, now);
+        assert_eq!(field_uint(&body, "seq"), seq);
+        ids.push(id);
+        now += TimeDelta::seconds(30);
+        assert_eq!(events(&a.update_tick_for_test(at(now))), [format!("Failed({seq}, NoResponse)")]);
+        now += TimeDelta::seconds(1);
+    }
+    (a, ids, now)
+}
+
+/// What a late response or answer for an offer given up says about the
+/// highest `seq` is kept.
+#[test]
+fn late_responses_to_offers_given_up_move_the_seq() {
+    let w = World::new();
+    // Held at 16.
+    let (mut a, _, now) = sixteen_lost(&w);
+    let (body, _) = a_offers(&w, &mut a, Media::Audio, now);
+    assert_eq!(field_uint(&body, "seq"), 16);
+    // A late `{exp, now}` confirms its seq.
+    let (mut a, ids, now) = sixteen_lost(&w);
+    assert!(events(&a.on_message(&accepted(&ids[15], now), &ik_a(), at(now))).is_empty());
+    let (body, _) = a_offers(&w, &mut a, Media::Audio, now);
+    assert_eq!(field_uint(&body, "seq"), 17);
+    // So does a late answer (which asks for a restore).
+    let (mut a, _, now) = sixteen_lost(&w);
+    let answer = signed(&w, false, 16, UpdateRole::Answer, Media::Audio, "v=0 b16");
+    assert_eq!(events(&a.on_message(&relay(&w, &answer, false, None, now), &ik_a(), at(now))), ["Restore"]);
+    let (body, _) = a_offers(&w, &mut a, Media::Audio, now);
+    assert_eq!(field_uint(&body, "seq"), 17);
+    // A late refusal's `{highest}` sets it.
+    let (mut a, ids, now) = sixteen_lost(&w);
+    assert!(events(&a.on_message(&refused(&ids[15], "bad_request", r#"{"highest":40}"#, now), &ik_a(), at(now))).is_empty());
+    let (body, _) = a_offers(&w, &mut a, Media::Audio, now);
+    assert_eq!(field_uint(&body, "seq"), 41);
+}
+
+/// A second report of one offer sent changes neither its id nor its time.
+#[test]
+fn a_second_report_of_one_offer_changes_nothing() {
+    let w = World::new();
+    let (mut a, _) = connected(&w);
+    let _ = a.update(&w.a_device, CALL, Media::Audio, "v=0", at(t(10))).unwrap();
+    a.update_sent(CALL, 1, UpdateRole::Offer, "first", at(t(10)));
+    a.update_sent(CALL, 1, UpdateRole::Offer, "second", at(t(20)));
+    assert!(a.on_message(&accepted("second", t(21)), &ik_a(), at(t(21))).is_empty());
+    assert_eq!(events(&a.update_tick_for_test(at(t(40)))), ["Failed(1, NoResponse)"], "30 s from the first");
+    let (mut a, _) = connected(&w);
+    let _ = a.update(&w.a_device, CALL, Media::Audio, "v=0", at(t(10))).unwrap();
+    a.update_sent(CALL, 1, UpdateRole::Offer, "first", at(t(10)));
+    a.update_sent(CALL, 1, UpdateRole::Offer, "second", at(t(20)));
+    assert_eq!(events(&a.on_message(&accepted("first", t(21)), &ik_a(), at(t(21)))), ["OfferAccepted(1)"]);
+}
+
+mod sim;
