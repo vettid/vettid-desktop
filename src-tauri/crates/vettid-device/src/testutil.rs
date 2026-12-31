@@ -68,6 +68,8 @@ pub(crate) struct Faults {
     pub(crate) temporary: usize,
     /// Answer every deposit token_revoked.
     pub(crate) revoked: bool,
+    /// Answer every deposit token_expired (a token past its end).
+    pub(crate) expired: bool,
     /// ... after an earlier attempt of the same call that may have been
     /// stored (a retry): `possibly_delivered`.
     pub(crate) revoked_after_retry: bool,
@@ -117,6 +119,10 @@ pub(crate) struct Faults {
     /// Move this clock on by this many seconds at the next registration
     /// (a registration that took that long).
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
+    /// What the transport says, as a pump would, of its newest collect
+    /// (came back full) and its last unanswered one.
+    pub(crate) newest_full: bool,
+    pub(crate) failed_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -176,6 +182,10 @@ impl Transport for Mem {
             f.deposits_seen += 1;
             if f.deposit == Some(n) {
                 let error = RelayError::Relay { status: 400, code: "bad_request".into(), retry_after: None, quota: None };
+                return Err(DepositError { error, possibly_delivered: false });
+            }
+            if f.expired {
+                let error = RelayError::Relay { status: 401, code: "token_expired".into(), retry_after: None, quota: None };
                 return Err(DepositError { error, possibly_delivered: false });
             }
             if f.revoked {
@@ -261,6 +271,12 @@ impl Transport for Mem {
             tokio::task::yield_now().await;
         }
         Ok(msgs)
+    }
+    fn newest_full(&self) -> bool {
+        self.faults.lock().unwrap().newest_full
+    }
+    fn failed_at(&self) -> Option<tokio::time::Instant> {
+        self.faults.lock().unwrap().failed_at
     }
     async fn ack(&self, _base: &str, msg_id: &str) -> Result<(), RelayError> {
         {
@@ -403,6 +419,22 @@ pub(crate) struct Vault {
     pub(crate) code_hint: Option<String>,
     /// The `rotations` its rekey `hs.init` carries (S8).
     pub(crate) rotations: Vec<Rotation>,
+    /// The desktop's upkeep (§6.3.1 `hs.confirm`, §10.2 `device.features`),
+    /// set aside by [`Vault::next`] and [`Vault::waiting`] as a vault takes
+    /// it without answering, in the order it came.
+    pub(crate) upkeep: Mutex<Vec<Inner>>,
+    /// The `features` of the last rekey `hs.resp` the desktop sent.
+    pub(crate) resp_features: Option<Vec<String>>,
+    /// How far ahead of the real time this vault's session messages are
+    /// stamped: set with the desktop's clock, when a test moves it on.
+    pub(crate) ahead: TimeDelta,
+    /// Epochs this vault gave up (§6.3.1 `B`): it opens nothing under them,
+    /// but recognizes the desktop's upkeep there, which a vault drops.
+    pub(crate) given_up: Vec<Epoch>,
+    /// The `ts` of the last session message this vault sealed.
+    pub(crate) last_ts: Option<DateTime<Utc>>,
+    /// The `ts` of its last rekey `hs.init`.
+    pub(crate) init_ts: Option<DateTime<Utc>>,
 }
 
 impl Vault {
@@ -420,7 +452,64 @@ impl Vault {
             old: None,
             code_hint: None,
             rotations: Vec::new(),
+            upkeep: Mutex::new(Vec::new()),
+            resp_features: None,
+            ahead: TimeDelta::zero(),
+            given_up: Vec::new(),
+            last_ts: None,
+            init_ts: None,
         }
+    }
+
+    /// This vault's time: the real time plus [`Vault::ahead`].
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        Utc::now() + self.ahead
+    }
+
+    /// `payload` opened on copies of this vault's epochs (so the epochs
+    /// themselves are untouched), and whether it was under one it gave up.
+    fn peek(&self, payload: &[u8]) -> Option<(Inner, bool)> {
+        let env = Envelope::parse(payload).ok()?;
+        if env.mode() != Mode::Session {
+            return None;
+        }
+        let kept = self.handshake.as_ref().map(|h| &h.1).into_iter().chain(self.old.as_ref()).map(|e| (e, false));
+        for (e, given_up) in kept.chain(self.given_up.iter().map(|e| (e, true))) {
+            if let Ok(i) = Epoch::restore(e.snapshot()).open(&env) {
+                return Some((i, given_up));
+            }
+        }
+        None
+    }
+
+    /// `payload` opened, if it is the desktop's upkeep (`hs.confirm`,
+    /// `device.features`); `Some` too, for anything under an epoch this
+    /// vault gave up, which it drops.
+    fn upkeep_of(&self, payload: &[u8]) -> Option<Inner> {
+        let (i, given_up) = self.peek(payload)?;
+        (given_up || [crate::session::HS_CONFIRM, crate::session::DEVICE_FEATURES].contains(&i.kind.as_str())).then_some(i)
+    }
+
+    /// Everything waiting in the vault's mailbox, which must all be the
+    /// desktop's upkeep, taken with what [`Vault::next`] set aside before,
+    /// in order.
+    pub(crate) async fn upkeep_now(&self) -> Vec<Inner> {
+        for m in self.mem.collect(URL, 0, 64).await.unwrap() {
+            self.mem.ack(URL, &m.msg_id).await.unwrap();
+            let (i, _) = self.peek(&m.payload).expect("a message of this vault's");
+            // The relay token's own upkeep, after a long wait, is taken too.
+            if [RELAY_TOKEN_ISSUED_TYPE, RELAY_TOKEN_REFRESH_TYPE].contains(&i.kind.as_str()) {
+                continue;
+            }
+            assert!(self.upkeep_of(&m.payload).is_some(), "only upkeep waits: {}", i.kind);
+            self.upkeep.lock().unwrap().push(i);
+        }
+        std::mem::take(&mut *self.upkeep.lock().unwrap())
+    }
+
+    /// The desktop's upkeep set aside so far, by `type`, taken.
+    pub(crate) fn take_upkeep(&self) -> Vec<String> {
+        std::mem::take(&mut *self.upkeep.lock().unwrap()).into_iter().map(|i| i.kind).collect()
     }
 
     /// Rotate this vault's identity (§3.4) to a key from `n`: returns the
@@ -518,6 +607,10 @@ impl Vault {
             let msgs = self.mem.collect(URL, 0, 1).await.unwrap();
             if let Some(m) = msgs.into_iter().next() {
                 self.mem.ack(URL, &m.msg_id).await.unwrap();
+                if let Some(i) = self.upkeep_of(&m.payload) {
+                    self.upkeep.lock().unwrap().push(i);
+                    continue;
+                }
                 return m;
             }
         }
@@ -547,6 +640,7 @@ impl Vault {
             seq: None,
             response: None,
             exp: None,
+            features: None,
             body: Zeroizing::new(resp.marshal(Purpose::Desktop).unwrap()),
         };
         let out = sealer.seal(&inner.encode(Mode::Sealed).unwrap()).unwrap();
@@ -570,9 +664,12 @@ impl Vault {
 
     /// `kind` with `body`, sealed under the handshake's epoch.
     pub(crate) fn seal(&mut self, kind: &str, body: String) -> Vec<u8> {
+        // At the inner's precision (milliseconds), as the desktop reads it.
+        let now = vettid_vms::envelope::parse_ts(&vettid_vms::envelope::format_ts(self.now())).unwrap();
+        self.last_ts = Some(now);
         let (_, epoch, _, _) = self.handshake.as_mut().unwrap();
-        epoch.activate(Utc::now());
-        let mut inner = Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body) };
+        epoch.activate(now);
+        let mut inner = Inner { id: new_ulid(now).unwrap(), kind: kind.into(), ts: now, seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body) };
         epoch.seal(&mut inner).unwrap()
     }
 
@@ -636,6 +733,7 @@ impl Vault {
         .marshal()
         .unwrap();
         let env = self.seal(TYPE_INIT, edit(body));
+        self.init_ts = self.last_ts;
         self.deposit_raw(&env).await;
         self.rekey = Some((eph, env.clone(), ks));
         env
@@ -658,10 +756,12 @@ impl Vault {
         let device_ik = self.handshake.as_ref().unwrap().2.from.ik;
         verify_resp(&device_ik, &t, &resp.sig).unwrap();
         let sched = Schedule::derive(&ks, &ke, th1(&init_env), t);
-        let mut epoch = Epoch::new(&sched, Role::Initiator, 2, POLICY_VAULT_TO_DEVICE, Utc::now());
-        epoch.activate(Utc::now());
+        self.resp_features = inner.features.clone();
+        let now = self.now();
+        let mut epoch = Epoch::new(&sched, Role::Initiator, 2, POLICY_VAULT_TO_DEVICE, now);
+        epoch.activate(now);
         let body = Fin { sig: sign_fin(&self.ik, &t), sas_nonce: None }.marshal(Purpose::Rekey).unwrap();
-        let mut fin = Inner { id: new_ulid(Utc::now()).unwrap(), kind: TYPE_FIN.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body) };
+        let mut fin = Inner { id: new_ulid(now).unwrap(), kind: TYPE_FIN.into(), ts: now, seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body) };
         let out = epoch.seal(&mut fin).unwrap();
         let old = std::mem::replace(&mut self.handshake.as_mut().unwrap().1, epoch);
         self.old = Some(old);
@@ -670,13 +770,27 @@ impl Vault {
 
     /// How many messages wait in the vault's mailbox.
     pub(crate) fn waiting(&self) -> usize {
-        self.mem.relay.lock().unwrap().mailboxes.get(&self.mem.mailbox()).map_or(0, Vec::len)
+        let msgs = self.mem.relay.lock().unwrap().mailboxes.get(&self.mem.mailbox()).cloned().unwrap_or_default();
+        msgs.iter().filter(|m| self.upkeep_of(&m.payload).is_none()).count()
     }
 
     /// How many messages wait in the desktop's mailbox.
     pub(crate) fn device_waiting(&self) -> usize {
         self.mem.relay.lock().unwrap().mailboxes.get(&self.device_mailbox()).map_or(0, Vec::len)
     }
+}
+
+const RELAY_TOKEN_ISSUED_TYPE: &str = "relay.token.issued";
+const RELAY_TOKEN_REFRESH_TYPE: &str = "relay.token.refresh";
+
+/// A paired store's `device.features` (§10.2, queued at the approval),
+/// taken out as if it had gone: the tests that count the outbox start
+/// from an empty one.
+pub(crate) fn features_sent(store: &mut impl Persist) {
+    let mut state = crate::store::DeviceState::load(store).unwrap().unwrap();
+    assert_eq!(state.outbox.iter().map(|o| o.kind.as_str()).collect::<Vec<_>>(), [crate::session::DEVICE_FEATURES]);
+    state.outbox.clear();
+    state.save(store).unwrap();
 }
 
 pub(crate) fn setup() -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>) {

@@ -10,6 +10,7 @@ fn inner(kind: &str, body: &str) -> Inner {
         seq: Some(1),
         response: None,
         exp: None,
+        features: None,
         body: Zeroizing::new(body.into()),
     }
 }

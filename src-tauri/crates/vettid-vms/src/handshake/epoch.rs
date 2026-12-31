@@ -271,6 +271,12 @@ impl Epoch {
 
     /// Delete the send key and `rk` (they wipe themselves), when a newer
     /// epoch activates (§6.5). The receive key stays.
+    /// Delete the send key only (a confirmed epoch that is no longer
+    /// current keeps its `rk`, §6.3.1).
+    pub(crate) fn drop_send(&mut self) {
+        self.send = None;
+    }
+
     pub(crate) fn retire_send(&mut self) {
         self.send = None;
         self.rk = None;

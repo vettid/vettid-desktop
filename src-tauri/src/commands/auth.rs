@@ -707,6 +707,13 @@ pub struct SessionInfoResponse {
     /// The snapshot's publish counter ([`Snapshot::seq`]): the frontend
     /// applies a read only if this isn't older than the last it applied.
     pub seq: u64,
+    /// A lasting warning about the vault's keys (§3.4), shown on every main
+    /// view and in Settings, Danger zone, whatever the session's state: a
+    /// conflict ([`link::VAULT_CONFLICT_NOTICE`]) before keys that can't be
+    /// confirmed ([`link::VAULT_KEYS_STALE_NOTICE`]).
+    pub keys_warning: Option<link::TitledNotice>,
+    /// `keys_warning` is the conflict (the stronger tone).
+    pub keys_conflict: bool,
 }
 
 /// What the frontend polls (cheap, no network) to drive the expiry UI:
@@ -749,6 +756,12 @@ fn session_info(snap: &Snapshot, now: chrono::DateTime<chrono::Utc>) -> Result<S
         },
         vault: snap.vault_at(now),
         seq: snap.seq,
+        keys_warning: if snap.vault_conflict {
+            Some(link::VAULT_CONFLICT_NOTICE)
+        } else {
+            snap.vault_keys_stale.then_some(link::VAULT_KEYS_STALE_NOTICE)
+        },
+        keys_conflict: snap.vault_conflict,
     })
 }
 
@@ -1842,6 +1855,25 @@ mod tests {
         assert_ne!(session_info(&fine, now).unwrap().notice, Some(link::clock_notice(Some(300))));
     }
 
+    /// The vault keys' warning (§3.4): a conflict before stale keys, shown
+    /// whatever the session's state.
+    #[test]
+    fn session_info_carries_the_vault_keys_warning() {
+        let now = chrono::Utc::now();
+        let snap = Snapshot { link_open: true, ..Default::default() };
+        let info = session_info(&snap, now).unwrap();
+        assert_eq!((info.keys_warning, info.keys_conflict), (None, false));
+        let stale = session_info(&Snapshot { vault_keys_stale: true, ..snap.clone() }, now).unwrap();
+        assert_eq!((stale.keys_warning, stale.keys_conflict), (Some(link::VAULT_KEYS_STALE_NOTICE), false));
+        let both = session_info(&Snapshot { vault_keys_stale: true, vault_conflict: true, ..snap }, now).unwrap();
+        assert_eq!((both.keys_warning, both.keys_conflict), (Some(link::VAULT_CONFLICT_NOTICE), true));
+        // The frontend reads a title and a body apart.
+        let json = serde_json::to_value(&both).unwrap();
+        assert_eq!(json["keys_warning"]["title"], link::VAULT_CONFLICT_NOTICE.title);
+        assert_eq!(json["keys_warning"]["body"], link::VAULT_CONFLICT_NOTICE.body);
+        assert_eq!(json["keys_conflict"], true);
+    }
+
     /// The session info comes from the snapshot: live up to `live_until`
     /// only, and "not unlocked" without a link.
     #[test]
@@ -1865,6 +1897,8 @@ mod tests {
             end_seen: false,
             // Confirmed a minute past the session's cap.
             vault: link::VaultView::open(until + chrono::TimeDelta::seconds(60)),
+            vault_conflict: false,
+            vault_keys_stale: false,
             seq: 0,
         };
         let info = session_info(&snap, now).unwrap();

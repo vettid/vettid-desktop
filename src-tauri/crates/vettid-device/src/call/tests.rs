@@ -27,6 +27,7 @@ async fn paired() -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, MemStore) {
     let body = vault.paired_body(&vault.device_relay_key());
     vault.send("device.paired", body).await;
     pairing.wait_for_approval(&mut store).await.unwrap();
+    features_sent(&mut store);
     (relay, vault, faults, store)
 }
 
@@ -40,7 +41,7 @@ async fn receive(vault: &mut Vault) -> Inner {
 }
 
 fn event(kind: &str, body: &str) -> Inner {
-    Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, body: Zeroizing::new(body.into()) }
+    Inner { id: new_ulid(Utc::now()).unwrap(), kind: kind.into(), ts: Utc::now(), seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body.into()) }
 }
 
 fn response(to: &Inner, status: Status, body: &str) -> Inner {

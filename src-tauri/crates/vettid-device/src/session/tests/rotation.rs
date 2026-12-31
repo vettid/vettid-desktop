@@ -120,9 +120,10 @@ async fn a_refused_rekey_moves_no_key() {
 }
 
 /// A rotation missed and no links: rekeys are refused for the vault's
-/// identity; 24 hours on (also across a restart) the keys are stale; an
-/// established rekey clears it.
-#[tokio::test]
+/// identity; 24 hours on (also across a restart, once the mailbox is read
+/// to its end) the keys are stale; not while a rekey's answer under the
+/// vault's current identity waits; an established rekey clears it.
+#[tokio::test(start_paused = true)]
 async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
@@ -141,11 +142,19 @@ async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     assert!(!s.vault_keys_stale(), "23 hours");
     drop(s);
     let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
-    assert!(s.vault_keys_stale(), "judged at open, from the stored time");
-    // Now a rekey with the link: established, and it clears.
+    assert!(!s.vault_keys_stale(), "not before a collect got through");
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.vault_keys_stale(), "a short batch so soon after the start proves nothing");
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "from the stored time");
+    // Now a rekey with the link: answered, so not while it waits for its
+    // hs.fin; established, and it clears.
     vault.rotations = vec![a];
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
+    assert!(s.state.vault.rekey_refused_since.is_some(), "cleared only when established");
+    assert!(!s.vault_keys_stale(), "the repair is under way");
     let fin = vault.finish_rekey().await;
     vault.deposit_raw(&fin).await;
     s.poll(&mut store).await.unwrap();
@@ -155,7 +164,7 @@ async fn rekeys_refused_for_a_day_make_the_keys_stale() {
 
 /// A refusal time ahead of the clock (the clock set back since) is brought
 /// back to now at open, and stored: it doesn't hold the message off.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
     let (relay, _vault, faults, mut store) = paired().await;
     let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
@@ -165,7 +174,9 @@ async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(5));
     assert!(!s.vault_keys_stale());
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored at open, so 25 hours later it is stale");
 }
 
@@ -444,7 +455,7 @@ async fn a_rekey_with_another_kem_than_its_links_is_refused() {
 
 /// A clock set back while the app runs: a refusal time ahead of it comes
 /// back to now at the next poll, not only at open.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_time_ahead_is_brought_back_at_a_poll() {
     let (relay, _vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
@@ -452,8 +463,105 @@ async fn a_refusal_time_ahead_is_brought_back_at_a_poll() {
     s.poll_now(&mut store).await.unwrap();
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(30));
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored");
+}
+
+/// The keys are judged only once the mailbox is read to its end
+/// (RELAY-PROTOCOL §6.3 "A short batch"): a short batch that got through,
+/// from a collect that started [`DRAIN_AFTER`] after the start and after
+/// the last collect that failed; not after a full batch, behind which the
+/// rekey that fixes it may wait; and not while that rekey's answer waits
+/// for its `hs.fin`, unless the answer is a day old.
+#[tokio::test(start_paused = true)]
+async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let refused_long_ago = |store: &mut _| {
+        let mut state = DeviceState::load_paired(store).unwrap().unwrap();
+        state.vault.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(25));
+        state.save(store).unwrap();
+    };
+    refused_long_ago(&mut store);
+    // From the start.
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.vault_keys_stale(), "a short batch right after the start");
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "read to its end");
+    drop(s);
+
+    // The relay out of reach at the start, then from the last failure.
+    faults.lock().unwrap().collects = 3;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    tokio::time::advance(DRAIN_AFTER).await;
+    for _ in 0..3 {
+        assert!(s.poll(&mut store).await.is_err());
+        assert!(!s.vault_keys_stale(), "nothing collected yet");
+    }
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.vault_keys_stale(), "right after a failure: its leases may hide messages");
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "read to its end");
+    drop(s);
+
+    // A transport that collects on its own (the pump): its newest collect
+    // came back full, or one of its own went unanswered lately.
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    tokio::time::advance(DRAIN_AFTER).await;
+    faults.lock().unwrap().newest_full = true;
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.vault_keys_stale(), "the collect behind it was full");
+    faults.lock().unwrap().newest_full = false;
+    faults.lock().unwrap().failed_at = Some(tokio::time::Instant::now());
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.vault_keys_stale(), "the pump's own collect failed just now");
+    tokio::time::advance(DRAIN_AFTER).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.vault_keys_stale(), "read to its end");
+    faults.lock().unwrap().failed_at = None;
+    drop(s);
+
+    // A full first batch, and the rekey behind it: not judged after the
+    // first. Without the links it is still refused (stale once read to the
+    // end); with every link so far it is answered, which holds the warning
+    // off until it is a day old, and established it clears.
+    let mut links = Vec::new();
+    for fixed in [false, true] {
+        refused_long_ago(&mut store);
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        tokio::time::advance(DRAIN_AFTER).await;
+        for i in 0..32 {
+            vault_deposit(&mut vault, event("test.event", &format!(r#"{{"n":{i}}}"#)), None).await;
+        }
+        links.push(vault.rotate(30 + u8::from(fixed)));
+        vault.rotations = if fixed { links.clone() } else { Vec::new() };
+        vault.start_rekey().await;
+        assert_eq!(s.poll(&mut store).await.unwrap().len(), 32, "a full batch");
+        assert!(!s.vault_keys_stale(), "the rekey may wait behind it, {fixed}");
+        s.poll(&mut store).await.unwrap();
+        if !fixed {
+            assert!(s.vault_keys_stale(), "read to the end, still refused");
+            continue;
+        }
+        assert!(!s.vault_keys_stale(), "answered: the repair is under way");
+        drop(s);
+        // A day later, its hs.fin never came: stale again.
+        let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+        tokio::time::advance(DRAIN_AFTER).await;
+        s.poll(&mut store).await.unwrap();
+        assert!(s.vault_keys_stale(), "an answer a day old doesn't hold it off");
+        drop(s);
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        let fin = vault.finish_rekey().await;
+        vault.deposit_raw(&fin).await;
+        s.poll(&mut store).await.unwrap();
+        assert!(!s.vault_keys_stale(), "established: cleared");
+        assert!(s.state.vault.rekey_refused_since.is_none());
+    }
 }
 
 /// A save refused at open doesn't fail it: the stored notice is followed
@@ -682,6 +790,9 @@ async fn a_notice_under_a_retired_epoch_is_followed() {
     s.poll(&mut store).await.unwrap();
     let fin = vault.finish_rekey().await;
     vault.deposit_raw(&fin).await;
+    s.poll(&mut store).await.unwrap();
+    // The vault uses the new epoch: the old one is retired (§6.3.1).
+    vault.send("test.event", "{}".into()).await;
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.keys.snapshot().retired.len(), 1);
     let a = vault.rotate(21);

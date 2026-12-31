@@ -33,6 +33,7 @@
   import Connections from './lib/views/Connections.svelte';
   import Settings from './lib/views/Settings.svelte';
   import TopBar from './lib/components/TopBar.svelte';
+  import KeysWarning from './lib/components/KeysWarning.svelte';
   import CallOverlay from './lib/components/CallOverlay.svelte';
   import DataGrantApprovalModal from './lib/components/DataGrantApprovalModal.svelte';
   import { CALLS_ENABLED } from './lib/config/features';
@@ -317,6 +318,7 @@
     onSettingsClick={onSettingsClick}
     isSettingsActive={currentView === 'settings'}
   />
+  <KeysWarning />
 
   {#if pairingNotice}
     <div class="pairing-notice" role="alert">

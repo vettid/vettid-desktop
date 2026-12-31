@@ -180,7 +180,7 @@ impl State {
     }
 
     fn inner_at(kind: &str, response: Option<Response>, body: String, ts: DateTime<Utc>) -> Inner {
-        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, body: Zeroizing::new(body) }
+        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, features: None, body: Zeroizing::new(body) }
     }
 
     fn session_body(id: &str, exp: DateTime<Utc>) -> String {
@@ -237,6 +237,12 @@ impl FakeVault {
     /// [`FakeVault::paired`], with a `device.session.end` stored unanswered
     /// by an earlier run if `end_pending`.
     pub(crate) fn paired_with(dir: &std::path::Path, end_pending: bool) -> (FakeVault, Link<FakeVault, SystemClock>) {
+        Self::paired_with_vault(dir, end_pending, |_| {})
+    }
+
+    /// [`FakeVault::paired_with`], with the stored vault record changed by
+    /// `edit` first (its identity links, a conflict, a refusal time).
+    pub(crate) fn paired_with_vault(dir: &std::path::Path, end_pending: bool, edit: impl FnOnce(&mut VaultRecord)) -> (FakeVault, Link<FakeVault, SystemClock>) {
         let now = Utc::now();
         let sched = Schedule::derive(&[1; 32], &[2; 32], [3; 32], [4; 32]);
         let (mut device, mut vault) = (
@@ -253,11 +259,15 @@ impl FakeVault {
             kem_seed: Zeroizing::new([6; 32]),
             relay_seed: Zeroizing::new([4; 32]),
             relay_url: VAULT_RELAY.into(),
-            vault: VaultRecord::paired(
-                vault_ik.verifying_key(),
-                kem.public().clone(),
-                RelayAddr { url: VAULT_RELAY.into(), mailbox: mailbox_id(&vault_relay.verifying_key()), pk: vault_relay.verifying_key() },
-            ),
+            vault: {
+                let mut v = VaultRecord::paired(
+                    vault_ik.verifying_key(),
+                    kem.public().clone(),
+                    RelayAddr { url: VAULT_RELAY.into(), mailbox: mailbox_id(&vault_relay.verifying_key()), pk: vault_relay.verifying_key() },
+                );
+                edit(&mut v);
+                v
+            },
             vault_token: Zeroizing::new("test-token".into()),
             vault_token_exp: now + TimeDelta::days(20),
             issued_exp: now + TimeDelta::days(20),
@@ -266,6 +276,10 @@ impl FakeVault {
             device_id: Some("dev-1".into()),
             vault_id: Some("vault-1".into()),
             epoch: device.snapshot(),
+            epoch_confirmed: true,
+            confirmed: None,
+            confirmed_gone: None,
+            confirm_queued_at: None,
             retired: Vec::new(),
             awaiting: Vec::new(),
             seen: Default::default(),

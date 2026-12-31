@@ -79,6 +79,30 @@ pub const CODE_RELAY_NOTICE: &str = "Couldn't reach the relay. Try again, or get
 /// AGENT-PLAN §11's "Not enough memory".
 pub const CODE_MEMORY_NOTICE: &str =
     "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.";
+/// A lasting warning with a title and a body, as the phones show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TitledNotice {
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+/// NEW TEXT (owner approval needed): a second successor of one of the
+/// vault's keys (§3.4.1 rule C): two copies of the vault are rotating.
+/// Lasting; it clears only by pairing again. The phone action it names is
+/// the phones' "Replace your vault's keys".
+pub const VAULT_CONFLICT_NOTICE: TitledNotice = TitledNotice {
+    title: "Another copy of your vault may be in use",
+    body: "This desktop was given two different new keys for your vault. On your phone, open Settings, Security, Credential and choose \"Replace your vault's keys\". Then log out this desktop in Settings, Danger zone, and pair it again.",
+};
+/// NEW TEXT (owner approval needed): rekeys refused for the vault's
+/// identity for a day (§3.4): this desktop can't confirm its vault's keys.
+/// "May": the old session goes on working for a while. Clears at the next
+/// established rekey.
+pub const VAULT_KEYS_STALE_NOTICE: TitledNotice = TitledNotice {
+    title: "This desktop can't confirm your vault's new keys",
+    body: "It may stop working. To fix this, log out this desktop in Settings, Danger zone, and pair it again.",
+};
+
 /// NEW TEXT (owner approval needed): pairing while already paired.
 pub const PAIR_ALREADY_NOTICE: &str = "This desktop is already paired. To pair it again, log out in Settings first.";
 /// NEW TEXT (owner approval needed): the pairing failed for any other
@@ -305,6 +329,12 @@ pub struct Snapshot {
     /// The vault's lock and hold, as far as this desktop knows
     /// (VAULT-LOCK-PLAN §3.1).
     pub vault: VaultView,
+    /// Two successors of one of the vault's keys were seen
+    /// ([`VAULT_CONFLICT_NOTICE`]): lasting.
+    pub vault_conflict: bool,
+    /// The vault's keys can't be confirmed ([`VAULT_KEYS_STALE_NOTICE`]):
+    /// judged by the clock at every snapshot.
+    pub vault_keys_stale: bool,
     /// The publish counter (#77): set by [`Shared::publish`], one more than
     /// the snapshot it replaces, so the frontend can drop a read that
     /// returns an older snapshot than one it has already applied.
@@ -612,6 +642,10 @@ pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     /// The request id the current operation kept as `unconfirmed`, for its
     /// answer ([`ops::Ran::pending`]).
     kept_now: Option<String>,
+    /// The rotation refusal codes logged ([`Link::log_rotation_refusals`]),
+    /// shared so a test can read them during a request's wait.
+    #[cfg(test)]
+    logged_refusals: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
 /// What the refresh loop records of its own rounds, by the wall clock.
@@ -713,6 +747,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             sending: None,
             earlier: None,
             kept_now: None,
+            #[cfg(test)]
+            logged_refusals: Arc::default(),
         }
     }
 
@@ -744,10 +780,23 @@ impl<T: Transport, C: Clock> Link<T, C> {
         if self.refused() && !self.unlinked() {
             self.collect_refused().await;
         }
+        self.log_rotation_refusals();
+    }
+
+    /// Log why identity links or a rekey's identity were refused, once
+    /// each (the session hands each code over once), as fixed codes with
+    /// no keys.
+    fn log_rotation_refusals(&mut self) {
+        for code in self.session.take_rotation_refusals() {
+            log::warn!("link: the vault's identity links refused: {}", code);
+            #[cfg(test)]
+            self.logged_refusals.lock().unwrap().push(code);
+        }
     }
 
     async fn collect_refused(&mut self) {
-        match self.session.poll(&mut self.store).await {
+        let got = self.session.poll(&mut self.store).await;
+        match got {
             Ok(msgs) => {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
@@ -812,7 +861,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.inbound.clear();
             return Collected::NoSession;
         }
-        let out = match self.session.poll_now(&mut self.store).await {
+        let got = self.session.poll_now(&mut self.store).await;
+        self.log_rotation_refusals();
+        let out = match got {
             Ok(msgs) => {
                 // An answer from the pump's queue alone proves nothing
                 // about the relay now: what the session knows decides, and
@@ -871,7 +922,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 c => c,
             };
         }
-        let out = match self.session.tend(&mut self.store, since).await {
+        let got = self.session.tend(&mut self.store, since).await;
+        let out = match got {
             Ok(events) => {
                 // Fresh evidence (a collect that got through since the last
                 // failure) shows the relay reached again, also after an
@@ -1211,6 +1263,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -1241,6 +1295,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -1321,6 +1377,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             end_seen: self.end_seen,
             // A refused device knows nothing of the vault.
             vault,
+            vault_conflict: self.session.vault_conflict().is_some(),
+            vault_keys_stale: self.session.vault_keys_stale(),
             // Set when published (Shared::publish).
             seq: 0,
         }
@@ -1334,6 +1392,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
     pub async fn request_access(&mut self, on_requested: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), RequestFailed> {
         let r = self.request_and_wait(on_requested, stop).await;
         self.note_refused().await;
+        self.log_rotation_refusals();
         if self.unlinked() {
             return Err(RequestFailed::Unlinked);
         }
@@ -1402,7 +1461,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             if Utc::now() >= exp {
                 return Err(RequestFailed::Lapsed);
             }
-            match self.session.poll(&mut self.store).await {
+            let got = self.session.poll(&mut self.store).await;
+            self.log_rotation_refusals();
+            match got {
                 Ok(msgs) => {
                     self.reachable = true;
                     if !msgs.is_empty() {
@@ -1487,6 +1548,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
             Err(_) => None,
         };
         self.note_refused().await;
+        // Whatever this handled, live session or not.
+        self.log_rotation_refusals();
         r
     }
 
@@ -2042,6 +2105,89 @@ mod tests {
         assert_eq!(request_notice(&RequestFailed::Denied, None), REQUEST_DENIED_NOTICE);
         assert!(!answered(&AccessError::Session(SessionError::TimedOut)));
         assert!(answered(&AccessError::Vault("x".into())));
+    }
+
+    /// The snapshot carries the session's vault keys' flags (§3.4), with no
+    /// live session and through an ending one: a stored conflict at once,
+    /// and the vault's rekeys refused for its identity for a day once the
+    /// mailbox is read to its end (a short batch
+    /// [`vettid_device::session::DRAIN_AFTER`] after the start).
+    #[tokio::test(start_paused = true)]
+    async fn the_snapshot_carries_the_vault_keys_flags() {
+        for (conflict, stale) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_vault, mut link) = FakeVault::paired_with_vault(dir.path(), false, |v| {
+                if stale {
+                    v.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(25));
+                }
+                if conflict {
+                    v.conflict = Some(vettid_vms::rotation::Conflict { old_ik: v.paired_ik, first: [1; 32], second: [2; 32] });
+                }
+            });
+            let snap = link.snapshot(Utc::now());
+            assert_eq!((snap.vault_conflict, snap.vault_keys_stale), (conflict, false), "before a collect");
+            // The status read collects; the fake vault names no session.
+            link.read_status_in_test().await;
+            assert!(!link.snapshot(Utc::now()).vault_keys_stale, "a short batch right after the start proves nothing");
+            tokio::time::advance(vettid_device::session::DRAIN_AFTER).await;
+            link.read_status_in_test().await;
+            let snap = link.snapshot(Utc::now());
+            assert!(!snap.active_at(Utc::now()));
+            assert_eq!((snap.vault_conflict, snap.vault_keys_stale), (conflict, stale));
+            let ending = snap.without_session();
+            assert_eq!((ending.vault_conflict, ending.vault_keys_stale), (conflict, stale), "an ending session keeps them");
+        }
+        // An hour short of the day: not yet.
+        let dir = tempfile::tempdir().unwrap();
+        let (_vault, mut link) = FakeVault::paired_with_vault(dir.path(), false, |v| v.rekey_refused_since = Some(Utc::now() - TimeDelta::hours(23)));
+        tokio::time::advance(vettid_device::session::DRAIN_AFTER).await;
+        link.read_status_in_test().await;
+        assert!(!link.snapshot(Utc::now()).vault_keys_stale);
+    }
+
+    /// Every operation that collects logs the rotation refusals it handled
+    /// (here a malformed `identity.rotate` notice), with or without a live
+    /// session: the request's wait after each poll, while it waits.
+    #[tokio::test]
+    async fn every_operation_logs_the_refusals_it_handled() {
+        let notice = |vault: &FakeVault| {
+            vault.event_now(vettid_device::session::IDENTITY_ROTATE, "{}", None);
+        };
+        let logged = |link: &Link<FakeVault, SystemClock>| link.logged_refusals.lock().unwrap().clone();
+        for op in ["read_status", "refresh", "end", "collect", "request_access", "refused_request", "recheck_refused"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (vault, mut link) = FakeVault::paired(dir.path());
+            if op == "collect" {
+                vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+                link.read_status_in_test().await;
+            }
+            // Refused by the request itself (its one collect after the
+            // refusal handles the notice), or before the recheck.
+            if op == "refused_request" || op == "recheck_refused" {
+                vault.revoke(false);
+            }
+            if op == "recheck_refused" {
+                let _ = link.refresh().await;
+                assert!(link.refused());
+            }
+            assert!(logged(&link).is_empty());
+            notice(&vault);
+            match op {
+                "read_status" => drop(link.read_status().await),
+                "refresh" => drop(link.refresh().await),
+                "end" => drop(link.end().await),
+                "collect" => drop(link.collect().await),
+                "request_access" => {
+                    vault.request_window(TimeDelta::seconds(2));
+                    let seen = link.logged_refusals.clone();
+                    let r = link.request_access(|| {}, move || !seen.lock().unwrap().is_empty()).await;
+                    assert_eq!(r, Err(RequestFailed::Stopped), "logged while it waits");
+                }
+                "refused_request" => drop(link.request_access(|| {}, || false).await),
+                _ => link.recheck_refused().await,
+            }
+            assert_eq!(logged(&link), ["rotation.body"], "{op}");
+        }
     }
 
     /// The fake vault answers `vault.status` with a live session: the link

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::VerifyingKey;
 use vettid_vms::envelope::{format_ts, parse_ts, Inner, Mode};
-use vettid_vms::handshake::{EpochState, Policy, RelayAddr, ResponderState, Role};
+use vettid_vms::handshake::{EpochState, Policy, RelayAddr, ResponderState, Role, EPOCH_ID_SIZE};
 use vettid_vms::strict_json::{self, Builder, Object};
 use vettid_vms::suite::kem::PublicKey;
 use vettid_vms::suite::kid::Kid;
@@ -27,8 +27,13 @@ type Direction = (Zeroizing<[u8; 32]>, Kid, Kid);
 
 /// The stored format's version. 2 adds the vault's identity links (§3.4):
 /// a build that reads only 1 refuses it rather than drop them on its next
-/// write. Version 1 reads as a store from before them.
-pub const STATE_VERSION: u64 = 2;
+/// write. Version 1 reads as a store from before them. 3 adds activation on
+/// confirmation (§6.3.1): the current epoch's confirmation, the confirmed
+/// epoch, when `hs.confirm` was last queued, and each waiting rekey's base
+/// epoch. Versions 1 and 2 read with the current epoch unconfirmed, no
+/// confirmed epoch, no `hs.confirm` queued yet, and every waiting rekey
+/// based on the current epoch (the only one a rekey was answered from).
+pub const STATE_VERSION: u64 = 3;
 
 /// A store's failure. Carries no stored content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +170,25 @@ pub struct DeviceState {
     pub device_id: Option<String>,
     pub vault_id: Option<String>,
     pub epoch: EpochState,
+    /// (§6.3.1) A message other than `hs.fin` came under `epoch`, or it is
+    /// a pairing's first epoch.
+    pub epoch_confirmed: bool,
+    /// (§6.3.1) The confirmed epoch while `epoch` is not (receive key and
+    /// `rk`), and when it was first superseded.
+    pub confirmed: Option<(EpochState, DateTime<Utc>)>,
+    /// (§6.3.1) The confirmed epoch's id once its keys are deleted (48
+    /// days); never beside `confirmed`.
+    pub confirmed_gone: Option<[u8; EPOCH_ID_SIZE]>,
+    /// (§6.3.1) When `hs.confirm` was last queued, for "`hs.confirm`
+    /// again" 12 days later.
+    pub confirm_queued_at: Option<DateTime<Utc>>,
     /// Previous epochs (receive key only) and when each is deleted (§6.5:
     /// 16 days).
     pub retired: Vec<(EpochState, DateTime<Utc>)>,
     /// Rekeys answered and waiting for `hs.fin` (§6.5), each with the inner
-    /// id of the `hs.init` it answers.
-    pub awaiting: Vec<(ResponderState, String)>,
+    /// id of the `hs.init` it answers and the id of the epoch it was
+    /// answered from.
+    pub awaiting: Vec<(ResponderState, String, [u8; EPOCH_ID_SIZE])>,
     /// Relay `msg_id`s handled, and when (§8.2, kept 16 days).
     pub seen: BTreeMap<String, DateTime<Utc>>,
     /// Inner `id`s handled from the vault, and until when they are kept
@@ -383,7 +401,7 @@ impl DeviceState {
     fn capacity(&self) -> usize {
         let outbox: usize = self.outbox.iter().map(|o| o.payload.len() * 4 / 3 + o.kind.len() + 96).sum();
         let kinds: usize = self.asked_kinds.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
-        let epochs = (1 + self.retired.len() + self.awaiting.len()) * (EPOCH_JSON + 256);
+        let epochs = (2 + self.retired.len() + self.awaiting.len()) * (EPOCH_JSON + 256);
         // Stored as a JSON string: escaping at most doubles compact JSON
         // (it holds no raw control characters; U+2028 is 3 bytes, 6 escaped).
         let inbox: usize = self.inbox.iter().map(|i| (i.body.len() + i.id.len() + i.kind.len() + 512) * 2 + 32).sum();
@@ -414,7 +432,7 @@ impl DeviceState {
         let awaiting_parts: Vec<Zeroizing<String>> = self
             .awaiting
             .iter()
-            .map(|(r, init)| {
+            .map(|(r, init, base)| {
                 Zeroizing::new(
                     Builder::with_capacity(EPOCH_JSON + 256 + init.len())
                         .raw("pending", &epoch_json(&r.pending))
@@ -423,6 +441,7 @@ impl DeviceState {
                         .base64("sender", r.sender.as_bytes())
                         .string("since", &format_ts(r.since))
                         .string("init", init)
+                        .base64("base", base)
                         .finish(),
                 )
             })
@@ -525,10 +544,20 @@ impl DeviceState {
             }
             b = b.raw("access_end", &e.uint("attempts", u64::from(p.attempts)).finish());
         }
+        b = b.raw("epoch", &epoch).bool("epoch_confirmed", self.epoch_confirmed);
+        if let Some((e, since)) = &self.confirmed {
+            let c = Zeroizing::new(Builder::with_capacity(EPOCH_JSON + 96).raw("epoch", &epoch_json(e)).string("since", &format_ts(*since)).finish());
+            b = b.raw("confirmed", &c);
+        }
+        if let Some(id) = &self.confirmed_gone {
+            b = b.base64("confirmed_gone", id);
+        }
+        if let Some(t) = self.confirm_queued_at {
+            b = b.string("confirm_queued_at", &format_ts(t));
+        }
         let capacity = self.capacity();
         let out = Zeroizing::new(
-            b.raw("epoch", &epoch)
-                .raw("retired", &retired)
+            b.raw("retired", &retired)
                 .raw("awaiting", &awaiting)
                 .raw("seen", &times(&self.seen))
                 .raw("seen_inner", &times(&self.seen_inner))
@@ -624,6 +653,33 @@ impl DeviceState {
         // Checked as it is read: a chain that doesn't check is never used.
         vault.keys()?;
         let epoch = parse_epoch(&o.object("epoch", 1).map_err(c)?, 1)?;
+        // §6.3.1's fields: none before version 3, and its confirmation
+        // always from 3 on.
+        const CONFIRM_FIELDS: [&str; 4] = ["epoch_confirmed", "confirmed", "confirmed_gone", "confirm_queued_at"];
+        let (epoch_confirmed, confirmed, confirmed_gone, confirm_queued_at) = if version < 3 {
+            if CONFIRM_FIELDS.iter().any(|n| o.has(n)) {
+                return Err(StoreError::Corrupt);
+            }
+            (false, None, None, None)
+        } else {
+            let confirmed = match o.get("confirmed") {
+                None => None,
+                Some(_) => {
+                    let x = o.object("confirmed", 1).map_err(c)?;
+                    Some((parse_epoch(&x.object("epoch", 2).map_err(c)?, 2)?, time(&x, "since")?))
+                }
+            };
+            let queued = match o.opt_string("confirm_queued_at").map_err(c)? {
+                None => None,
+                Some(t) => Some(parse_ts(&t).ok_or(StoreError::Corrupt)?),
+            };
+            let gone = if o.has("confirmed_gone") {
+                Some(o.base64("confirmed_gone", Some(EPOCH_ID_SIZE)).map_err(c)?.try_into().map_err(|_| StoreError::Corrupt)?)
+            } else {
+                None
+            };
+            (o.bool("epoch_confirmed").map_err(c)?, confirmed, gone, queued)
+        };
         // Absent (a state stored before F3) is none.
         let retired = list(&o, "retired", |r| Ok((parse_epoch(&r.object("epoch", 1).map_err(c)?, 1)?, time(r, "until")?)))?;
         let awaiting = list(&o, "awaiting", |r| {
@@ -634,8 +690,25 @@ impl DeviceState {
                 sender: verifying(r, "sender")?,
                 since: time(r, "since")?,
             };
-            Ok((state, r.string("init").map_err(c)?))
+            // Before version 3, a rekey was answered only from the current
+            // epoch.
+            let base = if version < 3 {
+                if r.has("base") {
+                    return Err(StoreError::Corrupt);
+                }
+                epoch.id
+            } else {
+                r.base64("base", Some(EPOCH_ID_SIZE)).map_err(c)?.try_into().map_err(|_| StoreError::Corrupt)?
+            };
+            Ok((state, r.string("init").map_err(c)?, base))
         })?;
+        // Before version 3, a waiting answer means an hs.init came under the
+        // current epoch, which §6.3.1 counts as confirming it (as this
+        // version does, before it answers): read as confirmed, so at its
+        // hs.fin the current epoch is kept as the confirmed one. With none
+        // waiting nothing shows it: unconfirmed, until the vault's next
+        // message under it.
+        let epoch_confirmed = epoch_confirmed || (version < 3 && !awaiting.is_empty());
         // Absent (a state stored before access sessions) is none. One that
         // doesn't read is not dropped (that would lift the ordering rule it
         // enforces), nor does it make the whole state corrupt.
@@ -664,6 +737,10 @@ impl DeviceState {
             device_id: o.opt_string("device_id").map_err(c)?,
             vault_id: o.opt_string("vault_id").map_err(c)?,
             epoch,
+            epoch_confirmed,
+            confirmed,
+            confirmed_gone,
+            confirm_queued_at,
             retired,
             awaiting,
             seen: times(&o, "seen")?,
