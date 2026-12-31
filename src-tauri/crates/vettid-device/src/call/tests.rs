@@ -523,6 +523,35 @@ async fn a_confirmation_that_times_out_gives_the_offer_back() {
     assert_eq!(offer.unwrap().call_id(), parts.id);
 }
 
+/// A reading the vault refuses in a way that may pass (its `internal`,
+/// `rate_limited` or `unavailable`, or a held vault) gives the offer back
+/// too.
+#[tokio::test]
+async fn a_confirmation_gives_the_offer_back_only_when_it_may_pass() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store);
+    let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let c = Caller::new();
+    let parts = OfferParts::new(&c, vault.principal().ik.to_bytes());
+    // Every code this module names, and an unknown one: only those that
+    // may pass give the offer back. The held vault last: the access learns
+    // the hold.
+    // (`not_found` reads as a connection gone.)
+    let mut codes: Vec<(&str, CallError, bool)> = KNOWN_CODES
+        .iter()
+        .map(|c| (*c, if *c == "not_found" { CallError::NotCallable } else { CallError::Vault(c) }, matches!(*c, "internal" | "rate_limited" | "unavailable")))
+        .collect();
+    codes.push(("gone_fishing", CallError::Vault("other"), false));
+    codes.push((OWNER_CHECK_REQUIRED, CallError::Held, true));
+    for (code, want, back) in codes {
+        let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+        let (got, _) = tokio::join!(got.unwrap().confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error(code), "{}"));
+        let e = got.unwrap_err();
+        assert_eq!(e.error, want, "{code}");
+        assert_eq!(e.again.is_some(), back, "the offer back: {code}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What is printed.
 
