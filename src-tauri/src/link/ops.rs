@@ -285,7 +285,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         let stored = self.session.last_request_id().map(str::to_string);
         // A sleep during the wait: found before the answer counts.
         self.check_gap(Utc::now());
-        self.drain_held().await;
+        self.drain_held();
         let out = match r {
             Ok(m) => {
                 self.reachable = true;

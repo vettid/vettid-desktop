@@ -309,3 +309,66 @@ async fn the_grant_wait_takes_the_calls_messages_too() {
     assert!(ev.iter().any(|e| matches!(e, CallEvent::Ended { call_id: c, cause: Cause::Peer(Reason::Hangup) } if *c == call_id)), "{ev:?}");
     assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
 }
+
+/// The calls' messages an operation's wait collects are kept, not acted
+/// on there (its limit, or End session, may drop it mid-wait): the next
+/// round takes them, before its own batch.
+#[tokio::test]
+async fn an_operations_wait_keeps_the_calls_messages_for_the_next_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    let call_id = with_a_call(&vault, &mut link).await;
+    vault.event("call.end", &end_body(&call_id), Utc::now());
+    vault.event("message.new", MSG, Utc::now());
+    let _ = link.take_inbound();
+    link.read_status_in_test().await;
+    assert_eq!(link.calls_later.len(), 1, "the call.end, kept");
+    assert!(link.calls.holds_call(), "not acted on in the wait");
+    assert!(link.calls.take_events().is_empty());
+    assert_eq!(link.collect().await, Collected::Ok);
+    assert!(link.calls_later.is_empty());
+    let ev = link.calls.take_events();
+    assert!(ev.iter().any(|e| matches!(e, CallEvent::Ended { call_id: c, cause: Cause::Peer(Reason::Hangup) } if *c == call_id)), "{ev:?}");
+    assert_eq!(link.take_inbound().messages.len(), 1, "the message went to the views, once");
+}
+
+/// While a failed round's backoff runs, the calls get a round of their
+/// own every second (a keep-alive, a ring's end, a read's limit); the
+/// relay isn't asked meanwhile.
+#[tokio::test]
+async fn the_calls_tick_while_a_failed_round_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    let _ = with_a_call(&vault, &mut link).await;
+    vault.offline(true);
+    let before = link.calls_rounds;
+    let slot = std::sync::Arc::new(Mutex::new(Some(link)));
+    let task = {
+        let slot = slot.clone();
+        // A round at 3 s fails; its backoff is 6 s, so no other collect
+        // before 10 s: the calls' own rounds at about 4 s and 5 s.
+        tokio::spawn(async move { collect_loop(&slot, std::time::Duration::from_secs(3), |_, _| {}).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(5500)).await;
+    task.abort();
+    let _ = task.await;
+    let l = slot.lock().await;
+    let l = l.as_ref().unwrap();
+    assert!(l.calls.holds_call());
+    assert!(l.calls_rounds >= before + 3, "the calls' rounds: {} in 5.5 s", l.calls_rounds - before);
+}
+
+/// A denial in a batch doesn't drop what comes after it: the batch is
+/// taken whole, then the wait ends.
+#[tokio::test]
+async fn a_denial_takes_its_whole_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = FakeVault::paired(dir.path());
+    link.read_status_in_test().await;
+    vault.deny_on_request();
+    let deadline = format_ts(Utc::now() + TimeDelta::minutes(10));
+    vault.after_request(fake::AfterRequest::Hold(format!(r#"{{"deadline":"{deadline}","waiting":{{"messages":1,"requests":0,"calls":0,"other":0}}}}"#)));
+    let r = link.request_access(|| {}, || false).await;
+    assert!(matches!(r, Err(RequestFailed::Denied)), "{r:?}");
+    assert!(matches!(link.access.vault(), VaultState::Held { .. }), "the hold after the denial was taken");
+}

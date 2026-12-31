@@ -232,6 +232,14 @@ async fn the_level_is_read_once_per_unlock() {
     levels.forget();
     assert_eq!(levels.known(&b), None);
 
+    // Asked with no unlock_id known, answered once one is: used, not kept
+    // under the new one.
+    let ask = levels.ask(&Access::new());
+    let mut later = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let (got, _) = tokio::join!(s.request_expiring(&mut store, TYPE_CALL_LIST, LEVEL_LIST, REQUEST_TIMEOUT, REQUEST_TTL), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    assert_eq!(levels.answered(ask, &mut later, &got.unwrap()), Ok(CallLevel::Form2));
+    assert_eq!(levels.known(&later), None, "not kept under an unlock it wasn't asked under");
+
     // No unlock_id known: used once, not kept.
     let mut none = Access::new();
     let (got, _) = tokio::join!(level(&mut levels, &mut none, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));

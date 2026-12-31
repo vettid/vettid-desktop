@@ -497,7 +497,7 @@ impl Incoming {
     }
 }
 
-/// Why [`Incoming::confirm`] didn't confirm the caller, and, when only the
+/// Why [`Incoming::confirmed`] didn't confirm the caller, and, when only the
 /// reading failed, the offer to try again with.
 #[derive(Debug)]
 pub struct NotConfirmed {

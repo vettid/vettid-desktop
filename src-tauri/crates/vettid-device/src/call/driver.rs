@@ -90,9 +90,9 @@ use vettid_vms::strict_json;
 use zeroize::Zeroizing;
 
 use super::engine::{
-    self, Action, CallEngine, Cause, Established, NotAnswered, Now, SdpCheck, UpdateEvent, MAX_RINGING, START_GIVE_UP, TYPE_ANSWER, TYPE_END, TYPE_KEEPALIVE, TYPE_OFFER, UPDATE_GRACE,
+    self, Action, CallEngine, Cause, Established, NotAnswered, Now, Reason, SdpCheck, UpdateEvent, MAX_RINGING, START_GIVE_UP, TYPE_ANSWER, TYPE_END, TYPE_KEEPALIVE, TYPE_OFFER, UPDATE_GRACE,
 };
-use super::{valid_connection_id, CallError, CallLevel, CallLevels, Incoming, LevelAsk, Outgoing, PeerAsk, LEVEL_LIST};
+use super::{valid_connection_id, CallError, CallLevel, CallLevels, Incoming, LevelAsk, NotConfirmed, Outgoing, PeerAsk, LEVEL_LIST};
 use crate::access::{Access, VaultState, STATUS_EXP_MARGIN};
 use crate::pairing::Clock;
 use crate::session::{CallRequest, CallSend, Session, SessionError, REQUEST_TIMEOUT};
@@ -182,6 +182,10 @@ pub enum CallEvent {
     /// The answer, confirmed, wasn't made ([`CallEngine::answer`]); unless
     /// [`NotAnswered::NotWaiting`], the call rings on.
     NotAnswered { call_id: String, why: NotAnswered },
+    /// The read before answering didn't come through (it never went, had
+    /// no answer in time, or the reading may pass later): nothing was
+    /// answered, and the call rings on, to be answered again.
+    NotConfirmed { call_id: String, why: CallError },
     /// The call is set up: its key and the peer's SDP.
     Connected { call_id: String, established: Established },
     /// The peer's candidates (a `call.ice` body).
@@ -203,6 +207,7 @@ impl std::fmt::Debug for CallEvent {
             Self::PlacedAgain { call_id, new_call_id } => write!(f, "PlacedAgain({call_id} -> {new_call_id})"),
             Self::PeerRinging { call_id } => write!(f, "PeerRinging({call_id})"),
             Self::NotAnswered { call_id, why } => write!(f, "NotAnswered({call_id}, {why:?})"),
+            Self::NotConfirmed { call_id, why } => write!(f, "NotConfirmed({call_id}, {why:?})"),
             Self::Connected { call_id, .. } => write!(f, "Connected({call_id})"),
             Self::Candidates { call_id, .. } => write!(f, "Candidates({call_id})"),
             Self::UpdateEvent { call_id, event } => write!(f, "UpdateEvent({call_id}, {event:?})"),
@@ -543,6 +548,7 @@ impl CallDriver {
             .map(|(id, _, body, _)| Action::RetransmitUpdate { id, body })
             .collect();
         out.extend(again);
+        self.drop_withdrawn();
         // Reads with no answer in time, and offers whose ring is over.
         let over = self.take_reads(|r| {
             passed(r.until, now)
@@ -556,6 +562,12 @@ impl CallDriver {
         }
         out.extend(self.engine.tick(now));
         self.run(access, s, store, out).await;
+    }
+
+    /// Whether `m` is the calls' ([`CallDriver::on_message`] would take
+    /// it): an answer to a read waiting or given up, or a `call.*` type.
+    pub fn claims(&self, m: &Inner) -> bool {
+        m.kind.starts_with("call.") || m.response.as_ref().is_some_and(|r| self.reads.iter().any(|x| x.id == r.re) || self.gone.contains(&r.re))
     }
 
     /// A message a collect or a tend returned, after [`Access::observe`].
@@ -697,7 +709,7 @@ impl CallDriver {
             For::Confirm { incoming, .. } => {
                 let call_id = incoming.call_id().to_owned();
                 match (*incoming).confirmed(access, Err(why)) {
-                    Err(not) => self.engine.not_confirmed(&call_id, not),
+                    Err(not) => self.not_confirmed(call_id, not),
                     Ok(_) => Vec::new(),
                 }
             }
@@ -707,6 +719,27 @@ impl CallDriver {
                 Vec::new()
             }
         }
+    }
+
+    /// The read before answering `call_id` didn't confirm its caller
+    /// ([`CallEngine::not_confirmed`]): if it rings on, the screen is told.
+    fn not_confirmed(&mut self, call_id: String, not: NotConfirmed) -> Vec<Action> {
+        let why = not.error.clone();
+        let rings_on = not.again.is_some() && self.engine.ringing().any(|c| c == call_id);
+        let out = self.engine.not_confirmed(&call_id, not);
+        if rings_on {
+            self.event(CallEvent::NotConfirmed { call_id, why });
+        }
+        out
+    }
+
+    /// Give up the reads of a call the member placed and no longer wants:
+    /// placed silently not at all.
+    fn drop_withdrawn(&mut self) {
+        self.take_reads(|r| match &r.what {
+            For::Place { wanted, .. } | For::Level { then: Then::Place(wanted), .. } => !wanted.wish.stands(),
+            _ => false,
+        });
     }
 
     /// The answer `m` to `read`: acted on if what it is for still stands.
@@ -751,7 +784,7 @@ impl CallDriver {
                         Ok(actions) => out.extend(actions),
                         Err(why) => self.event(CallEvent::NotAnswered { call_id, why }),
                     },
-                    Err(not) => out.extend(self.engine.not_confirmed(&call_id, not)),
+                    Err(not) => out.extend(self.not_confirmed(call_id, not)),
                 }
             }
             For::Place { ask, wanted } => out.extend(self.placed(access, s, &ask, wanted, m)),
@@ -788,6 +821,7 @@ impl CallDriver {
         if !self.session {
             return Err(CallError::NoSession);
         }
+        self.drop_withdrawn();
         if self.engine.outgoing().is_some() || self.engine.active().is_some() || self.placing.is_some() || self.reads.iter().any(|r| r.slot == Slot::Place) {
             return Err(CallError::Busy);
         }
@@ -836,16 +870,14 @@ impl CallDriver {
                 return Vec::new();
             }
         };
-        if self.engine.outgoing().is_some() || self.engine.active().is_some() || self.placing.is_some() {
-            self.event(CallEvent::NotPlaced { why: CallError::Busy });
-            return Vec::new();
-        }
         let now = self.now();
         let Ok(call_id) = new_ulid(now.wall) else {
             self.event(CallEvent::NotPlaced { why: CallError::Invalid });
             return Vec::new();
         };
-        // The engine checks the session and the SDP.
+        // The engine checks the session, the SDP, and that no other call
+        // is placed or set up here (`Busy`). (`placing` is set only here,
+        // and `place` refuses while it is.)
         match self.engine.place(&wanted.device, &to, &call_id, wanted.media, &wanted.sdp, now) {
             Ok(out) => {
                 let Wanted { device, media, sdp, wish, .. } = wanted;
@@ -962,6 +994,11 @@ impl CallDriver {
             p.wish.withdraw();
         }
         let out = self.engine.hang_up(call_id);
+        // Refused and being placed again: it ends now, as hung up.
+        if !self.take_reads(|r| r.slot == Slot::PlaceAgain && r.call.as_deref() == Some(call_id)).is_empty() {
+            self.event(CallEvent::Ended { call_id: call_id.to_owned(), cause: Cause::Local(Reason::Hangup) });
+        }
+        self.drop_withdrawn();
         self.run(access, s, store, out).await;
     }
 

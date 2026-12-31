@@ -648,6 +648,13 @@ pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     /// shared so a test can read them during a request's wait.
     #[cfg(test)]
     logged_refusals: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// The calls' rounds run ([`Link::calls_round`]), for the tests.
+    #[cfg(test)]
+    calls_rounds: usize,
+    /// The calls' messages an operation's wait collected
+    /// ([`Link::drain_held`]), oldest first: the driver takes them at the
+    /// next round, outside any operation (at most [`CALLS_LATER_KEEP`]).
+    calls_later: std::collections::VecDeque<vettid_vms::envelope::Inner>,
     /// The calls (CALLS-PLAN §14.4 DC1): every message that comes in goes
     /// to it after [`Access::observe`] and before the views. No command
     /// places or answers a call yet (DC3), and its SDP check refuses every
@@ -758,6 +765,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             kept_now: None,
             #[cfg(test)]
             logged_refusals: Arc::default(),
+            #[cfg(test)]
+            calls_rounds: 0,
+            calls_later: std::collections::VecDeque::new(),
             calls: CallDriver::new(no_sdp_yet),
         }
     }
@@ -828,9 +838,25 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// the kept send early; [`Link::route`] drops responses. Until then the
     /// kept send is settled by its retry, or forgotten past its `exp` plus
     /// `ops::KEPT_MARGIN`.
-    async fn drain_held(&mut self) {
-        let held = self.session.take_held();
-        self.take_in(held, true).await;
+    ///
+    /// An operation's limit, or End session, may drop it in the middle of a
+    /// wait, so the calls' messages ([`CallDriver::claims`]) aren't acted
+    /// on here, where the driver would deposit: they are kept for the next
+    /// round ([`Link::calls_round`]), before its own batch.
+    fn drain_held(&mut self) {
+        for m in self.session.take_held() {
+            let e = self.access.observe(&mut self.session, &mut self.store, &m);
+            self.noted(&e);
+            if self.calls.claims(&m) {
+                if self.calls_later.len() >= CALLS_LATER_KEEP {
+                    log::warn!("link: too many call messages kept for the next round; the oldest is dropped");
+                    self.calls_later.pop_front();
+                }
+                self.calls_later.push_back(m);
+            } else {
+                self.route(&m);
+            }
+        }
     }
 
     /// What came in, in order: each to [`Access::observe`], then to the
@@ -863,9 +889,28 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// The calls follow this link's session (`live`: as the screen shows
     /// it), and their deadlines due are applied. Nothing waits for the
     /// network: their reads' answers come with the collects.
+    /// The calls' messages an operation's wait kept ([`Link::drain_held`])
+    /// are taken first.
     async fn calls_round(&mut self, live: bool) {
+        #[cfg(test)]
+        {
+            self.calls_rounds += 1;
+        }
         self.calls.set_session(&mut self.access, &mut self.session, &mut self.store, live).await;
+        while let Some(m) = self.calls_later.pop_front() {
+            if !self.calls.on_message(&mut self.access, &mut self.session, &mut self.store, &m).await {
+                self.route(&m);
+            }
+        }
         self.calls.tick(&mut self.access, &mut self.session, &mut self.store, Now::read(Utc::now())).await;
+    }
+
+    /// A round of the calls alone, with no collect: [`collect_loop`] runs
+    /// one every [`TICK_EVERY`] while it waits after a failed round and the
+    /// calls need a tick (a keep-alive, a ring's end, a read's limit).
+    pub async fn calls_tick(&mut self) {
+        let live = self.views_live(Utc::now());
+        self.calls_round(live).await;
     }
 
     /// After a collect that got through, with a live session: the sweep of
@@ -1223,7 +1268,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
         let r = self.status_once().await;
         self.reachable = r.as_ref().err().is_none_or(answered);
-        self.drain_held().await;
+        self.drain_held();
     }
 
     /// `Open`, but the vault hasn't confirmed it within [`STALE_AFTER`]:
@@ -1299,7 +1344,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             }
             let r = self.status_once().await;
             self.reachable = r.as_ref().err().is_none_or(answered);
-            self.drain_held().await;
+            self.drain_held();
         }
         refusal(self.vault_now(Utc::now()))
     }
@@ -1329,7 +1374,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         }
         let r = self.status_once().await.map(drop);
         self.reachable = r.as_ref().err().is_none_or(answered);
-        self.drain_held().await;
+        self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
         // Whatever this handled, live session or not.
@@ -1361,7 +1406,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             Err(e) => Err(e),
         };
         self.reachable = r.as_ref().err().is_none_or(answered);
-        self.drain_held().await;
+        self.drain_held();
         self.status_if_wanted().await;
         self.note_refused().await;
         // Whatever this handled, live session or not.
@@ -1541,18 +1586,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     if !msgs.is_empty() {
                         self.vault_answered();
                     }
-                    let mut granted = false;
+                    let (mut granted, mut denied) = (false, false);
+                    // The whole batch is taken, a denial's included: what
+                    // comes after it is not lost.
                     for m in &msgs {
                         let e = self.take_one(m, true).await;
                         match e {
                             Ok(Some(AccessEvent::Granted(_))) => granted = true,
                             // A denial from before this request's answer is
                             // about an earlier one.
-                            Ok(Some(AccessEvent::Denied)) if !granted && m.ts >= answered_at => {
-                                return Err(if self.access.active_at(Utc::now()) { RequestFailed::DeniedWhileLive } else { RequestFailed::Denied });
-                            }
+                            Ok(Some(AccessEvent::Denied)) if !granted && m.ts >= answered_at => denied = true,
                             _ => {}
                         }
+                    }
+                    if denied {
+                        return Err(if self.access.active_at(Utc::now()) { RequestFailed::DeniedWhileLive } else { RequestFailed::Denied });
                     }
                     if self.unlinked() {
                         return Err(RequestFailed::Unlinked);
@@ -1991,21 +2039,37 @@ pub async fn collect_loop<T: Transport, C: Clock>(
 ) {
     let mut wait = every;
     let mut failed = false;
+    // The calls need a tick (as the last round left them).
+    let mut ticking = false;
     // Listened to from the start (only while a session is live: see
     // `PumpHandle::wait_queued`).
     let mut pump: Option<PumpHandle> = link.lock().await.as_ref().and_then(|l| l.pump.clone());
     loop {
+        let mut left = wait;
+        let mut queued = false;
         if failed {
             tokio::time::sleep(ROUND_PAUSE).await;
-        }
-        let left = if failed { wait.saturating_sub(ROUND_PAUSE) } else { wait };
-        let queued = match &pump {
-            Some(p) => p.wait_queued(left).await,
-            None => {
-                tokio::time::sleep(left).await;
-                false
+            left = left.saturating_sub(ROUND_PAUSE);
+            // No collect before the backoff is over, but the calls' time
+            // runs on: a round of the calls alone every second while they
+            // need one (a keep-alive, a ring's end, a read's limit).
+            while ticking && !left.is_zero() {
+                if let Ok(mut slot) = link.try_lock() {
+                    let Some(l) = slot.as_mut() else { return };
+                    l.calls_tick().await;
+                    ticking = l.calls.needs_tick();
+                }
+                let slice = left.min(TICK_EVERY);
+                if wait_queued(&pump, slice).await {
+                    queued = true;
+                    break;
+                }
+                left -= slice;
             }
-        };
+        }
+        if !queued {
+            queued = wait_queued(&pump, left).await;
+        }
         let (batch, snap) = {
             let mut slot = if queued {
                 link.lock().await
@@ -2021,12 +2085,30 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
             let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
             failed = matches!(c, Collected::Failed { .. });
-            wait = round_wait(wait, c, every, l.calls.needs_tick());
+            ticking = l.calls.needs_tick();
+            wait = round_wait(wait, c, every, ticking);
             (l.take_inbound(), l.snapshot(Utc::now()))
         };
         deliver(batch, snap);
     }
 }
+
+/// Wait up to `d` for the collecting task to queue something (just `d`
+/// with none): whether it did.
+async fn wait_queued(pump: &Option<PumpHandle>, d: std::time::Duration) -> bool {
+    match pump {
+        Some(p) => p.wait_queued(d).await,
+        None => {
+            tokio::time::sleep(d).await;
+            false
+        }
+    }
+}
+
+/// The calls' messages an operation's wait may keep for the next round
+/// ([`Link::drain_held`]); past it the oldest is dropped (chosen: far more
+/// than a call's messages between two rounds).
+pub const CALLS_LATER_KEEP: usize = 256;
 
 /// The least wait after a failed round of [`collect_loop`].
 pub const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);

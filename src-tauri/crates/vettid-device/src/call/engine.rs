@@ -12,9 +12,9 @@
 //! rings for none at any other level, and the desktop sends no form 1 and
 //! takes none.
 //!
-//! The parties come only from [`super::Outgoing::place`] and
-//! [`super::Incoming::check_offer`], which read the connection from this
-//! device's vault; the engine takes them, never keys of its own choosing.
+//! The parties come only from [`super::Outgoing::placed`] and
+//! [`super::Incoming::checked`], which check the connection read from
+//! this device's vault; the engine takes them, never keys of its own choosing.
 //! A call's ICE configuration is verified under the vault key the driver
 //! gives with each message ([`crate::session::Session::vault_ik`], the
 //! vault's current key, §10.10), so a rotation of the vault's key while a
@@ -629,7 +629,8 @@ fn ice_of(b: &Object<'_>, vault_ik: &[u8; IK_SIZE], call_id: &str, now: Now) -> 
 
 /// What a `call.offer` event carries for its check: the connection it
 /// names, and the offer's share. The driver passes [`OfferFields::share`]
-/// to [`super::Incoming::check_offer`] with [`OfferFields::connection_id`],
+/// to [`super::Incoming::checked`], at the answer of the read
+/// [`super::Incoming::ask`] made for [`OfferFields::connection_id`],
 /// then the result to [`CallEngine::on_offer`] with the same event.
 pub struct OfferFields {
     connection_id: String,
@@ -776,7 +777,7 @@ impl CallEngine {
     // The calling device.
 
     /// Place a call `to` a connection, with its parties as
-    /// [`super::Outgoing::place`] read them just now, a fresh `call_id` (a
+    /// [`super::Outgoing::placed`] checked them just now, a fresh `call_id` (a
     /// ULID) and this device's `sdp`. One call at a time:
     /// [`CallError::Busy`] while one is placed or answered here; none
     /// without a live access session ([`CallError::NoSession`]).
@@ -1007,7 +1008,8 @@ impl CallEngine {
     /// with the vault's current key ([`crate::session::Session::vault_ik`]).
     /// The deadlines due are applied first. `call.offer` is not handled
     /// here: check it ([`offer_fields`], then
-    /// [`super::Incoming::check_offer`], which reads its connection) and
+    /// [`super::Incoming::ask`], then [`super::Incoming::checked`] at the
+    /// answer of its connection's read) and
     /// pass it to [`CallEngine::on_offer`].
     pub fn on_message(&mut self, m: &Inner, vault_ik: &[u8; IK_SIZE], now: Now) -> Vec<Action> {
         let mut out = self.tick(now);
@@ -1160,7 +1162,7 @@ impl CallEngine {
     }
 
     /// A `call.offer` event `m`, received at `received`, and the offer as
-    /// [`super::Incoming::check_offer`] checked it from that event (rule 6
+    /// [`super::Incoming::checked`] checked it from that event (rule 6
     /// and the signatures, against the connection read just now), with
     /// the vault's current key. The deadlines due are applied first; then
     /// it rings, or nothing happens and nothing is sent.
@@ -1215,7 +1217,8 @@ impl CallEngine {
     }
 
     /// The member chose to answer `call_id`: its offer, for the driver to
-    /// confirm ([`super::Incoming::confirm`] reads the connection again)
+    /// confirm ([`super::Incoming::confirm_ask`] reads the connection
+    /// again, [`super::Incoming::confirmed`] checks its answer)
     /// and then pass to [`CallEngine::answer`], or, if that fails, to
     /// [`CallEngine::not_confirmed`]. `None` for a call that doesn't ring
     /// here, whose ring is over, is being confirmed already, or can't be
@@ -1237,7 +1240,7 @@ impl CallEngine {
         }
     }
 
-    /// [`super::Incoming::confirm`] didn't confirm `call_id`'s caller.
+    /// [`super::Incoming::confirmed`] didn't confirm `call_id`'s caller.
     /// When the reading may pass ([`NotConfirmed::again`]), it rings on
     /// and the member can answer again. Otherwise it ends: a contact whose
     /// key changed ([`CallError::Refused`]) can't be encrypted to
@@ -1264,7 +1267,7 @@ impl CallEngine {
 
     /// The member answers with this device's `sdp`, with the `offer`
     /// confirmed ([`CallEngine::take_ringing`], then
-    /// [`super::Incoming::confirm`]). The answer is sent and the call set
+    /// [`super::Incoming::confirmed`]). The answer is sent and the call set
     /// up, or, if it can't be encrypted, `call.end{not_encrypted}` is sent
     /// instead. [`NotAnswered`] says why nothing was done.
     pub fn answer(&mut self, device: &SigningKey, offer: VerifiedOffer, sdp: &str, now: Now) -> Result<Vec<Action>, NotAnswered> {

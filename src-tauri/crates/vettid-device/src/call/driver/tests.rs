@@ -653,7 +653,8 @@ async fn an_answer_whose_read_never_went_rings_on() {
     let n = r.faults.lock().unwrap().deposits_seen;
     r.faults.lock().unwrap().deposit = Some(n);
     on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
-    assert!(r.d.take_events().is_empty(), "it rings on");
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::NotConfirmed { call_id, why: CallError::Session(_) }] if call_id == CALL_IN), "it rings on, and says so: {ev:?}");
     assert!(r.d.reads.is_empty(), "given up at once");
     // It rings on: answered again, it goes.
     on!(r.answer(&own_device(), CALL_IN, SDP_OWN)).await.unwrap();
@@ -910,8 +911,13 @@ async fn a_call_withdrawn_during_its_read_isnt_placed() {
     on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &wish)).await.unwrap();
     let req = receive(&mut r.vault).await;
     wish.withdraw();
-    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
-    pump!(r).await;
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.reads.is_empty() && !r.d.needs_tick(), "dropped at the tick");
+    let late = response(&req, Status::Ok, &connection(&peer()));
+    assert!(r.d.claims(&late), "its late answer is still the calls'");
+    deposit(&mut r.vault, late).await;
+    let views = pump!(r).await;
+    assert!(views.is_empty());
     assert!(r.d.take_events().is_empty());
     assert_eq!(r.vault.waiting(), 0, "no call.start");
     assert!(r.d.placing.is_none() && !r.d.needs_collect());
@@ -1281,6 +1287,151 @@ async fn the_sweep_runs_again_once_no_call_is_here() {
     assert!(r.d.swept());
     assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_END]);
     assert_eq!(ended(&r.d.take_events()), [(STALE_A, &Cause::Stale(Reason::Failed))]);
+}
+
+/// A sweep whose answer comes once a call is here isn't done: it is
+/// asked again, with a fresh `call.list`, once no call is here.
+#[tokio::test]
+async fn a_sweep_skipped_by_a_call_isnt_done() {
+    let mut r = rig().await;
+    on!(r.sweep()).await;
+    let req = receive(&mut r.vault).await;
+    ringing(&mut r, CALL_IN).await;
+    deposit(&mut r.vault, response(&req, Status::Ok, &list(&[(STALE_A, "in", "active", "dev-1")]))).await;
+    pump!(r).await;
+    assert!(!r.d.swept(), "skipped, not done");
+    assert_eq!(r.d.sweep, Sweep::Due { not_before: None });
+    assert_eq!(r.vault.waiting(), 0, "nothing ended");
+    on!(r.decline(CALL_IN)).await;
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_END]);
+    on!(r.sweep()).await;
+    let again = receive(&mut r.vault).await;
+    assert_eq!(again.kind, TYPE_CALL_LIST);
+    assert_ne!(again.id, req.id, "a fresh call.list");
+}
+
+/// `unsupported_type` (no calls at this vault) and `bad_request` end the
+/// sweep for good.
+#[tokio::test]
+async fn a_sweep_the_vault_cant_answer_ends_for_good() {
+    for code in ["unsupported_type", "bad_request"] {
+        let mut r = rig().await;
+        on!(r.sweep()).await;
+        answer(&mut r.vault, TYPE_CALL_LIST, error(code), "{}").await;
+        pump!(r).await;
+        assert!(r.d.swept(), "{code}");
+        r.clock.at(2 * SWEEP_RETRY.num_seconds());
+        on!(r.sweep()).await;
+        assert_eq!(r.vault.waiting(), 0, "{code}: not asked again");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reads and the member's choices.
+
+/// While a placed call's read waits, another place is refused (`Busy`);
+/// once the member withdrew the first, a new one goes at once, and the
+/// first read's late answer places nothing.
+#[tokio::test]
+async fn a_place_while_its_read_waits_is_busy_until_withdrawn() {
+    let mut r = rig().await;
+    let wish = CallWish::new();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &wish)).await.unwrap();
+    let first = receive(&mut r.vault).await;
+    let next = CallWish::new();
+    assert!(matches!(on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &next)).await, Err(CallError::Busy)));
+    assert_eq!(r.vault.waiting(), 0, "nothing read for it");
+    wish.withdraw();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &next)).await.unwrap();
+    let second = receive(&mut r.vault).await;
+    assert_eq!(r.d.reads.len(), 1, "the first read is gone");
+    deposit(&mut r.vault, response(&first, Status::Ok, &connection(&peer()))).await;
+    deposit(&mut r.vault, response(&second, Status::Ok, &connection(&peer()))).await;
+    let views = pump!(r).await;
+    assert!(views.is_empty(), "both answers are the calls'");
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::Placing { .. }]), "placed once: {ev:?}");
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_START]);
+}
+
+/// A call set up here while the placed call's read waits: at the read's
+/// answer the call isn't placed (`Busy`).
+#[tokio::test]
+async fn a_call_set_up_meanwhile_isnt_placed_over() {
+    let mut r = rig().await;
+    let wish = CallWish::new();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &wish)).await.unwrap();
+    let req = receive(&mut r.vault).await;
+    answered(&mut r).await;
+    assert!(r.d.engine().active().is_some());
+    r.d.take_events();
+    assert_eq!(kinds(&sent(&mut r.vault).await), [TYPE_ANSWER, TYPE_KEEPALIVE]);
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&peer()))).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::NotPlaced { why: CallError::Busy }]), "{ev:?}");
+    assert_eq!(r.vault.waiting(), 0, "no call.start");
+    assert!(r.d.placing.is_none());
+}
+
+/// The end of access gives up every read and the call being placed; a
+/// hang-up while the call is read again after `bad_request` ends it at
+/// once, and the read's late answer does nothing.
+#[tokio::test]
+async fn end_access_and_hang_up_clear_reads_and_placing() {
+    let mut r = rig().await;
+    let wish = CallWish::new();
+    on!(r.place(&own_device(), CONN, Media::Audio, SDP_OWN, &wish)).await.unwrap();
+    receive(&mut r.vault).await;
+    let m = offer(&r.vault, CALL_IN);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    receive(&mut r.vault).await;
+    assert_eq!(r.d.reads.len(), 2, "the place's and the offer's");
+    on!(r.end_access()).await;
+    assert!(r.d.reads.is_empty() && r.d.placing.is_none());
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::NotPlaced { why: CallError::NoSession }]), "{ev:?}");
+
+    let mut r = rig().await;
+    let wish = CallWish::new();
+    let (first, start) = placed(&mut r, &wish).await;
+    deposit(&mut r.vault, response(&start, error("bad_request"), "{}")).await;
+    pump!(r).await;
+    let req = receive(&mut r.vault).await;
+    assert_eq!(req.kind, TYPE_CONNECTION_GET);
+    assert!(r.d.take_events().is_empty());
+    on!(r.hang_up(&first)).await;
+    assert_eq!(ended(&r.d.take_events()), [(first.as_str(), &Cause::Local(Reason::Hangup))], "ended at once");
+    assert!(r.d.reads.is_empty() && r.d.placing.is_none() && !wish.stands());
+    deposit(&mut r.vault, response(&req, Status::Ok, &connection(&key(8)))).await;
+    let views = pump!(r).await;
+    assert!(views.is_empty());
+    assert!(r.d.take_events().is_empty(), "nothing more");
+    assert_eq!(r.vault.waiting(), 0, "not placed again");
+}
+
+/// At most [`ENDS_KEEP`] `call.end`s that couldn't be stored are kept.
+#[tokio::test]
+async fn at_most_ends_keep_ends_are_kept() {
+    let mut r = rig().await;
+    on!(r.sweep()).await;
+    let req = receive(&mut r.vault).await;
+    let ids: Vec<String> = (10..10 + ENDS_KEEP + 4).map(|i| format!("01JB2Z6V9K3M4N5P6Q7R8S9V{i:02}")).collect();
+    let calls: Vec<(&str, &str, &str, &str)> = ids.iter().map(|id| (id.as_str(), "in", "active", "dev-1")).collect();
+    deposit(&mut r.vault, response(&req, Status::Ok, &list(&calls))).await;
+    let msgs = r.s.poll(&mut r.store).await.unwrap();
+    {
+        let mut failing = Failing { inner: &mut r.store, fail: true };
+        for m in &msgs {
+            let _ = r.a.observe(&mut r.s, &mut failing, m);
+            r.d.on_message(&mut r.a, &mut r.s, &mut failing, m).await;
+        }
+    }
+    assert_eq!(r.d.ends.len(), ENDS_KEEP);
+    on!(r.tick(r.clock.now())).await;
+    assert!(r.d.ends.is_empty() && r.d.swept());
+    assert_eq!(sent(&mut r.vault).await.len(), ENDS_KEEP);
 }
 
 // ---------------------------------------------------------------------------
