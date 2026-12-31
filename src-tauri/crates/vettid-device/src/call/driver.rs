@@ -247,6 +247,9 @@ pub struct CallDriver {
     placing: Option<Placing>,
     /// Each own request's inner id and envelope `exp`, newest last.
     exps: VecDeque<(String, DateTime<Utc>)>,
+    /// Resends of an update that couldn't go out: sent again at each tick
+    /// while their `exp` runs (§10.10 has the answer sent once more).
+    resends: Vec<(String, Zeroizing<String>, DateTime<Utc>)>,
     events: VecDeque<CallEvent>,
     /// What a read collected for the link ([`CallDriver::take_aside`]).
     aside: Vec<Aside>,
@@ -331,6 +334,7 @@ impl CallDriver {
             session: false,
             placing: None,
             exps: VecDeque::new(),
+            resends: Vec::new(),
             events: VecDeque::new(),
             aside: Vec::new(),
             sweep: Sweep::Due { not_before: None },
@@ -418,6 +422,13 @@ impl CallDriver {
 
     /// The time passed: the deadlines due at `now`.
     pub async fn tick<T: Transport, C: Clock>(&mut self, access: &mut Access, s: &mut Session<T, C>, store: &mut impl Persist, now: Now) {
+        // A resend that couldn't go out goes again while its `exp` runs.
+        let again: Vec<Action> = std::mem::take(&mut self.resends)
+            .into_iter()
+            .filter(|(_, _, exp)| now.wall < *exp)
+            .map(|(id, body, _)| Action::RetransmitUpdate { id, body })
+            .collect();
+        self.run(access, s, store, again).await;
         let out = self.engine.tick(now);
         self.run(access, s, store, out).await;
     }
@@ -828,8 +839,12 @@ impl CallDriver {
                         let role = update_seq_role(&body).map_or(UpdateRole::Answer, |(_, r)| r);
                         self.now().wall + update_ttl(role)
                     });
-                    if let Ok(answer) = s.request_at(store, Some(&id), TYPE_UPDATE, &body, SEND_WAIT, exp).await {
-                        let out = self.answered(access, s, &answer);
+                    let r = s.request_at(store, Some(&id), TYPE_UPDATE, &body, SEND_WAIT, exp).await;
+                    if s.last_request_id().is_none() {
+                        // It surely never went: again at the next tick.
+                        self.resends.push((id, body, exp));
+                    } else if let Ok(answer) = &r {
+                        let out = self.answered(access, s, answer);
                         enqueue(&mut queue, &mut next_list, out);
                     }
                     let out = self.held(access, s, store);

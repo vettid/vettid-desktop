@@ -567,6 +567,70 @@ async fn an_update_is_reported_with_its_seq_and_role() {
     assert!(matches!(&ev[..], [CallEvent::UpdateEvent { event: UpdateEvent::OfferAccepted { seq: 1 }, .. }]), "{ev:?}");
 }
 
+/// The peer's `call.update` offer `seq` for `call_id`, as this member's
+/// vault delivers it, open for `window` seconds.
+fn peer_update_offer(vault: &Vault, call_id: &str, seq: u64, window: i64) -> Inner {
+    let parties = Parties { caller: peer_vault().verifying_key().to_bytes(), callee: vault.ik.verifying_key().to_bytes() };
+    let device_sig = vettid_vms::call::sign_update(&peer_device(), UpdateRole::Offer, call_id, seq, Media::Audio, &parties).unwrap();
+    let dik = peer_device().verifying_key().to_bytes();
+    let mut vouched = dik.to_vec();
+    vouched.extend_from_slice(&vettid_vms::call::update_message(UpdateRole::Offer, call_id, seq, Media::Audio, &parties).unwrap());
+    let vault_sig = sign(&peer_vault(), LABEL_VOUCH, &vouched);
+    let now = Utc::now();
+    let body = Builder::new()
+        .string("call_id", call_id)
+        .uint("seq", seq)
+        .string("role", "offer")
+        .string("media", "audio")
+        .string("sdp", "v=0 peer-update")
+        .string("exp", &format_ts(now + TimeDelta::seconds(window)))
+        .string("now", &format_ts(now))
+        .base64("device_ik", &dik)
+        .base64("device_sig", &device_sig)
+        .base64("vault_sig", &vault_sig)
+        .base64("peer_ik", &peer_vault().verifying_key().to_bytes())
+        .finish();
+    event(TYPE_UPDATE, &body)
+}
+
+/// An answer to the peer's update with no `{}` by the offer's `exp` is
+/// rolled back and sent once more under its id; a resend that can't go
+/// out then goes at the next tick, with its first `exp`.
+#[tokio::test]
+async fn a_resend_that_cant_go_out_goes_at_the_next_tick() {
+    let mut r = rig().await;
+    answered(&mut r).await;
+    sent(&mut r.vault).await;
+    r.d.take_events();
+    let m = peer_update_offer(&r.vault, CALL_IN, 1, 20);
+    deposit(&mut r.vault, m).await;
+    pump!(r).await;
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::UpdateEvent { event: UpdateEvent::PeerOffer { seq: 1, .. }, .. }]), "{ev:?}");
+    on!(r.update_answer(&own_device(), CALL_IN, 1, Media::Audio, "v=0 own-answer")).await.unwrap();
+    let first = receive(&mut r.vault).await;
+    assert_eq!((first.kind.as_str(), field(&first.body, "role").as_str()), (TYPE_UPDATE, "answer"));
+    // No `{}` by the offer's exp: rolled back, and the resend fails.
+    let n = r.faults.lock().unwrap().deposits_seen;
+    r.faults.lock().unwrap().deposit = Some(n);
+    r.clock.at(20);
+    on!(r.tick(r.clock.now())).await;
+    let ev = r.d.take_events();
+    assert!(matches!(&ev[..], [CallEvent::UpdateEvent { event: UpdateEvent::AnswerRolledBack { seq: 1 }, .. }]), "{ev:?}");
+    assert_eq!(r.faults.lock().unwrap().deposits_seen, n + 1, "tried once");
+    assert_eq!(r.vault.waiting(), 0);
+    // At the next tick it goes, under its id and with its first exp.
+    r.clock.at(21);
+    on!(r.tick(r.clock.now())).await;
+    let again = sent(&mut r.vault).await;
+    assert_eq!(kinds(&again), [TYPE_UPDATE]);
+    assert_eq!((&again[0].id, &again[0].exp), (&first.id, &first.exp));
+    // Once: nothing more at the tick after.
+    r.clock.at(22);
+    on!(r.tick(r.clock.now())).await;
+    assert_eq!(r.vault.waiting(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Placing.
 
