@@ -180,7 +180,7 @@ impl State {
     }
 
     fn inner_at(kind: &str, response: Option<Response>, body: String, ts: DateTime<Utc>) -> Inner {
-        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, body: Zeroizing::new(body) }
+        Inner { id: new_ulid(ts).expect("ulid"), kind: kind.into(), ts, seq: None, response, exp: None, features: None, body: Zeroizing::new(body) }
     }
 
     fn session_body(id: &str, exp: DateTime<Utc>) -> String {
@@ -276,6 +276,10 @@ impl FakeVault {
             device_id: Some("dev-1".into()),
             vault_id: Some("vault-1".into()),
             epoch: device.snapshot(),
+            epoch_confirmed: true,
+            confirmed: None,
+            confirmed_gone: None,
+            confirm_queued_at: None,
             retired: Vec::new(),
             awaiting: Vec::new(),
             seen: Default::default(),

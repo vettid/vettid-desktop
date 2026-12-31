@@ -145,8 +145,8 @@ use vettid_relay::client::{Message, RelayError};
 use vettid_relay::token::Token;
 use vettid_vms::envelope::{new_ulid, Envelope, EnvelopeError, Inner, Mode, Response, Status, MAX_CLOCK_SKEW_FUTURE};
 use vettid_vms::handshake::{
-    answer_rekey_following, HandshakeError, Keyring, KeyringState, RekeyConfig, Responder, ResponderState, POLICY_VAULT_TO_DEVICE, TYPE_FIN,
-    RECEIVE_KEY_RETENTION, TYPE_INIT, TYPE_RESP,
+    answer_rekey_following, Epoch, HandshakeError, Keyring, KeyringState, RekeyConfig, Responder, ResponderState, Under, EPOCH_ID_SIZE,
+    POLICY_VAULT_TO_DEVICE, RECEIVE_KEY_RETENTION, TYPE_FIN, TYPE_INIT, TYPE_RESP,
 };
 use vettid_vms::rotation::{parse_notice, Conflict, Followed, Rotation, RotationError};
 use vettid_vms::strict_json::{self, Builder};
@@ -287,6 +287,24 @@ const DEVICE_UNLINKED: &str = "device.unlinked";
 pub const MAX_AWAITING: usize = 8;
 
 const RELAY_TOKEN_ISSUED: &str = "relay.token.issued";
+/// (§6.3.1) This device's confirmation of the vault's newest epoch: body
+/// `{}`, under that epoch, durable, never answered.
+pub const HS_CONFIRM: &str = "hs.confirm";
+/// (§10.2) The capabilities this device implements, sent after each epoch
+/// it activates.
+pub const DEVICE_FEATURES: &str = "device.features";
+/// (§10.8) The capability names this device implements, sorted: the inner
+/// `features` of every message it sends its vault, and `device.features`'
+/// list. Only what is implemented: `relay_follow` comes with the vault's
+/// new relay address.
+pub const FEATURES: &[&str] = &["hs_confirm"];
+/// (§6.3.1) `hs.confirm` again, 12 days after the last one queued while
+/// the current epoch is unconfirmed (the relay TTL less 2 days; never
+/// scaled).
+pub const CONFIRM_AGAIN: TimeDelta = TimeDelta::days(12);
+/// (§6.3.1) `hs.confirm` again for a batch holding a message under the
+/// confirmed epoch: at most this often.
+pub const CONFIRM_SPACING: std::time::Duration = std::time::Duration::from_secs(60);
 const RELAY_TOKEN_REFRESH: &str = "relay.token.refresh";
 /// The outbox label of a refresh request (its reply is labelled
 /// `relay.token.refresh`): only the newest of each is worth sending.
@@ -462,6 +480,12 @@ pub struct Session<T: Transport, C: Clock> {
     /// Why identity links or a rekey's identity were refused, as fixed
     /// codes with no keys, until taken ([`Session::take_rotation_refusals`]).
     rotation_refusals: Vec<&'static str>,
+    /// When `hs.confirm` was last queued for a message under the confirmed
+    /// epoch ([`CONFIRM_SPACING`]). In memory only, monotonic.
+    confirm_spaced: Option<tokio::time::Instant>,
+    /// This batch held a message under the confirmed epoch while the
+    /// current one is unconfirmed (§6.3.1): `hs.confirm` again at its end.
+    confirmed_heard: bool,
 }
 
 /// How many sent requests [`Session`] tracks.
@@ -494,12 +518,18 @@ struct Waiting {
     /// The inner id of the `hs.init` it answers (its `hs.resp` in the
     /// outbox carries it as `re`).
     init: String,
+    /// The epoch it was answered from: it may establish only while that is
+    /// the current or the confirmed epoch (§6.3.1).
+    base: [u8; EPOCH_ID_SIZE],
 }
 
 /// Stored times fitted to `now`, so that a clock that went back (it was
 /// fast when they were stored) leaves the state readable instead of
 /// refused: a retired receive key is kept at most the retention from now,
-/// and a waiting rekey counts as answered no later than now.
+/// and a waiting rekey counts as answered no later than now. The time the
+/// confirmed epoch was superseded is left as it is (the keyring takes it
+/// ahead of the clock): moved back, its keys would go early once the clock
+/// is right again.
 fn fit_ring(mut ring: KeyringState, now: DateTime<Utc>) -> KeyringState {
     for (_, until) in &mut ring.retired {
         *until = (*until).min(now + RECEIVE_KEY_RETENTION);
@@ -507,9 +537,9 @@ fn fit_ring(mut ring: KeyringState, now: DateTime<Utc>) -> KeyringState {
     ring
 }
 
-fn fit_waiting((mut r, init): (ResponderState, String), now: DateTime<Utc>) -> Result<Waiting, HandshakeError> {
+fn fit_waiting((mut r, init, base): (ResponderState, String, [u8; EPOCH_ID_SIZE]), now: DateTime<Utc>) -> Result<Waiting, HandshakeError> {
     r.since = r.since.min(now);
-    Ok(Waiting { responder: Responder::restore(r, now)?, init })
+    Ok(Waiting { responder: Responder::restore(r, now)?, init, base })
 }
 
 /// What the engine keeps across an operation, to roll back if storing
@@ -519,8 +549,9 @@ struct Checkpoint {
     state: DeviceState,
     rotation_refusals: usize,
     keys: KeyringState,
-    awaiting: Vec<(ResponderState, String)>,
+    awaiting: Vec<(ResponderState, String, [u8; EPOCH_ID_SIZE])>,
     refresh_sent: Option<tokio::time::Instant>,
+    confirm_spaced: Option<tokio::time::Instant>,
     dropped: usize,
     maybe_sent: usize,
 }
@@ -539,8 +570,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         let relay_key = SigningKey::from_bytes(&state.relay_seed);
         let now = clock.now();
-        let ring = fit_ring(KeyringState { current: state.epoch.clone(), retired: state.retired.clone() }, now);
+        let ring = fit_ring(
+            KeyringState { current: state.epoch.clone(), current_confirmed: state.epoch_confirmed, confirmed: state.confirmed.clone(), confirmed_gone: state.confirmed_gone, retired: state.retired.clone() },
+            now,
+        );
         let keys = Keyring::restore(ring, now).map_err(|_| StoreError::Corrupt)?;
+        // Keys past their keep went at restore: stored now, so they leave
+        // the disk too.
+        let pruned = keys.snapshot().retired.len() != state.retired.len() || keys.confirmed().is_none() != state.confirmed.is_none();
         let awaiting = state.awaiting.iter().cloned().map(|w| fit_waiting(w, now)).collect::<Result<Vec<_>, _>>().map_err(|_| StoreError::Corrupt)?;
         // At most the newest MAX_AWAITING.
         let mut s = Session {
@@ -573,6 +610,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
             tracked: Vec::new(),
             last_request: None,
             rotation_refusals: Vec::new(),
+            confirm_spaced: None,
+            confirmed_heard: false,
         };
         // At most the newest MAX_AWAITING, the others aborted (their queued
         // hs.resp taken out of the outbox).
@@ -586,7 +625,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // (§3.4): its hs.fin must not establish.
         let ik = s.state.vault.ik;
         s.abort_waiting(|w| w.responder.verify_ik() != &ik);
-        if (followed | s.refused_since_not_ahead(now) | s.dirty) && s.save(store).is_err() {
+        // A waiting answer from an epoch that is neither current nor
+        // confirmed any more (§6.3.1) mustn't establish either.
+        s.abort_stale_bases();
+        if (pruned | followed | s.refused_since_not_ahead(now) | s.confirm_queued_not_ahead(now) | s.dirty) && s.save(store).is_err() {
             // Not stored now: it stays dirty and goes with the next batch.
             // Until then the stored inbox still holds the notices, so a
             // restart follows them again. A refused save mustn't fail the
@@ -619,6 +661,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// `hs.init` (a new id) is answered, and establishing it ends this one
     /// (as does the cap of [`MAX_AWAITING`]).
     fn lost(&mut self, e: OutboxEntry) {
+        // An hs.confirm that surely never went no longer counts as queued:
+        // the next maintain queues one again (§6.3.1).
+        // The next one waits a minute from now (see `maintain`).
+        if e.kind == HS_CONFIRM && !e.maybe_stored {
+            self.state.confirm_queued_at = None;
+            self.confirm_spaced = Some(tokio::time::Instant::now());
+        }
         if e.maybe_stored {
             if let Some(init) = e.re {
                 let until = self.clock.now() + SEEN_KEEP;
@@ -1026,8 +1075,69 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.relay_key.verifying_key()
     }
 
-    fn awaiting_states(&self) -> Vec<(ResponderState, String)> {
-        self.awaiting.iter().filter_map(|w| Some((w.responder.snapshot().ok()?, w.init.clone()))).collect()
+    fn awaiting_states(&self) -> Vec<(ResponderState, String, [u8; EPOCH_ID_SIZE])> {
+        self.awaiting.iter().filter_map(|w| Some((w.responder.snapshot().ok()?, w.init.clone(), w.base))).collect()
+    }
+
+    /// Stop waiting for the rekeys answered from an epoch that is neither
+    /// the current nor the confirmed one (§6.3.1): their `hs.fin` would take
+    /// this device back to an epoch it has given up.
+    fn abort_stale_bases(&mut self) {
+        let current = self.keys.current().id();
+        let confirmed = self.keys.confirmed_id();
+        self.abort_waiting(|w| w.base != current && Some(w.base) != confirmed);
+    }
+
+    /// A message other than `hs.fin` opened under the current epoch
+    /// (§6.3.1): it is confirmed; the confirmed epoch before it is retired,
+    /// and the answers made from that one stop waiting.
+    fn confirm_current(&mut self) -> bool {
+        let now = self.clock.now();
+        if !self.keys.confirm(now) {
+            return false;
+        }
+        self.dirty = true;
+        self.abort_stale_bases();
+        true
+    }
+
+    /// `hs.confirm` and `device.features` (§6.3.1, §10.2) sealed in
+    /// `epoch`, the one an `hs.fin` just established, as outbox entries.
+    fn confirm_entries(&self, epoch: &mut Epoch, now: DateTime<Utc>) -> Result<[OutboxEntry; 2], SessionError> {
+        let mut confirm = self.inner(None, HS_CONFIRM, "{}".into(), None, None)?;
+        let mut features = self.inner(None, DEVICE_FEATURES, features_body(), None, None)?;
+        let entry = |kind: &str, payload: Vec<u8>, exp| OutboxEntry { kind: kind.into(), payload, created: now, exp, re: None, maybe_stored: false };
+        Ok([
+            entry(HS_CONFIRM, epoch.seal(&mut confirm).map_err(SessionError::Seal)?, confirm.exp),
+            entry(DEVICE_FEATURES, epoch.seal(&mut features).map_err(SessionError::Seal)?, features.exp),
+        ])
+    }
+
+    /// Whether an `hs.confirm` to the vault is still in the outbox.
+    fn confirm_queued(&self) -> bool {
+        self.state.outbox.iter().any(|o| o.kind == HS_CONFIRM)
+    }
+
+    /// Queue `hs.confirm` under the current epoch (§6.3.1), and note when.
+    fn queue_confirm(&mut self) {
+        let Ok(i) = self.inner(None, HS_CONFIRM, "{}".into(), None, None) else { return };
+        if self.queue(HS_CONFIRM, i).is_ok() {
+            self.state.confirm_queued_at = Some(self.clock.now());
+        }
+    }
+
+    /// A stored `hs.confirm` time ahead of the clock (set back since) is
+    /// brought back to now, so the 12 days aren't held back for good (as
+    /// the refusal time). Says whether it changed.
+    fn confirm_queued_not_ahead(&mut self, now: DateTime<Utc>) -> bool {
+        match self.state.confirm_queued_at {
+            Some(t) if t > now => {
+                self.state.confirm_queued_at = Some(now);
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Stop waiting for the rekeys `drop` picks: each is aborted, and its
@@ -1056,6 +1166,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             keys: self.keys.snapshot(),
             awaiting: self.awaiting_states(),
             refresh_sent: self.refresh_sent,
+            confirm_spaced: self.confirm_spaced,
             dropped: self.dropped.len(),
             maybe_sent: self.maybe_sent.len(),
             rotation_refusals: self.rotation_refusals.len(),
@@ -1070,9 +1181,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // restore: they were taken from a valid keyring and responders.
         // Should one not, the session keeps what it has rather than lose
         // keys.
+        let (retired, confirmed) = (c.keys.retired.len(), c.keys.confirmed.is_some());
         let restored = Keyring::restore(fit_ring(c.keys, now), now);
         debug_assert!(restored.is_ok(), "a keyring snapshot restores");
+        // Keys the restore pruned again (past their keep) are stored with
+        // the next batch, even an empty one.
+        let mut pruned = false;
         if let Ok(k) = restored {
+            let snap = k.snapshot();
+            pruned = snap.retired.len() < retired || (confirmed && snap.confirmed.is_none());
             self.keys = k;
         }
         let waiting: Result<Vec<_>, _> = c.awaiting.into_iter().map(|w| fit_waiting(w, now)).collect();
@@ -1081,12 +1198,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
             self.awaiting = w;
         }
         self.refresh_sent = c.refresh_sent;
+        // An hs.confirm queued for this batch wasn't stored: the batch
+        // again may queue it at once.
+        self.confirm_spaced = c.confirm_spaced;
         self.dropped.truncate(c.dropped);
         self.maybe_sent.truncate(c.maybe_sent);
         self.rotation_refusals.truncate(c.rotation_refusals);
         // Dirty as it was before the batch: a change a failed save left
         // unstored (at open, say) still goes with the next one.
-        self.dirty = c.dirty;
+        self.dirty = c.dirty || pruned;
     }
 
     /// Prune what has outlived its keep, then store.
@@ -1099,6 +1219,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.state.asked_kinds.retain(|id, _| asked.contains_key(id));
         let ring = self.keys.snapshot();
         self.state.epoch = ring.current;
+        self.state.epoch_confirmed = ring.current_confirmed;
+        self.state.confirmed = ring.confirmed;
+        self.state.confirmed_gone = ring.confirmed_gone;
         self.state.retired = ring.retired;
         self.state.awaiting = self.awaiting_states();
         self.state.save(store)?;
@@ -1137,7 +1260,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             Some(id) => id.to_string(),
             None => new_ulid(now).map_err(|e| SessionError::Seal(HandshakeError::Suite(e)))?,
         };
-        Ok(Inner { id, kind: kind.into(), ts: now, seq: None, response, exp, body: Zeroizing::new(body) })
+        Ok(Inner { id, kind: kind.into(), ts: now, seq: None, response, exp, features: Some(features()), body: Zeroizing::new(body) })
     }
 
     /// Arm a request's id for its response, until the earlier of
@@ -1810,6 +1933,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                 self.deferred.push(m);
             }
         }
+        self.confirm_for_batch();
         self.maintain();
         if self.dirty {
             if let Err(e) = self.save(store) {
@@ -1871,8 +1995,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if env.mode() != Mode::Session {
             return true;
         }
-        let pruned = self.prune_awaiting(now);
-        let Ok((inner, current)) = self.keys.open(&env, now) else {
+        // Keys past their keep go first, and are stored with this message
+        // whatever becomes of it.
+        // (The keyring's prune here changes nothing one can see: `open`
+        // checks a key's end itself, and `maintain` prunes and stores at
+        // the batch's end. Kept so memory holds no key past its keep.)
+        let pruned = self.prune_awaiting(now) | self.keys.prune(now);
+        let Ok((inner, under)) = self.keys.open(&env, now) else {
             let ack = self.handle_new_epoch(m, &env, &sender, now);
             if !ack {
                 // Left as it was: nothing of it is stored (as Go's
@@ -1881,21 +2010,36 @@ impl<T: Transport, C: Clock> Session<T, C> {
             }
             return ack;
         };
+        // §6.3.1: a message other than hs.fin under the current epoch
+        // confirms it; one under the confirmed epoch while the current one
+        // isn't is confirmed again at the batch's end. Nothing under a
+        // retired epoch moves anything.
+        // A confirmation is stored whatever becomes of the message (a full
+        // inbox leaves it for the relay to deliver again).
+        let mut confirmed = false;
+        if inner.kind != TYPE_FIN {
+            match under {
+                Under::Current => confirmed = self.confirm_current(),
+                Under::Confirmed => self.confirmed_heard = true,
+                Under::Retired => {}
+            }
+        }
         match inner.kind.as_str() {
             TYPE_INIT => {
-                self.handle_rekey(&m.payload, &inner, current, &sender, now);
+                self.handle_rekey(&m.payload, &inner, under, &sender, now);
                 return true;
             }
             // A handshake message again (an hs.fin redeposited after its
-            // epoch is up): nothing to do.
-            TYPE_RESP | TYPE_FIN => return true,
+            // epoch is up): nothing to do. Nor for an hs.confirm, which only
+            // a device sends (§6.3.1): acked and dropped, never an event.
+            TYPE_RESP | TYPE_FIN | HS_CONFIRM => return true,
             _ => {}
         }
         let ack = self.handle_inner(inner, now, events);
         if !ack {
             // The inbox is full: left for the relay to deliver again.
             self.state.seen.remove(&m.msg_id);
-            self.dirty = was_dirty || pruned;
+            self.dirty = was_dirty || pruned || confirmed;
         }
         ack
     }
@@ -1904,19 +2048,52 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// rekey, a message of its new epoch that came first, or junk.
     fn handle_new_epoch(&mut self, m: &Message, env: &Envelope, sender: &VerifyingKey, now: DateTime<Utc>) -> bool {
         let Some(i) = self.awaiting.iter().position(|w| w.responder.addressed(env)) else { return true };
+        // §6.3.1: an answer from an epoch given up since never establishes.
+        // Unreachable: every change of the current or confirmed epoch, and
+        // open, stop such answers (abort_stale_bases). Kept as a second
+        // guard, as it costs nothing.
+        let base = self.awaiting[i].base;
+        if base != self.keys.current().id() && Some(base) != self.keys.confirmed_id() {
+            self.abort_waiting(|w| w.base == base);
+            return true;
+        }
         match self.awaiting[i].responder.handle_fin(&m.payload, sender, now) {
             Ok(done) => {
+                // This answer and the older ones stop waiting (a repeated
+                // hs.fin then opens under the new epoch and is ignored);
+                // newer ones wait on, unless their epoch is given up below.
+                let ended: Vec<String> = self.awaiting[..=i].iter().map(|w| w.init.clone()).collect();
+                // §6.3.1, §10.2: hs.confirm and device.features are made
+                // first, sealed in the new epoch, so the activation and both
+                // are stored in one write, or nothing changes (the vault
+                // then keeps the old epoch too, as it activates only at
+                // hs.confirm).
+                let mut epoch = done.epoch;
+                let made = self.confirm_entries(&mut epoch, now);
+                // Not made (only a clock that can't make a ULID or a failed
+                // random source): not activated; the answer ends, and the
+                // vault's next rekey starts again.
+                let Ok(entries) = made else {
+                    self.abort_waiting(|w| ended.contains(&w.init));
+                    return true;
+                };
                 // handle_fin gives an active epoch, which activate takes.
-                let activated = self.keys.activate(done.epoch, now);
+                let activated = self.keys.activate(epoch, now);
                 debug_assert!(activated.is_ok(), "an established rekey activates");
                 // The vault's keys are confirmed again.
                 self.state.vault.rekey_refused_since = None;
-                // Every other waiting rekey came from the epoch just
-                // retired, which may no longer be rekeyed (§6.5): they stop
-                // waiting, and their queued answers don't go out. (A
-                // repeated hs.fin then opens under the new epoch and is
-                // ignored.)
-                self.abort_waiting(|_| true);
+                self.abort_waiting(|w| ended.contains(&w.init));
+                // An answer from an epoch now neither current nor confirmed
+                // would take this device back (§6.5, §6.3.1). Unreachable
+                // today, as an activation keeps every base valid: a
+                // confirmed current epoch becomes the confirmed one, and
+                // beside an unconfirmed one the confirmed epoch stays. Kept
+                // so the rule holds if the keyring's rules change.
+                self.abort_stale_bases();
+                for e in entries {
+                    self.push_outbox(e);
+                }
+                self.state.confirm_queued_at = Some(now);
                 true
             }
             // §6.3 (0.23.0): the new epoch isn't established yet. Leave it
@@ -1938,10 +2115,13 @@ impl<T: Transport, C: Clock> Session<T, C> {
     }
 
     /// Answer a rekey `hs.init` (§6.5), once: only under the current
-    /// epoch, and not while it is already answered (its `hs.resp` queued)
-    /// or handled.
-    fn handle_rekey(&mut self, raw: &[u8], inner: &Inner, current: bool, sender: &VerifyingKey, now: DateTime<Utc>) {
-        if !current || self.state.refused {
+    /// epoch, or the confirmed one while it is not current (§6.3.1, "as if
+    /// it were current"), and not while it is already answered (its
+    /// `hs.resp` queued) or handled.
+    fn handle_rekey(&mut self, raw: &[u8], inner: &Inner, under: Under, sender: &VerifyingKey, now: DateTime<Utc>) {
+        let Some(base) = self.keys.rekey_base(under) else { return };
+        let (base_id, base_suite) = (base.id(), base.suite());
+        if self.state.refused {
             return;
         }
         let answered = self.state.seen_inner.contains_key(&inner.id) || self.state.outbox.iter().any(|o| o.re.as_deref() == Some(inner.id.as_str()));
@@ -1957,9 +2137,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
             peer_ik: self.state.vault.ik,
             peer_relay_key: self.state.vault.relay.pk,
             collect_sender: *sender,
-            pinned_suite: self.keys.current().suite(),
+            pinned_suite: base_suite,
             policy: POLICY_VAULT_TO_DEVICE,
             id: None,
+            features: Some(features()),
             now,
         };
         // §3.4, S8: its rotations are followed in memory, and the whole
@@ -1978,7 +2159,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // that time isn't stored).
         let late = self.state.vault.keys_moved_ts.is_some_and(|t| inner.ts < t);
         let mut former = false;
-        let answered = answer_rekey_following(raw, inner, self.keys.current(), &cfg, |links, from| {
+        let base = self.keys.rekey_base(under).expect("checked above");
+        let answered = answer_rekey_following(raw, inner, base, &cfg, |links, from| {
             let is_former = |from: &VerifyingKey| late && *from != stored && keys.is_former(from.as_bytes());
             if links.is_empty() {
                 former = is_former(from);
@@ -2039,7 +2221,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             self.keep_followed(f, true, inner.ts);
         }
         self.push_outbox(OutboxEntry { kind: TYPE_RESP.into(), payload: resp, created: now, exp: None, re: Some(inner.id.clone()), maybe_stored: false });
-        self.awaiting.push(Waiting { responder, init: inner.id.clone() });
+        self.awaiting.push(Waiting { responder, init: inner.id.clone(), base: base_id });
         self.trim_awaiting();
     }
 
@@ -2197,13 +2379,48 @@ impl<T: Transport, C: Clock> Session<T, C> {
     }
 
     /// The token upkeep of §7.2, queued (stored and sent with the batch).
+    /// §6.3.1: the batch held a message under the confirmed epoch while the
+    /// current one is unconfirmed: `hs.confirm` again, unless one waits in
+    /// the outbox or one was queued for this less than a minute ago.
+    fn confirm_for_batch(&mut self) {
+        let heard = std::mem::take(&mut self.confirmed_heard);
+        if !heard || self.keys.current_confirmed() || self.state.refused || self.confirm_queued() {
+            return;
+        }
+        if self.confirm_spaced.is_some_and(|t| t.elapsed() < CONFIRM_SPACING) {
+            return;
+        }
+        self.queue_confirm();
+        self.confirm_spaced = Some(tokio::time::Instant::now());
+    }
+
     fn maintain(&mut self) {
         let now = self.clock.now();
-        // A clock set back while the app runs: a refusal time ahead of it
-        // comes back to now, as at open.
+        // A clock set back while the app runs: a refusal time, or the last
+        // hs.confirm's, ahead of it comes back to now, as at open.
         self.refused_since_not_ahead(now);
+        self.confirm_queued_not_ahead(now);
+        // Keys past their keep go even while the vault is silent, and are
+        // stored with this batch.
+        if self.keys.prune(now) {
+            self.dirty = true;
+        }
         if self.state.refused {
             return;
+        }
+        // §6.3.1 "hs.confirm again": the current epoch still unconfirmed,
+        // 12 days after the last one queued (or none queued yet: a store
+        // from before this rule, or one the relay refused for good), and
+        // none waiting in the outbox. With none recorded, at most once a
+        // minute: one the relay refuses each time (a token past its end)
+        // isn't queued again at every round.
+        let due = match self.state.confirm_queued_at {
+            Some(t) => now - t >= CONFIRM_AGAIN,
+            None => self.confirm_spaced.is_none_or(|t| t.elapsed() >= CONFIRM_SPACING),
+        };
+        if !self.keys.current_confirmed() && !self.confirm_queued() && due {
+            self.queue_confirm();
+            self.confirm_spaced = Some(tokio::time::Instant::now());
         }
         if self.state.issued_exp - now < REISSUE_BELOW {
             if let Some(body) = self.mint_body(now) {
@@ -2225,6 +2442,17 @@ impl<T: Transport, C: Clock> Session<T, C> {
             }
         }
     }
+}
+
+/// [`FEATURES`] as an inner `features` list.
+pub fn features() -> Vec<String> {
+    FEATURES.iter().map(|f| (*f).to_string()).collect()
+}
+
+/// `device.features`' body (§10.2): `{"features":[...]}`.
+fn features_body() -> String {
+    let list: Vec<String> = FEATURES.iter().map(|f| format!("\"{f}\"")).collect();
+    format!("{{\"features\":[{}]}}", list.join(","))
 }
 
 /// The fixed log code of a refusal of identity links.

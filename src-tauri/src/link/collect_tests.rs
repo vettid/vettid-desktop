@@ -160,6 +160,7 @@ fn msg_batch() -> InboundBatch {
         seq: Some(1),
         response: None,
         exp: None,
+        features: None,
         body: zeroize::Zeroizing::new(MSG.into()),
     };
     q.take(&m);

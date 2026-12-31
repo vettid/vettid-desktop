@@ -23,6 +23,11 @@ pub const MAX_ERROR_CODE_LEN: usize = 64;
 /// The longest `error.message`. The spec sets no bound; this is the
 /// vault's, generous, so parsers don't carry unbounded strings.
 pub const MAX_ERROR_MESSAGE_LEN: usize = 1024;
+/// The most names in an inner `features` list (§5.3, as §10.2's
+/// `device.features`).
+pub const MAX_FEATURES: usize = 32;
+/// The longest capability name in `features`.
+pub const MAX_FEATURE_LEN: usize = 32;
 
 /// What a response says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +61,10 @@ pub struct Inner {
     pub response: Option<Response>,
     /// Discard after this time if still unprocessed.
     pub exp: Option<DateTime<Utc>>,
+    /// (0.86.0, §5.3, §10.8) The sender's capability names as it
+    /// advertises them to this recipient: sorted in ascending byte order,
+    /// each once, each `[a-z0-9_]{1,32}`, never empty; `None`: absent.
+    pub features: Option<Vec<String>>,
     /// The type-specific body: a JSON object, as text. Wiped when dropped
     /// (it can carry secrets).
     pub body: Zeroizing<String>,
@@ -69,6 +78,7 @@ impl std::fmt::Debug for Inner {
             .field("ts", &format_ts(self.ts))
             .field("seq", &self.seq)
             .field("re", &self.response.as_ref().map(|r| &r.re))
+            .field("features", &self.features)
             .field("body_len", &self.body.len())
             .finish_non_exhaustive()
     }
@@ -126,6 +136,15 @@ pub fn valid_type(s: &str) -> bool {
         })
 }
 
+/// Whether `names` is a well-formed `features` list (§5.3): 1 to
+/// [`MAX_FEATURES`] names, sorted in ascending byte order, each once, each
+/// `[a-z0-9_]{1,32}`.
+pub fn valid_features(names: &[String]) -> bool {
+    (1..=MAX_FEATURES).contains(&names.len())
+        && names.iter().all(|n| (1..=MAX_FEATURE_LEN).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'))
+        && names.windows(2).all(|w| w[0] < w[1])
+}
+
 /// `[a-z_][a-z0-9_]*`, at most 64 bytes.
 fn valid_error_code(s: &str) -> bool {
     let b = s.as_bytes();
@@ -153,11 +172,12 @@ impl Inner {
                 bad(!valid_error_code(code) || message.as_ref().is_some_and(|m| m.len() > MAX_ERROR_MESSAGE_LEN))?;
             }
         }
+        bad(self.features.as_deref().is_some_and(|f| !valid_features(f)))?;
         Ok(())
     }
 
     /// Compact JSON with members in the order v, id, type, ts, seq, re,
-    /// exp, status, error, body. An empty body is `{}`; a body must be a
+    /// exp, status, error, features, body (the vault's order). An empty body is `{}`; a body must be a
     /// strict JSON object (checked, and compacted). `seq` is written in
     /// session mode, and must be absent in sealed mode.
     pub fn marshal(&self, mode: Mode) -> Result<String, EnvelopeError> {
@@ -194,6 +214,18 @@ impl Inner {
                 }
             }
         }
+        if let Some(f) = &self.features {
+            let mut arr = String::with_capacity(2 + f.iter().map(|n| n.len() + 3).sum::<usize>());
+            arr.push('[');
+            for (i, n) in f.iter().enumerate() {
+                if i > 0 {
+                    arr.push(',');
+                }
+                strict_json::write_string(&mut arr, n);
+            }
+            arr.push(']');
+            b = b.raw("features", &arr);
+        }
         let out = b.raw("body", &body).finish();
         debug_assert!(out.len() <= cap, "marshal_capacity too small: the builder moved its buffer");
         Ok(out)
@@ -211,7 +243,8 @@ impl Inner {
             };
             r.re.len() + error
         });
-        256 + body_len + 6 * (self.id.len() + self.kind.len() + response)
+        let features = self.features.as_ref().map_or(0, |f| f.iter().map(|n| n.len() + 3).sum::<usize>() + 16);
+        256 + body_len + 6 * (self.id.len() + self.kind.len() + response) + features
     }
 
     /// Parse an (unpadded) inner plaintext strictly (§5.3): unknown members
@@ -243,9 +276,16 @@ impl Inner {
             (Some(re), Some("error"), Some((code, message))) => Some(Response { re, status: Status::Error { code, message } }),
             _ => return Err(EnvelopeError::Inner),
         };
+        // (0.86.0, §5.3) A known member, so its form is checked.
+        let features = if o.has("features") {
+            let names = o.array("features").map_err(inner)?.into_iter().map(strict_json::as_string).collect::<Result<Vec<_>, _>>().map_err(inner)?;
+            Some(names)
+        } else {
+            None
+        };
         o.object("body", 1).map_err(inner)?;
         let body = Zeroizing::new(o.get("body").expect("checked above").to_string());
-        let parsed = Inner { id, kind, ts, seq, response, exp, body };
+        let parsed = Inner { id, kind, ts, seq, response, exp, features, body };
         parsed.validate(mode)?;
         Ok(parsed)
     }
@@ -295,6 +335,41 @@ mod tests {
 
     fn ping() -> Inner {
         Inner::parse(SPEC_INNER.as_bytes(), Mode::Sealed).unwrap()
+    }
+
+    /// (0.86.0, §5.3, §10.8) `features` round-trips and sits before
+    /// `body`, as the vault writes it (vettid-vault
+    /// `vms/envelope/features_test.go`); an absent list is not written; a
+    /// malformed list is refused both ways, like any malformed known member.
+    #[test]
+    fn features_round_trip_before_the_body_and_are_checked() {
+        let mut i = ping();
+        i.features = Some(vec!["hs_confirm".into(), "vote".into()]);
+        let j = i.marshal(Mode::Sealed).unwrap();
+        assert!(j.ends_with(r#","features":["hs_confirm","vote"],"body":{}}"#), "{j}");
+        assert_eq!(Inner::parse(j.as_bytes(), Mode::Sealed).unwrap(), i);
+        let plain = ping().marshal(Mode::Sealed).unwrap();
+        assert!(!plain.contains("features"));
+        assert_eq!(Inner::parse(plain.as_bytes(), Mode::Sealed).unwrap().features, None);
+        let long = format!(r#"["{}"]"#, "a".repeat(33));
+        let many = format!("[{}]", (0..33).map(|n| format!(r#""f{n:02}""#)).collect::<Vec<_>>().join(","));
+        for bad in [r#"[]"#, r#"["b","a"]"#, r#"["a","a"]"#, r#"["A"]"#, r#"["a-b"]"#, r#"[1]"#, r#""a""#, r#"null"#, long.as_str(), many.as_str()] {
+            let raw = plain.replacen(r#""body":{}"#, &format!(r#""features":{bad},"body":{{}}"#), 1);
+            assert_eq!(Inner::parse(raw.as_bytes(), Mode::Sealed).unwrap_err(), EnvelopeError::Inner, "{bad}");
+        }
+        let at_most: Vec<String> = (0..32).map(|n| format!("f{n:02}")).collect();
+        let edge = plain.replacen(r#""body":{}"#, &format!(r#""features":["{}","{}"],"body":{{}}"#, "a".repeat(32), "b"), 1);
+        assert!(Inner::parse(edge.as_bytes(), Mode::Sealed).is_ok(), "a 32-byte name");
+        for (bad, ok) in [(vec![], false), (vec!["b".into(), "a".into()], false), (vec!["x y".into()], false), (at_most.clone(), true)] {
+            let mut m = ping();
+            m.features = Some(bad.clone());
+            assert_eq!(m.marshal(Mode::Sealed).is_ok(), ok, "{bad:?}");
+        }
+        let mut over = at_most;
+        over.push("f99".into());
+        let mut m = ping();
+        m.features = Some(over);
+        assert_eq!(m.marshal(Mode::Sealed).unwrap_err(), EnvelopeError::Inner, "33 names");
     }
 
     #[test]

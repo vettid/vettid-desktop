@@ -39,7 +39,7 @@ use rand::RngCore;
 use vettid_relay::auth::decode_key;
 use vettid_relay::client::{Message, RelayError};
 use vettid_relay::token::Token;
-use vettid_vms::envelope::{Envelope, Mode};
+use vettid_vms::envelope::{new_ulid, Envelope, Inner, Mode};
 use vettid_vms::handshake::{Epoch, HandshakeError, Initiator, InitiatorConfig, Purpose, RelayAddr, POLICY_VAULT_TO_DEVICE};
 use vettid_vms::invite::{open_bundle, Bundle, InviteError, Kind, Qr};
 use vettid_vms::paircode::{self, CheckedSalt, Code, CodeError, Memory};
@@ -48,7 +48,7 @@ use vettid_vms::suite::kem::PrivateKey;
 use zeroize::Zeroizing;
 
 use crate::display::{shown_name, CONFIRM_ON_PHONE};
-use crate::store::{DeviceState, Persist, Phase, StoreError, VaultRecord};
+use crate::store::{DeviceState, OutboxEntry, Persist, Phase, StoreError, VaultRecord};
 use crate::token::{check_from_vault, mint_for_vault};
 use crate::transport::Transport;
 
@@ -404,6 +404,7 @@ pub async fn start<T: Transport, C: Clock>(
         policy: POLICY_VAULT_TO_DEVICE,
         id: None,
         fin_id: None,
+        features: Some(crate::session::features()),
         now,
     })
     .map_err(PairError::Handshake)?;
@@ -452,6 +453,12 @@ pub async fn start<T: Transport, C: Clock>(
         device_id: None,
         vault_id: None,
         epoch: out.epoch.snapshot(),
+        // A pairing's epoch activates at the owner's approval, confirmed
+        // (§6.3.1: a pairing activates as before).
+        epoch_confirmed: true,
+        confirmed: None,
+        confirmed_gone: None,
+        confirm_queued_at: None,
         retired: Vec::new(),
         awaiting: Vec::new(),
         seen: Default::default(),
@@ -659,6 +666,12 @@ impl<T: Transport, C: Clock> Pairing<T, C> {
                         self.state.vault_token_exp = exp;
                         self.state.device_id = Some(paired.device_id.clone());
                         self.state.vault_id = paired.vault_id.clone();
+                        // §10.2: this device's capabilities, after the epoch
+                        // it activated, queued for the session to send, in
+                        // the same write: if it can't be made, the pairing
+                        // fails before anything of it is stored.
+                        let features = self.features_entry(now)?;
+                        self.state.outbox.push(features);
                         self.state.epoch = self.epoch.snapshot();
                         // Stored before device.paired is acked (§8.3). Once
                         // stored, a failed ack is harmless.
@@ -681,6 +694,27 @@ impl<T: Transport, C: Clock> Pairing<T, C> {
                 }
             }
         }
+    }
+
+    /// `device.features` (§10.2) sealed under the epoch just activated, as
+    /// an outbox entry.
+    fn features_entry(&mut self, now: DateTime<Utc>) -> Result<OutboxEntry, PairError> {
+        let body = format!(
+            "{{\"features\":[{}]}}",
+            crate::session::FEATURES.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(",")
+        );
+        let mut inner = Inner {
+            id: new_ulid(now).map_err(|_| PairError::Keys)?,
+            kind: crate::session::DEVICE_FEATURES.into(),
+            ts: now,
+            seq: None,
+            response: None,
+            exp: None,
+            features: Some(crate::session::features()),
+            body: Zeroizing::new(body),
+        };
+        let payload = self.epoch.seal(&mut inner).map_err(PairError::Handshake)?;
+        Ok(OutboxEntry { kind: crate::session::DEVICE_FEATURES.into(), payload, created: now, exp: None, re: None, maybe_stored: false })
     }
 
     /// What one collected message is. Only the vault's relay key, under

@@ -791,6 +791,9 @@ async fn a_notice_under_a_retired_epoch_is_followed() {
     let fin = vault.finish_rekey().await;
     vault.deposit_raw(&fin).await;
     s.poll(&mut store).await.unwrap();
+    // The vault uses the new epoch: the old one is retired (§6.3.1).
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
     assert_eq!(s.keys.snapshot().retired.len(), 1);
     let a = vault.rotate(21);
     let mut late = event(IDENTITY_ROTATE, &notice(&[a]));
