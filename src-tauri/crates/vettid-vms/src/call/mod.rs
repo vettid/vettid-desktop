@@ -449,6 +449,11 @@ impl PendingCall {
         &self.call_id
     }
 
+    /// The parties the call was placed with (fixed at [`place`]).
+    pub fn parties(&self) -> &Parties {
+        &self.parties
+    }
+
     /// Check a form 2 answer and derive the call's key (§10.10 "Call
     /// forms", the calling device; "Key confirmation"). In order:
     /// `peer_ik` is the connection the call was placed to (rule 6, as
@@ -573,6 +578,11 @@ impl std::fmt::Debug for AnswerOut {
 impl VerifiedOffer {
     pub fn call_id(&self) -> &str {
         &self.call_id
+    }
+
+    /// The parties the offer was checked with.
+    pub fn parties(&self) -> &Parties {
+        &self.parties
     }
 
     pub fn media(&self) -> Media {
