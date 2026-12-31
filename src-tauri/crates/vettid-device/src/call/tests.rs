@@ -17,6 +17,46 @@ use crate::testutil::*;
 
 type S = Session<Mem, Ticking>;
 
+// The two halves of each read, with the request sent and its answer
+// waited for here (the call driver sends and goes on instead).
+
+async fn ask_vault(s: &mut S, store: &mut MemStore, kind: &str, body: &str) -> Result<Inner, CallError> {
+    Ok(s.request_expiring(store, kind, body, REQUEST_TIMEOUT, REQUEST_TTL).await?)
+}
+
+async fn level(levels: &mut CallLevels, a: &mut Access, s: &mut S, store: &mut MemStore) -> Result<CallLevel, CallError> {
+    if let Some(level) = levels.known(a) {
+        return Ok(level);
+    }
+    let ask = levels.ask(a);
+    let answer = ask_vault(s, store, TYPE_CALL_LIST, LEVEL_LIST).await?;
+    levels.answered(ask, a, &answer)
+}
+
+async fn place(level: CallLevel, a: &mut Access, s: &mut S, store: &mut MemStore, connection_id: &str) -> Result<Outgoing, CallError> {
+    let ask = Outgoing::ask(level, connection_id)?;
+    let answer = ask_vault(s, store, TYPE_CONNECTION_GET, &ask.body()).await?;
+    Outgoing::placed(&ask, a, s, &answer)
+}
+
+async fn after_refusal(out: Outgoing, a: &mut Access, s: &mut S, store: &mut MemStore) -> Result<Option<Outgoing>, CallError> {
+    let Some(ask) = out.ask_again() else { return Ok(None) };
+    let answer = ask_vault(s, store, TYPE_CONNECTION_GET, &ask.body()).await?;
+    out.after_refusal(a, s, &answer)
+}
+
+async fn check_offer(level: CallLevel, a: &mut Access, s: &mut S, store: &mut MemStore, connection_id: &str, share: &OfferShare<'_>) -> Result<Incoming, CallError> {
+    let ask = Incoming::ask(level, connection_id)?;
+    let answer = ask_vault(s, store, TYPE_CONNECTION_GET, &ask.body()).await?;
+    Incoming::checked(&ask, a, s, share, &answer)
+}
+
+async fn confirm(incoming: Incoming, a: &mut Access, s: &mut S, store: &mut MemStore) -> Result<VerifiedOffer, NotConfirmed> {
+    let ask = incoming.confirm_ask();
+    let answer = ask_vault(s, store, TYPE_CONNECTION_GET, &ask.body()).await;
+    incoming.confirmed(a, answer.as_ref().map_err(Clone::clone))
+}
+
 const UNLOCK_A: &str = "0123456789abcdef0123456789abcdef";
 const UNLOCK_B: &str = "fedcba9876543210fedcba9876543210";
 
@@ -170,31 +210,39 @@ async fn the_level_is_read_once_per_unlock() {
     let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
     let mut levels = CallLevels::new();
     assert_eq!(levels.known(&a), None);
-    let (got, req) = tokio::join!(levels.level(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    let (got, req) = tokio::join!(level(&mut levels, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
     assert_eq!(got, Ok(CallLevel::Form2));
     assert_eq!(&*req.body, r#"{"limit":1}"#);
     let exp = req.exp.expect("an exp");
     assert!(exp > req.ts && exp <= req.ts + REQUEST_TTL, "the wait plus the margin");
     assert_eq!(levels.known(&a), Some(CallLevel::Form2));
-    assert_eq!(levels.level(&mut a, &mut s, &mut store).await, Ok(CallLevel::Form2), "no second call.list");
+    assert_eq!(level(&mut levels, &mut a, &mut s, &mut store).await, Ok(CallLevel::Form2), "no second call.list");
     assert_eq!(vault.waiting(), 0);
 
     // Another unlock: read again, and the new answer stands.
     let mut b = access_under(&mut vault, &mut s, &mut store, UNLOCK_B).await;
     assert_eq!(levels.known(&b), None);
-    let (got, _) = tokio::join!(levels.level(&mut b, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("internal"), "{}"));
+    let (got, _) = tokio::join!(level(&mut levels, &mut b, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("internal"), "{}"));
     assert_eq!(got, Err(CallError::Vault("internal")));
     assert_eq!(levels.known(&b), None, "an error is no level");
     assert_eq!(levels.known(&a), None, "the old unlock's level is gone too");
-    let (got, _) = tokio::join!(levels.level(&mut b, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("unsupported_type"), "{}"));
+    let (got, _) = tokio::join!(level(&mut levels, &mut b, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("unsupported_type"), "{}"));
     assert_eq!(got, Ok(CallLevel::None));
     assert_eq!(levels.known(&b), Some(CallLevel::None));
     levels.forget();
     assert_eq!(levels.known(&b), None);
 
+    // Asked with no unlock_id known, answered once one is: used, not kept
+    // under the new one.
+    let ask = levels.ask(&Access::new());
+    let mut later = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
+    let (got, _) = tokio::join!(s.request_expiring(&mut store, TYPE_CALL_LIST, LEVEL_LIST, REQUEST_TIMEOUT, REQUEST_TTL), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    assert_eq!(levels.answered(ask, &mut later, &got.unwrap()), Ok(CallLevel::Form2));
+    assert_eq!(levels.known(&later), None, "not kept under an unlock it wasn't asked under");
+
     // No unlock_id known: used once, not kept.
     let mut none = Access::new();
-    let (got, _) = tokio::join!(levels.level(&mut none, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    let (got, _) = tokio::join!(level(&mut levels, &mut none, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
     assert_eq!(got, Ok(CallLevel::Form2));
     assert_eq!(levels.known(&none), None);
     assert_eq!(levels.known(&b), None);
@@ -208,7 +256,7 @@ async fn the_level_only_while_open() {
     let mut s = session(&relay, &faults, &mut store);
     let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
     let mut levels = CallLevels::new();
-    let (got, _) = tokio::join!(levels.level(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    let (got, _) = tokio::join!(level(&mut levels, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
     assert_eq!(got, Ok(CallLevel::Form2));
     assert_eq!(levels.known(&a), Some(CallLevel::Form2));
     // The vault's word that it is open lapses: unknown, with its
@@ -231,7 +279,7 @@ async fn the_level_only_while_open() {
     assert_eq!(levels.known(&a), None, "locked: read again");
 
     let mut open = access_open_without_id(&mut vault, &mut s, &mut store).await;
-    let (got, _) = tokio::join!(levels.level(&mut open, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
+    let (got, _) = tokio::join!(level(&mut levels, &mut open, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, Status::Ok, r#"{"calls":[],"v":3}"#));
     assert_eq!(got, Ok(CallLevel::Form2));
     assert_eq!(levels.known(&open), None, "no unlock_id: not kept");
     lock(&mut open, &mut s, &mut store, UNLOCK_B);
@@ -246,13 +294,13 @@ async fn a_held_answer_is_learned() {
     let mut s = session(&relay, &faults, &mut store);
     let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
     let mut levels = CallLevels::new();
-    let (got, _) = tokio::join!(levels.level(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("owner_check_required"), "{}"));
+    let (got, _) = tokio::join!(level(&mut levels, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CALL_LIST, error("owner_check_required"), "{}"));
     assert_eq!(got, Err(CallError::Held));
     assert!(matches!(a.vault(), VaultState::Held { .. }));
     assert_eq!(levels.known(&a), None);
 
     let mut b = access_under(&mut vault, &mut s, &mut store, UNLOCK_B).await;
-    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut b, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("owner_check_required"), "{}"));
+    let (got, _) = tokio::join!(place(CallLevel::Form2, &mut b, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("owner_check_required"), "{}"));
     assert_eq!(got.unwrap_err(), CallError::Held);
     assert!(matches!(b.vault(), VaultState::Held { .. }));
 }
@@ -311,43 +359,43 @@ async fn a_call_placed() {
     let own = vault.principal().ik.to_bytes();
     assert_eq!(s.vault_ik(), own, "the paired vault's ik");
     let ik = key(7);
-    let (got, req) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (got, req) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     let out = got.unwrap();
     assert_eq!(out.connection_id(), CONN);
     assert_eq!(*out.parties(), Parties { caller: own, callee: ik });
     assert_eq!(req.body.as_str(), format!(r#"{{"connection_id":"{CONN}"}}"#));
     assert!(req.exp.is_some_and(|e| e > req.ts && e <= req.ts + REQUEST_TTL));
-    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "stale", &ik)));
+    let (got, _) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "stale", &ik)));
     assert_eq!(got.unwrap_err(), CallError::NotCallable);
-    let (got, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
+    let (got, _) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
     assert_eq!(got.unwrap_err(), CallError::NotCallable);
     let (got, _) = tokio::join!(
-        Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN),
+        place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN),
         answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection("01JB2Z6V9K3M4N5P6Q7R8S9T61", "active", &ik))
     );
     assert_eq!(got.unwrap_err(), CallError::Malformed, "another connection's record");
     for bad in ["", "a b", &"x".repeat(MAX_CONNECTION_ID + 1)] {
-        assert_eq!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, bad).await.unwrap_err(), CallError::BadConnectionId, "{bad:?}");
+        assert_eq!(place(CallLevel::Form2, &mut a, &mut s, &mut store, bad).await.unwrap_err(), CallError::BadConnectionId, "{bad:?}");
     }
     assert_eq!(vault.waiting(), 0, "nothing sent for a bad id");
 
     // After a refusal: placed again only when the parties changed, and
     // only once.
-    let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(after_refusal(out, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     assert!(again.unwrap().is_none(), "the same key: not placed again");
-    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
-    let (again, _) = tokio::join!(out.unwrap().after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &key(8))));
+    let (out, _) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(after_refusal(out.unwrap(), &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &key(8))));
     let again = again.unwrap().unwrap();
     assert_eq!(*again.parties(), Parties { caller: own, callee: key(8) });
-    assert!(again.after_refusal(&mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
+    assert!(after_refusal(again, &mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
     assert_eq!(vault.waiting(), 0, "and nothing read for it");
-    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
-    let (again, _) = tokio::join!(out.unwrap().after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "blocked", &key(8))));
+    let (out, _) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(after_refusal(out.unwrap(), &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "blocked", &key(8))));
     assert_eq!(again.unwrap_err(), CallError::NotCallable);
 
     // At any level but form 2, nothing is read.
     for level in [CallLevel::None, CallLevel::NeedsNewerVault] {
-        assert_eq!(Outgoing::place(level, &mut a, &mut s, &mut store, CONN).await.unwrap_err(), CallError::NoCalls);
+        assert_eq!(place(level, &mut a, &mut s, &mut store, CONN).await.unwrap_err(), CallError::NoCalls);
     }
     assert_eq!(vault.waiting(), 0);
 }
@@ -409,7 +457,7 @@ impl OfferParts {
 }
 
 async fn check(a: &mut Access, s: &mut S, store: &mut MemStore, parts: &OfferParts) -> Result<Incoming, CallError> {
-    Incoming::check_offer(CallLevel::Form2, a, s, store, CONN, &parts.share()).await
+    check_offer(CallLevel::Form2, a, s, store, CONN, &parts.share()).await
 }
 
 /// DT7's unit part: an offer rings only from the connection the event
@@ -433,12 +481,12 @@ async fn an_offer_checked_and_confirmed() {
     assert_eq!((incoming.connection_id(), incoming.call_id(), incoming.media()), (CONN, parts.id, Media::Audio));
 
     // Confirmed with the same key: the offer to answer.
-    let (offer, _) = tokio::join!(incoming.confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+    let (offer, _) = tokio::join!(confirm(incoming, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     assert_eq!(offer.unwrap().call_id(), parts.id);
 
     // At any level but form 2, nothing is read and nothing rings.
     for level in [CallLevel::None, CallLevel::NeedsNewerVault] {
-        let got = Incoming::check_offer(level, &mut a, &mut s, &mut store, CONN, &parts.share()).await;
+        let got = check_offer(level, &mut a, &mut s, &mut store, CONN, &parts.share()).await;
         assert_eq!(got.unwrap_err(), CallError::NoCalls);
     }
     assert_eq!(vault.waiting(), 0);
@@ -452,7 +500,7 @@ async fn an_offer_checked_and_confirmed() {
     // Signed for another callee than this member's vault: it doesn't ring.
     let other = OfferParts::new(&c, key(0x64));
     let (got, _) = tokio::join!(
-        async { Incoming::check_offer(CallLevel::Form2, &mut a, &mut s, &mut store, CONN, &other.share()).await },
+        async { check_offer(CallLevel::Form2, &mut a, &mut s, &mut store, CONN, &other.share()).await },
         answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik()))
     );
     assert_eq!(got.unwrap_err(), CallError::Refused);
@@ -462,13 +510,13 @@ async fn an_offer_checked_and_confirmed() {
     for (state, ik, want) in [("active", key(9), CallError::Refused), ("blocked", c.ik(), CallError::NotCallable)] {
         let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
         let incoming = got.unwrap();
-        let (got, _) = tokio::join!(incoming.confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, state, &ik)));
+        let (got, _) = tokio::join!(confirm(incoming, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, state, &ik)));
         let e = got.unwrap_err();
         assert_eq!(e.error, want, "{state}");
         assert!(e.again.is_none(), "not answered again: {state}");
     }
     let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
-    let (got, _) = tokio::join!(got.unwrap().confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
+    let (got, _) = tokio::join!(confirm(got.unwrap(), &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error("not_found"), "{}"));
     let e = got.unwrap_err();
     assert_eq!((e.error, e.again.is_none()), (CallError::NotCallable, true), "removed while it rang");
 }
@@ -484,7 +532,7 @@ async fn a_call_refused_before_the_own_key_was_followed_is_placed_again() {
     let mut a = access_under(&mut vault, &mut s, &mut store, UNLOCK_A).await;
     let old = vault.principal().ik.to_bytes();
     let ik = key(7);
-    let (out, _) = tokio::join!(Outgoing::place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (out, _) = tokio::join!(place(CallLevel::Form2, &mut a, &mut s, &mut store, CONN), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     let out = out.unwrap();
     assert_eq!(*out.parties(), Parties { caller: old, callee: ik });
 
@@ -497,10 +545,10 @@ async fn a_call_refused_before_the_own_key_was_followed_is_placed_again() {
     assert_ne!(new, old);
     assert_eq!(s.vault_ik(), new, "followed");
 
-    let (again, _) = tokio::join!(out.after_refusal(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
+    let (again, _) = tokio::join!(after_refusal(out, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &ik)));
     let again = again.unwrap().expect("placed again: the caller's key changed");
     assert_eq!(*again.parties(), Parties { caller: new, callee: ik });
-    assert!(again.after_refusal(&mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
+    assert!(after_refusal(again, &mut a, &mut s, &mut store).await.unwrap().is_none(), "not a third time");
     assert_eq!(vault.waiting(), 0, "and nothing read for it");
 }
 
@@ -515,11 +563,11 @@ async fn a_confirmation_that_times_out_gives_the_offer_back() {
     let parts = OfferParts::new(&c, vault.principal().ik.to_bytes());
     let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     let incoming = got.unwrap();
-    let e = incoming.confirm(&mut a, &mut s, &mut store).await.unwrap_err();
+    let e = confirm(incoming, &mut a, &mut s, &mut store).await.unwrap_err();
     assert!(matches!(e.error, CallError::Session(SessionError::TimedOut)), "{e:?}");
     let again = e.again.expect("the offer back");
     let _ = receive(&mut vault).await; // the unanswered reading
-    let (offer, _) = tokio::join!((*again).confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
+    let (offer, _) = tokio::join!(confirm(*again, &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
     assert_eq!(offer.unwrap().call_id(), parts.id);
 }
 
@@ -545,7 +593,7 @@ async fn a_confirmation_gives_the_offer_back_only_when_it_may_pass() {
     codes.push((OWNER_CHECK_REQUIRED, CallError::Held, true));
     for (code, want, back) in codes {
         let (got, _) = tokio::join!(check(&mut a, &mut s, &mut store, &parts), answer(&mut vault, TYPE_CONNECTION_GET, Status::Ok, connection(CONN, "active", &c.ik())));
-        let (got, _) = tokio::join!(got.unwrap().confirm(&mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error(code), "{}"));
+        let (got, _) = tokio::join!(confirm(got.unwrap(), &mut a, &mut s, &mut store), answer(&mut vault, TYPE_CONNECTION_GET, error(code), "{}"));
         let e = got.unwrap_err();
         assert_eq!(e.error, want, "{code}");
         assert_eq!(e.again.is_some(), back, "the offer back: {code}");

@@ -32,6 +32,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use vettid_device::access::{Access, AccessError, AccessEvent, EndOutcome, LockReason, RequestOutcome, Settled, StatusRead, VaultState, Waiting, OWNER_CHECK_REQUIRED};
+use vettid_device::call::driver::{CallDriver, TICK_EVERY};
+use vettid_device::call::engine::{no_sdp_yet, Now};
 use vettid_device::pairing::{Clock, SystemClock};
 use vettid_device::pump::{PumpHandle, Pumped};
 use vettid_device::session::{Session, SessionError};
@@ -646,6 +648,21 @@ pub struct Link<T: Transport = Pumped<Http>, C: Clock = SystemClock> {
     /// shared so a test can read them during a request's wait.
     #[cfg(test)]
     logged_refusals: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// The calls' rounds run ([`Link::calls_round`]), for the tests.
+    #[cfg(test)]
+    calls_rounds: usize,
+    /// The calls' messages an operation's wait collected
+    /// ([`Link::drain_held`]), oldest first: the driver takes them at the
+    /// next round, outside any operation (at most [`CALLS_LATER_KEEP`]).
+    /// Each with when it came in.
+    calls_later: std::collections::VecDeque<(vettid_vms::envelope::Inner, Now)>,
+    /// The calls (CALLS-PLAN §14.4 DC1): every message that comes in goes
+    /// to it after [`Access::observe`] and before the views. No command
+    /// places or answers a call yet (DC3), and its SDP check refuses every
+    /// SDP ([`no_sdp_yet`]), so nothing rings; what runs is the sweep of
+    /// stale calls, the collecting rules and the end of a call before
+    /// access ends.
+    pub calls: CallDriver,
 }
 
 /// What the refresh loop records of its own rounds, by the wall clock.
@@ -749,6 +766,10 @@ impl<T: Transport, C: Clock> Link<T, C> {
             kept_now: None,
             #[cfg(test)]
             logged_refusals: Arc::default(),
+            #[cfg(test)]
+            calls_rounds: 0,
+            calls_later: std::collections::VecDeque::new(),
+            calls: CallDriver::new(no_sdp_yet),
         }
     }
 
@@ -818,12 +839,96 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// the kept send early; [`Link::route`] drops responses. Until then the
     /// kept send is settled by its retry, or forgotten past its `exp` plus
     /// `ops::KEPT_MARGIN`.
+    ///
+    /// An operation's limit, or End session, may drop it in the middle of a
+    /// wait, so the calls' messages ([`CallDriver::claims`]) aren't acted
+    /// on here, where the driver would deposit: they are kept for the next
+    /// round ([`Link::calls_round`]), before its own batch.
     fn drain_held(&mut self) {
         for m in self.session.take_held() {
             let e = self.access.observe(&mut self.session, &mut self.store, &m);
             self.noted(&e);
-            self.route(&m);
+            if self.calls.claims(&m) {
+                if self.calls_later.len() >= CALLS_LATER_KEEP {
+                    log::warn!("link: too many call messages kept for the next round; the oldest is dropped");
+                    self.calls_later.pop_front();
+                }
+                self.calls_later.push_back((m, Now::read(Utc::now())));
+            } else {
+                self.route(&m);
+            }
         }
+    }
+
+    /// What came in, in order: each to [`Access::observe`], then to the
+    /// calls, then, unless it is the calls' (a `call.*` type, or an answer
+    /// to one of their reads), to the views if `views` ([`Link::route`]
+    /// still checks that they may have it). Without `views` the views get
+    /// nothing, and read again once a session is live.
+    async fn take_in(&mut self, msgs: Vec<vettid_vms::envelope::Inner>, views: bool) {
+        for m in &msgs {
+            let _ = self.take_one(m, views).await;
+        }
+    }
+
+    /// One message of [`Link::take_in`]. What [`Access::observe`] made of
+    /// it.
+    async fn take_one(&mut self, m: &vettid_vms::envelope::Inner, views: bool) -> Result<Option<AccessEvent>, AccessError> {
+        let e = self.access.observe(&mut self.session, &mut self.store, m);
+        self.noted(&e);
+        // The calls' messages never reach the views.
+        if !self.calls.on_message(&mut self.access, &mut self.session, &mut self.store, m).await {
+            if views {
+                self.route(m);
+            } else if inbound::parse(m).is_some() {
+                self.inbound.lose();
+            }
+        }
+        e
+    }
+
+    /// The calls follow this link's session (`live`: as the screen shows
+    /// it), and their deadlines due are applied. Nothing waits for the
+    /// network: their reads' answers come with the collects.
+    /// The calls' messages an operation's wait kept ([`Link::drain_held`])
+    /// are taken first.
+    async fn calls_round(&mut self, live: bool) {
+        #[cfg(test)]
+        {
+            self.calls_rounds += 1;
+        }
+        self.calls.set_session(&mut self.access, &mut self.session, &mut self.store, live).await;
+        while let Some((m, received)) = self.calls_later.pop_front() {
+            if !self.calls.on_message_at(&mut self.access, &mut self.session, &mut self.store, &m, received).await {
+                self.route(&m);
+            }
+        }
+        self.calls.tick(&mut self.access, &mut self.session, &mut self.store, Now::read(Utc::now())).await;
+    }
+
+    /// A round of the calls alone, with no collect: [`collect_loop`] runs
+    /// one every [`TICK_EVERY`] while it waits after a failed round, when
+    /// [`Link::calls_due`].
+    /// Whether the calls need such a round: they need a tick
+    /// ([`CallDriver::needs_tick`]), or an operation kept messages for
+    /// them.
+    pub fn calls_due(&self) -> bool {
+        self.calls.needs_tick() || !self.calls_later.is_empty()
+    }
+
+    pub async fn calls_tick(&mut self) {
+        let live = self.views_live(Utc::now());
+        self.calls_round(live).await;
+    }
+
+    /// After a collect that got through, with a live session: the sweep of
+    /// stale calls is asked, until it has run ([`CallDriver::sweep`],
+    /// which looks at the access session again).
+    async fn calls_sweep(&mut self) {
+        if self.calls.swept() {
+            return;
+        }
+        self.calls.sweep(&mut self.access, &mut self.session, &mut self.store).await;
     }
 
     /// Whether the views may get what the vault sends now: the session is
@@ -853,14 +958,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// before or after: nothing collected is kept, and the queue is emptied
     /// (nothing read before is shown). `false` if there was no session to
     /// collect for.
+    ///
+    /// A call placed or in progress here outlives the session
+    /// ([`CallDriver::needs_collect`], CALLS-PLAN §14.2 "Sessions"): then
+    /// the mailbox is still collected, but what comes goes only to
+    /// [`Access::observe`] and the calls; the views get nothing.
     pub async fn collect(&mut self) -> Collected {
         self.check_gap(Utc::now());
         // (views_live reads the snapshot, which sets the pump's window.)
         let live = self.views_live(Utc::now());
-        if !live {
+        if !live && !self.calls.needs_collect() {
             self.inbound.clear();
+            self.calls_round(false).await;
             return Collected::NoSession;
         }
+        self.calls_round(live).await;
         let got = self.session.poll_now(&mut self.store).await;
         self.log_rotation_refusals();
         let out = match got {
@@ -869,11 +981,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 // about the relay now: what the session knows decides, and
                 // a pump whose collects fail since says no.
                 self.reachable = !self.session.relay_failed() && !self.pump_failing();
-                for m in &msgs {
-                    let e = self.access.observe(&mut self.session, &mut self.store, m);
-                    self.noted(&e);
-                    self.route(m);
-                }
+                self.take_in(msgs, live).await;
                 Collected::Ok
             }
             Err(e) => {
@@ -882,7 +990,13 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 Collected::Failed { retry_after: retry_after_of(&e) }
             }
         };
+        if !live {
+            self.inbound.clear();
+        }
         self.settle_inbound();
+        if live && out == Collected::Ok && self.reachable {
+            self.calls_sweep().await;
+        }
         out
     }
 
@@ -902,10 +1016,18 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// task's collects fail or the session waits on it
     /// ([`Session::awaits_relay`]): then this round is a collect (during a
     /// hold, its error, within a second).
+    ///
+    /// Without a live session, while a call needs it
+    /// ([`CallDriver::needs_collect`]), the round is a collect (no
+    /// long-poll is parked then), for the calls only ([`Link::collect`]).
     pub async fn tend(&mut self) -> Collected {
         self.check_gap(Utc::now());
         if !self.views_live(Utc::now()) {
+            if self.calls.needs_collect() {
+                return self.collect().await;
+            }
             self.inbound.clear();
+            self.calls_round(false).await;
             return Collected::NoSession;
         }
         // What the task's collects already prove, first.
@@ -922,6 +1044,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 c => c,
             };
         }
+        self.calls_round(true).await;
         let got = self.session.tend(&mut self.store, since).await;
         let out = match got {
             Ok(events) => {
@@ -931,11 +1054,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
                 if fresh && !self.session.relay_failed() {
                     self.reachable = true;
                 }
-                for m in &events {
-                    let e = self.access.observe(&mut self.session, &mut self.store, m);
-                    self.noted(&e);
-                    self.route(m);
-                }
+                self.take_in(events, true).await;
                 Collected::Ok
             }
             Err(e) => {
@@ -944,6 +1063,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             }
         };
         self.settle_inbound();
+        if out == Collected::Ok && fresh && self.reachable {
+            self.calls_sweep().await;
+        }
         out
     }
 
@@ -1461,6 +1583,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             if Utc::now() >= exp {
                 return Err(RequestFailed::Lapsed);
             }
+            // The calls' timers run on while this waits (a call outlives
+            // the session).
+            self.calls_round(self.views_live(Utc::now())).await;
             let got = self.session.poll(&mut self.store).await;
             self.log_rotation_refusals();
             match got {
@@ -1469,20 +1594,21 @@ impl<T: Transport, C: Clock> Link<T, C> {
                     if !msgs.is_empty() {
                         self.vault_answered();
                     }
-                    let mut granted = false;
+                    let (mut granted, mut denied) = (false, false);
+                    // The whole batch is taken, a denial's included: what
+                    // comes after it is not lost.
                     for m in &msgs {
-                        let e = self.access.observe(&mut self.session, &mut self.store, m);
-                        self.noted(&e);
-                        self.route(m);
+                        let e = self.take_one(m, true).await;
                         match e {
                             Ok(Some(AccessEvent::Granted(_))) => granted = true,
                             // A denial from before this request's answer is
                             // about an earlier one.
-                            Ok(Some(AccessEvent::Denied)) if !granted && m.ts >= answered_at => {
-                                return Err(if self.access.active_at(Utc::now()) { RequestFailed::DeniedWhileLive } else { RequestFailed::Denied });
-                            }
+                            Ok(Some(AccessEvent::Denied)) if !granted && m.ts >= answered_at => denied = true,
                             _ => {}
                         }
+                    }
+                    if denied {
+                        return Err(if self.access.active_at(Utc::now()) { RequestFailed::DeniedWhileLive } else { RequestFailed::Denied });
                     }
                     if self.unlinked() {
                         return Err(RequestFailed::Unlinked);
@@ -1529,7 +1655,14 @@ impl<T: Transport, C: Clock> Link<T, C> {
 
     /// End all of this desktop's access (the person's End session, §6.8:
     /// no session named). The session is dropped here at once.
+    ///
+    /// A call placed or in progress here is ended first
+    /// ([`CallDriver::end_access`], CALLS-PLAN §14.2 "Sessions"): its
+    /// `call.end{unavailable}` is only stored, with nothing waited for;
+    /// the access end is stored after it, and the two are deposited in that
+    /// order. Access ends whatever became of the call's end.
     pub async fn end(&mut self) -> Result<EndOutcome, AccessError> {
+        self.calls.end_access(&mut self.access, &mut self.session, &mut self.store).await;
         // A new end: an earlier one's settling no longer applies (#80).
         self.end_settled = None;
         self.end_seen = true;
@@ -1876,6 +2009,19 @@ pub fn next_collect_wait(last: std::time::Duration, c: Collected) -> std::time::
     }
 }
 
+/// The wait before the next round of [`collect_loop`] after `c`, the last
+/// wait having been `last`: after a failed collect its own backoff
+/// ([`next_collect_wait`]: a relay's `retry_after` stands); otherwise
+/// `every`, and at most [`TICK_EVERY`] while the calls need a tick (a call
+/// is placed, rings or is active here, or a read for one waits).
+pub fn round_wait(last: std::time::Duration, c: Collected, every: std::time::Duration, calls_tick: bool) -> std::time::Duration {
+    match c {
+        Collected::Ok | Collected::NoSession if calls_tick => every.min(TICK_EVERY),
+        Collected::Ok | Collected::NoSession => every,
+        Collected::Failed { .. } => next_collect_wait(last, c),
+    }
+}
+
 /// Collect the mailbox while an access session runs, and hand what came
 /// for the views to `deliver`, with the link's snapshot as the collect
 /// left it (Phase 5, 5.1). Ends when the link is gone. Polls stop on their
@@ -1905,17 +2051,35 @@ pub async fn collect_loop<T: Transport, C: Clock>(
     // `PumpHandle::wait_queued`).
     let mut pump: Option<PumpHandle> = link.lock().await.as_ref().and_then(|l| l.pump.clone());
     loop {
+        let mut left = wait;
+        let mut queued = false;
         if failed {
             tokio::time::sleep(ROUND_PAUSE).await;
-        }
-        let left = if failed { wait.saturating_sub(ROUND_PAUSE) } else { wait };
-        let queued = match &pump {
-            Some(p) => p.wait_queued(left).await,
-            None => {
-                tokio::time::sleep(left).await;
-                false
+            left = left.saturating_sub(ROUND_PAUSE);
+            // No collect before the backoff is over, but the calls' time
+            // runs on: every second a look under the lock, and a round of
+            // the calls alone if they need one (a keep-alive, a ring's end,
+            // a read's limit, what an operation kept for them). Looked at
+            // each time: a call may begin during the backoff. A slice with
+            // nothing to do costs only the look.
+            while !left.is_zero() {
+                if let Ok(mut slot) = link.try_lock() {
+                    let Some(l) = slot.as_mut() else { return };
+                    if l.calls_due() {
+                        l.calls_tick().await;
+                    }
+                }
+                let slice = left.min(TICK_EVERY);
+                if wait_queued(&pump, slice).await {
+                    queued = true;
+                    break;
+                }
+                left -= slice;
             }
-        };
+        }
+        if !queued {
+            queued = wait_queued(&pump, left).await;
+        }
         let (batch, snap) = {
             let mut slot = if queued {
                 link.lock().await
@@ -1931,15 +2095,29 @@ pub async fn collect_loop<T: Transport, C: Clock>(
             let queued = queued && pump.as_ref().is_some_and(PumpHandle::has_queued);
             let c = if queued || l.pump.is_none() { l.collect().await } else { l.tend().await };
             failed = matches!(c, Collected::Failed { .. });
-            wait = match c {
-                Collected::Ok | Collected::NoSession => every,
-                Collected::Failed { .. } => next_collect_wait(wait, c),
-            };
+            wait = round_wait(wait, c, every, l.calls.needs_tick());
             (l.take_inbound(), l.snapshot(Utc::now()))
         };
         deliver(batch, snap);
     }
 }
+
+/// Wait up to `d` for the collecting task to queue something (just `d`
+/// with none): whether it did.
+async fn wait_queued(pump: &Option<PumpHandle>, d: std::time::Duration) -> bool {
+    match pump {
+        Some(p) => p.wait_queued(d).await,
+        None => {
+            tokio::time::sleep(d).await;
+            false
+        }
+    }
+}
+
+/// The calls' messages an operation's wait may keep for the next round
+/// ([`Link::drain_held`]); past it the oldest is dropped (chosen: far more
+/// than a call's messages between two rounds).
+pub const CALLS_LATER_KEEP: usize = 256;
 
 /// The least wait after a failed round of [`collect_loop`].
 pub const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2028,6 +2206,9 @@ pub(crate) mod fake;
 
 #[cfg(test)]
 mod collect_tests;
+
+#[cfg(test)]
+mod call_tests;
 
 #[cfg(test)]
 mod tests {

@@ -97,6 +97,8 @@ pub(crate) struct Faults {
     /// Take this many deposits, then answer them as a transport failure
     /// (`possibly_delivered`): stored at the relay, the answer lost.
     pub(crate) lost_answers: usize,
+    /// The same for the deposit numbered this (counting `deposits_seen`).
+    pub(crate) lost_at: Option<usize>,
     /// Answer the pair-code salt list, or the redeem, with this error.
     pub(crate) salts_error: Option<RelayError>,
     pub(crate) redeem_error: Option<RelayError>,
@@ -176,7 +178,7 @@ impl Transport for Mem {
         if hang {
             std::future::pending::<()>().await;
         }
-        {
+        let n = {
             let mut f = self.faults.lock().unwrap();
             let n = f.deposits_seen;
             f.deposits_seen += 1;
@@ -219,7 +221,8 @@ impl Transport for Mem {
                 f.clock_deposits -= 1;
                 return Err(DepositError { error: RelayError::ClockSkew { server_date: f.clock_date }, possibly_delivered: false });
             }
-        }
+            n
+        };
         let id = new_ulid(Utc::now()).unwrap();
         let mut r = self.relay.lock().unwrap();
         r.log.push(format!("{} deposit", self.name));
@@ -230,6 +233,9 @@ impl Transport for Mem {
         mb.push(Message { msg_id: id.clone(), deposited_at: "t".into(), sender: encode_key(&self.key.verifying_key()), jti: None, payload: payload.to_vec() });
         drop(r);
         let mut f = self.faults.lock().unwrap();
+        if f.lost_at == Some(n) {
+            return Err(DepositError { error: RelayError::Transport, possibly_delivered: true });
+        }
         if f.lost_answers > 0 {
             f.lost_answers -= 1;
             return Err(DepositError { error: RelayError::Transport, possibly_delivered: true });
