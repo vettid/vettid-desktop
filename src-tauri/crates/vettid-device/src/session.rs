@@ -636,8 +636,10 @@ impl<T: Transport, C: Clock> Session<T, C> {
     fn lost(&mut self, e: OutboxEntry) {
         // An hs.confirm that surely never went no longer counts as queued:
         // the next maintain queues one again (§6.3.1).
+        // The next one waits a minute from now (see `maintain`).
         if e.kind == HS_CONFIRM && !e.maybe_stored {
             self.state.confirm_queued_at = None;
+            self.confirm_spaced = Some(tokio::time::Instant::now());
         }
         if e.maybe_stored {
             if let Some(init) = e.re {
@@ -1146,9 +1148,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // restore: they were taken from a valid keyring and responders.
         // Should one not, the session keeps what it has rather than lose
         // keys.
+        let (retired, confirmed) = (c.keys.retired.len(), c.keys.confirmed.is_some());
         let restored = Keyring::restore(fit_ring(c.keys, now), now);
         debug_assert!(restored.is_ok(), "a keyring snapshot restores");
+        // Keys the restore pruned again (past their keep) are stored with
+        // the next batch, even an empty one.
+        let mut pruned = false;
         if let Ok(k) = restored {
+            let snap = k.snapshot();
+            pruned = snap.retired.len() < retired || (confirmed && snap.confirmed.is_none());
             self.keys = k;
         }
         let waiting: Result<Vec<_>, _> = c.awaiting.into_iter().map(|w| fit_waiting(w, now)).collect();
@@ -1165,7 +1173,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.rotation_refusals.truncate(c.rotation_refusals);
         // Dirty as it was before the batch: a change a failed save left
         // unstored (at open, say) still goes with the next one.
-        self.dirty = c.dirty;
+        self.dirty = c.dirty || pruned;
     }
 
     /// Prune what has outlived its keep, then store.
@@ -1939,6 +1947,9 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         // Keys past their keep go first, and are stored with this message
         // whatever becomes of it.
+        // (The keyring's prune here changes nothing one can see: `open`
+        // checks a key's end itself, and `maintain` prunes and stores at
+        // the batch's end. Kept so memory holds no key past its keep.)
         let pruned = self.prune_awaiting(now) | self.keys.prune(now);
         let Ok((inner, under)) = self.keys.open(&env, now) else {
             let ack = self.handle_new_epoch(m, &env, &sender, now);
@@ -2349,9 +2360,17 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         // §6.3.1 "hs.confirm again": the current epoch still unconfirmed,
         // 12 days after the last one queued (or none queued yet: a store
-        // from before this rule), and none waiting in the outbox.
-        if !self.keys.current_confirmed() && !self.confirm_queued() && self.state.confirm_queued_at.is_none_or(|t| now - t >= CONFIRM_AGAIN) {
+        // from before this rule, or one the relay refused for good), and
+        // none waiting in the outbox. With none recorded, at most once a
+        // minute: one the relay refuses each time (a token past its end)
+        // isn't queued again at every round.
+        let due = match self.state.confirm_queued_at {
+            Some(t) => now - t >= CONFIRM_AGAIN,
+            None => self.confirm_spaced.is_none_or(|t| t.elapsed() >= CONFIRM_SPACING),
+        };
+        if !self.keys.current_confirmed() && !self.confirm_queued() && due {
             self.queue_confirm();
+            self.confirm_spaced = Some(tokio::time::Instant::now());
         }
         if self.state.issued_exp - now < REISSUE_BELOW {
             if let Some(body) = self.mint_body(now) {

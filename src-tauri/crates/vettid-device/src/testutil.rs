@@ -68,6 +68,8 @@ pub(crate) struct Faults {
     pub(crate) temporary: usize,
     /// Answer every deposit token_revoked.
     pub(crate) revoked: bool,
+    /// Answer every deposit token_expired (a token past its end).
+    pub(crate) expired: bool,
     /// ... after an earlier attempt of the same call that may have been
     /// stored (a retry): `possibly_delivered`.
     pub(crate) revoked_after_retry: bool,
@@ -176,6 +178,10 @@ impl Transport for Mem {
             f.deposits_seen += 1;
             if f.deposit == Some(n) {
                 let error = RelayError::Relay { status: 400, code: "bad_request".into(), retry_after: None, quota: None };
+                return Err(DepositError { error, possibly_delivered: false });
+            }
+            if f.expired {
+                let error = RelayError::Relay { status: 401, code: "token_expired".into(), retry_after: None, quota: None };
                 return Err(DepositError { error, possibly_delivered: false });
             }
             if f.revoked {

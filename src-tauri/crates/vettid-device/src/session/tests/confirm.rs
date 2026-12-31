@@ -558,8 +558,8 @@ async fn a_confirmation_is_stored_with_a_full_inbox() {
 }
 
 /// An hs.confirm the relay refused for good no longer counts as queued:
-/// the next round queues it again, not 12 days later.
-#[tokio::test]
+/// it is queued again a minute later, not 12 days later.
+#[tokio::test(start_paused = true)]
 async fn an_hs_confirm_that_never_went_is_queued_again() {
     let (relay, mut vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
@@ -575,7 +575,10 @@ async fn an_hs_confirm_that_never_went_is_queued_again() {
     assert_eq!(kinds(&vault.upkeep_now().await), [DEVICE_FEATURES], "the hs.confirm refused for good");
     assert_eq!(s.state.confirm_queued_at, None);
     s.poll(&mut store).await.unwrap();
-    assert_eq!(kinds(&vault.upkeep_now().await), [HS_CONFIRM], "queued again at once");
+    assert!(vault.upkeep_now().await.is_empty(), "not within the minute");
+    tokio::time::advance(CONFIRM_SPACING).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(kinds(&vault.upkeep_now().await), [HS_CONFIRM], "queued again a minute later");
 }
 
 /// One start with the clock set back doesn't move the confirmed epoch's
@@ -778,4 +781,130 @@ async fn a_retired_key_goes_at_an_empty_batch() {
     s.poll(&mut store).await.unwrap();
     assert!(s.keys.snapshot().retired.is_empty());
     assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.is_empty(), "gone from the store");
+}
+
+/// An hs.confirm the relay refuses each time (a token past its end) is
+/// queued again at most once a minute, not at every round.
+#[tokio::test(start_paused = true)]
+async fn an_hs_confirm_refused_each_time_goes_once_a_minute() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    faults.lock().unwrap().expired = true;
+    let tried = || faults.lock().unwrap().deposits_seen;
+    s.poll(&mut store).await.unwrap();
+    let after_fin = tried();
+    assert!(s.state.outbox.is_empty() && s.state.confirm_queued_at.is_none(), "both refused for good");
+    for _ in 0..5 {
+        s.poll(&mut store).await.unwrap();
+    }
+    assert_eq!(tried(), after_fin, "not again within the minute");
+    tokio::time::advance(CONFIRM_SPACING).await;
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(tried(), after_fin + 1, "once, a minute later");
+    s.poll(&mut store).await.unwrap();
+    assert_eq!(tried(), after_fin + 1);
+}
+
+/// An hs.confirm the relay may have stored before it refused it still
+/// counts as queued: no other is queued before its 12 days.
+#[tokio::test]
+async fn an_hs_confirm_that_may_have_gone_still_counts() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    vault.start_rekey().await;
+    s.poll(&mut store).await.unwrap();
+    let fin = vault.finish_rekey().await;
+    vault.deposit_raw(&fin).await;
+    {
+        // The hs.confirm: cut once (it may have been stored), then refused
+        // for good.
+        let mut f = faults.lock().unwrap();
+        f.cut = 1;
+        f.deposit = Some(f.deposits_seen + 1);
+    }
+    s.poll(&mut store).await.unwrap();
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.state.outbox.iter().any(|o| o.kind == HS_CONFIRM), "left the outbox");
+    assert!(s.state.confirm_queued_at.is_some(), "may have gone: still counts");
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.state.outbox.iter().any(|o| o.kind == HS_CONFIRM), "not queued again");
+}
+
+/// Keys a refused save left on disk go with the next batch, even an empty
+/// one.
+#[tokio::test]
+async fn keys_past_their_keep_leave_the_disk_after_a_refused_save() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let (mut s, ticks) = timed(&relay, &faults, &mut store);
+    rekey(&mut s, &mut store, &mut vault).await;
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    vault.upkeep_now().await;
+    assert_eq!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.len(), 1);
+    move_on(&ticks, &mut vault, RECEIVE_KEY_RETENTION + TimeDelta::days(1));
+    store.fail = true;
+    assert!(s.poll(&mut store).await.is_err());
+    store.fail = false;
+    s.poll(&mut store).await.unwrap();
+    assert!(s.keys.snapshot().retired.is_empty());
+    assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().retired.is_empty(), "gone from the disk");
+}
+
+/// The confirmed epoch's keys, past their 48 days, go at an empty batch
+/// with nothing else to store (an hs.confirm queued 9 days before), and at
+/// open.
+#[tokio::test]
+async fn the_confirmed_keys_go_alone_and_at_open() {
+    for at_open in [false, true] {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let (mut s, ticks) = timed(&relay, &faults, &mut store);
+        rekey(&mut s, &mut store, &mut vault).await;
+        vault.upkeep_now().await;
+        move_on(&ticks, &mut vault, TimeDelta::days(40));
+        s.poll(&mut store).await.unwrap();
+        vault.upkeep_now().await;
+        assert!(s.keys.confirmed().is_some());
+        move_on(&ticks, &mut vault, TimeDelta::days(9));
+        let s = if at_open {
+            let at = ticks.load(Ordering::SeqCst);
+            drop(s);
+            session(&relay, &faults, &mut store, Ticking::offset(at))
+        } else {
+            s.poll(&mut store).await.unwrap();
+            assert!(vault.upkeep_now().await.iter().all(|i| i.kind != HS_CONFIRM), "nothing else to store");
+            s
+        };
+        assert!(s.keys.confirmed().is_none(), "at_open {at_open}");
+        assert!(DeviceState::load_paired(&mut store).unwrap().unwrap().confirmed.is_none(), "gone from the disk (at_open {at_open})");
+    }
+}
+
+/// A retired receive key past its 16 days opens nothing, even in the
+/// first batch after (keys are pruned before the batch's messages open).
+#[tokio::test]
+async fn a_retired_key_past_its_keep_opens_nothing() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let (mut s, ticks) = timed(&relay, &faults, &mut store);
+    rekey(&mut s, &mut store, &mut vault).await;
+    // The vault's side of E0, kept to send under it later.
+    let mut e0 = Epoch::restore(vault.old.as_ref().unwrap().snapshot());
+    vault.send("test.event", "{}".into()).await;
+    s.poll(&mut store).await.unwrap();
+    vault.upkeep_now().await;
+    assert_eq!(s.keys.snapshot().retired.len(), 1, "E0 retired");
+    // Within its keep, a message under E0 still opens.
+    let mut m = event("test.early", "{}");
+    let env = e0.seal(&mut m).unwrap();
+    vault.deposit_raw(&env).await;
+    assert_eq!(s.poll(&mut store).await.unwrap().len(), 1, "opened within its keep");
+    move_on(&ticks, &mut vault, RECEIVE_KEY_RETENTION + TimeDelta::days(1));
+    let mut m = event("test.late", "{}");
+    let env = e0.seal(&mut m).unwrap();
+    vault.deposit_raw(&env).await;
+    assert!(s.poll(&mut store).await.unwrap().is_empty(), "not opened");
+    assert!(s.keys.snapshot().retired.is_empty());
 }
