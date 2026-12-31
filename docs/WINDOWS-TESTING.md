@@ -637,10 +637,50 @@ create and replace files in them. The program saved one file a second. Which of 
 in fresh and old runs alike. All succeeded. Whether a refusal retried within the wait was among them, or slow
 DPAPI or disk, wasn't recorded.
 
-**If you see it:** if a test fails with exactly this error, run the tests again without building. If it fails
-again, treat it as a real failure. If a member's program refuses a save, first check that the file isn't
-read-only (same error). Then open an issue with only the `replace: error …` or `replaced after …` line, not the
-whole log: it can hold the user name.
+**If you see it:** a test build prints one line for each refused replace, to the failing test's output:
+`replace refused, tried again: 0xC0000022, try 1, 0 ms waited`, then `… given up …` or `replace succeeded after a refusal: …`
+(`credential::winacl::note_replace`, which exists only in test builds; it names the status, the try and the time,
+never a path or content). A failing test with such a line was refused a save; one without wasn't, whatever its
+error looks like. Run the tests again without building; if it fails again, treat it as a real failure. Then open a
+new card with the failing tests and their `replace …` lines, and the Defender versions (`Get-MpComputerStatus`:
+`AMProductVersion`, `AMEngineVersion`, `AntivirusSignatureVersion`). If a member's program refuses a save, first
+check that the file isn't read-only (same error). Then open an issue with only the `replace: error …` or
+`replaced after …` line, not the whole log: it can hold the user name.
+
+### The refusals stopped (2026-12-31)
+
+Code: `main` at `ab857c5` (#189). Same machine, user and settings as above; nothing was changed in Defender, and no
+step needed administrator rights.
+
+**Measured.**
+
+| Day | Runs of `cargo test -p vettid-desktop --lib` | Result |
+|---|---|---|
+| 12-30 | 10 serial (`--test-threads=1`): 5 at `main` `130dc8d`, 5 at #187's previous head | 9 failures, each in a different test; two more serial runs at #186's head had 4 failures between them |
+| 12-31 | 8 serial: 4 on #189's branch, 4 at `ab857c5` | all passed |
+| 12-31 | 10 parallel, each right after a fresh link of the test binary, at `ab857c5` | all passed |
+
+The 12-31 runs at `ab857c5` (4 serial, 10 parallel) had temporary logging at each refused or retried replace: it
+logged no refusal and no retry. Outside the tests, 16 threads, each making fresh temporary folders and creating and
+replacing a file in them through the real `write_private_file`, made 72,000 saves: on a warm build, over 8 fresh
+links, with 16-byte and 4 KB random contents. None was refused and none took over 100 ms. So many threads in fresh
+folders, a new test binary and the file's size don't cause it on their own.
+
+The same on both days: no restart since 12-24, Defender's platform 4.18.26110.10 (since 12-27 or earlier) and
+engine 1.1.26110.12 (since 12-28), real-time protection on, Controlled Folder Access off. Defender's log
+(`Microsoft-Windows-Windows Defender/Operational`) shows no detection or block from 12-26 on. Its exclusions and
+attack surface reduction rules can't be read without administrator rights and weren't read.
+
+What changed: Defender's security intelligence, updated each morning at about 09:15 (US Eastern); on 12-30 from
+1.469.20.0 to 1.469.40.0, on 12-31 from 1.469.40.0 to 1.469.56.0.
+
+**Likely, not proven.** A Defender filter refused the replace, and the 12-31 security intelligence update ended it.
+Every clean run came after that update; but no run from 12-31 before it exists, so the update matches in time only.
+
+**Not put down to a cause.** The 12-30 failures that read `NotSaved` or `Store(Io)` are refused saves by their text.
+The timing-shaped ones (`EarlierUnconfirmed`, a snapshot still live, `Unconfirmed` for `Malformed`) fit a save that
+waited `DENIED_WAIT` (0.5 s) before it failed or succeeded, but no logging was running then, so this isn't shown. A
+new sighting, with the test build's `replace …` lines, settles it.
 
 ## Not tested yet
 
