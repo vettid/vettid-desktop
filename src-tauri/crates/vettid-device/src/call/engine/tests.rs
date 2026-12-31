@@ -59,7 +59,7 @@ fn ik_b() -> [u8; IK_SIZE] {
 }
 
 fn inner(kind: &str, body: &str, ts: DateTime<Utc>) -> Inner {
-    Inner { id: new_ulid(ts).unwrap(), kind: kind.into(), ts, seq: None, response: None, exp: None, body: Zeroizing::new(body.into()) }
+    Inner { id: new_ulid(ts).unwrap(), kind: kind.into(), ts, seq: None, response: None, exp: None, features: None, body: Zeroizing::new(body.into()) }
 }
 
 fn reply(re: &str, status: Status, body: &str, ts: DateTime<Utc>) -> Inner {
