@@ -34,3 +34,17 @@ test('the app shows the warning as one bar on every view', () => {
   const settings = readFileSync(new URL('../src/lib/views/Settings.svelte', import.meta.url), 'utf8');
   assert.ok(!settings.includes('KeysWarning'));
 });
+
+test('the store is filled from each read, and cleared only with the pairing', () => {
+  const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
+  const store = read('../src/lib/stores/session.ts');
+  const sets = store.match(/keysWarning\.set\([^)]*\)?\)/g) ?? [];
+  // Filled from every answer, and cleared when the backend says the desktop
+  // isn't paired; never on a failed read (the warning stays as last read).
+  assert.deepEqual(sets, ['keysWarning.set(keysWarningFrom(info))', 'keysWarning.set(null)']);
+  assert.match(store, /\} else \{\s*\/\/[^\n]*\n\s*keysWarning\.set\(null\);\s*sessionStore\.set\(\{\s*state: 'inactive'/, 'cleared when not registered');
+  // A log-out that wiped the pairing clears it, in both places.
+  for (const view of ['../src/lib/views/Settings.svelte', '../src/lib/views/SessionExpired.svelte']) {
+    assert.match(read(view), /if \(logoutWiped\(result\)\) \{\s*clearKept\(\);\s*keysWarning\.set\(null\);\s*\}/, view);
+  }
+});
