@@ -1403,11 +1403,12 @@ mod tests {
         let (got, took, now, temps) = save_while_held(SHARE_READ, hold, Some(read_only));
         assert!(got.is_ok(), "{got:?}");
         assert!(took >= hold + read_only, "{took:?}");
-        // The retries are noted, and the replace that followed them.
+        // The retries are noted, and the replace that followed them. (Whether
+        // a try falls in the read-only window is timing: the read-only test
+        // covers 0xC0000022.)
         let notes = take_replace_notes();
         assert!(notes.iter().any(|n| n.starts_with("replace refused, tried again: 0xC0000043")), "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("replace refused, tried again: 0xC0000022")), "{notes:?}");
-        assert!(notes.last().is_some_and(|n| n.starts_with("replace succeeded after a refusal: 0xC0000022, try ")), "{notes:?}");
+        assert!(notes.last().is_some_and(|n| n.starts_with("replace succeeded after a refusal: 0x")), "{notes:?}");
         assert_eq!((now.as_slice(), temps), (&b"second"[..], 0));
     }
 
