@@ -836,6 +836,8 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
         let status = try_rename(class);
         if status >= 0 {
             if attempt > 1 {
+                #[cfg(test)]
+                note_replace("succeeded after a refusal", last, attempt, waited_busy + waited_denied);
                 log::warn!(
                     "Credential store: replaced after {} attempts, {} ms waited (last error 0x{:08X})",
                     attempt,
@@ -851,6 +853,8 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
             class = FileRenameInformation;
             continue;
         }
+        #[cfg(test)]
+        let so_far = waited_busy + waited_denied;
         let (bound, waited) = match status {
             STATUS_SHARING_VIOLATION => (REPLACE_WAIT, &mut waited_busy),
             STATUS_ACCESS_DENIED => (DENIED_WAIT, &mut waited_denied),
@@ -858,6 +862,8 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
         };
         let left = bound.saturating_sub(*waited);
         if left.is_zero() {
+            #[cfg(test)]
+            note_replace("refused, given up", status, attempt, so_far);
             return Err(failed(format!(
                 "replace: error 0x{:08X} after {} attempts, {} ms waited",
                 status as u32,
@@ -865,12 +871,38 @@ fn rename_by_handle(file: HANDLE, folder: HANDLE, name: &str) -> Result<(), AclE
                 (waited_busy + waited_denied).as_millis()
             )));
         }
+        #[cfg(test)]
+        note_replace("refused, tried again", status, attempt, so_far);
         last = status;
         let start = std::time::Instant::now();
         std::thread::sleep(replace_pause(attempt).min(left));
         *waited += start.elapsed();
         attempt += 1;
     }
+}
+
+/// Under test only: one line for each refused replace of
+/// [`rename_by_handle`] (tried again, or given up) and for a replace that
+/// succeeded after one, printed so that a test that fails shows whether a
+/// save was refused (docs/WINDOWS-TESTING.md). It names the status, the try
+/// and the milliseconds waited so far; never a path or content. The lines
+/// are kept for the thread too, for [`take_replace_notes`].
+#[cfg(test)]
+fn note_replace(what: &str, status: i32, attempt: u32, waited: std::time::Duration) {
+    let line = format!("replace {what}: 0x{:08X}, try {attempt}, {} ms waited", status as u32, waited.as_millis());
+    eprintln!("{line}");
+    REPLACE_NOTES.with(|n| n.borrow_mut().push(line));
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines [`note_replace`] kept on this thread since the last call.
+#[cfg(test)]
+fn take_replace_notes() -> Vec<String> {
+    REPLACE_NOTES.with(|n| n.take())
 }
 
 /// How long, in all, [`rename_by_handle`] pauses for another program to let
@@ -1367,9 +1399,16 @@ mod tests {
     fn a_denial_after_sharing_violations_has_its_own_wait() {
         let hold = std::time::Duration::from_secs(1);
         let read_only = std::time::Duration::from_millis(300);
+        take_replace_notes();
         let (got, took, now, temps) = save_while_held(SHARE_READ, hold, Some(read_only));
         assert!(got.is_ok(), "{got:?}");
         assert!(took >= hold + read_only, "{took:?}");
+        // The retries are noted, and the replace that followed them. (Whether
+        // a try falls in the read-only window is timing: the read-only test
+        // covers 0xC0000022.)
+        let notes = take_replace_notes();
+        assert!(notes.iter().any(|n| n.starts_with("replace refused, tried again: 0xC0000043")), "{notes:?}");
+        assert!(notes.last().is_some_and(|n| n.starts_with("replace succeeded after a refusal: 0x")), "{notes:?}");
         assert_eq!((now.as_slice(), temps), (&b"second"[..], 0));
     }
 
@@ -1383,10 +1422,24 @@ mod tests {
         let path = dir.join("connection.enc");
         write_private_file(&dir, "connection.enc", b"first").unwrap();
         let _ro = ReadOnly::set(&path);
+        take_replace_notes();
         let e = write_private_file(&dir, "connection.enc", b"second").unwrap_err().to_string();
         assert!(e.contains("replace: error 0xC0000022"), "{e}");
         let waited = waited_ms(&e);
         assert!(waited >= DENIED_WAIT.as_millis() && waited < REPLACE_WAIT.as_millis(), "{e}");
+        // Each refusal is noted for the test's output: tried again, then
+        // given up, with the status, the try and the time; nothing else.
+        let notes = take_replace_notes();
+        let (last, tried) = notes.split_last().expect("noted");
+        assert!(!tried.is_empty(), "{notes:?}");
+        for (i, n) in tried.iter().enumerate() {
+            assert!(n.starts_with(&format!("replace refused, tried again: 0xC0000022, try {}, ", i + 1)), "{n}");
+        }
+        assert!(last.starts_with(&format!("replace refused, given up: 0xC0000022, try {}, ", tried.len() + 1)), "{last}");
+        assert!(last.ends_with(&format!(", {waited} ms waited")), "{last} / {e}");
+        for n in &notes {
+            assert!(!n.contains("connection") && !n.contains('\\') && !n.contains("first") && !n.contains("second"), "{n}");
+        }
         assert_eq!((std::fs::read(&path).unwrap().as_slice(), temps_in(&dir)), (&b"first"[..], 0));
     }
 
