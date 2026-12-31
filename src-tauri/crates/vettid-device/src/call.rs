@@ -113,6 +113,8 @@ pub enum CallError {
     Vault(&'static str),
     /// A call is placed or answered here already.
     Busy,
+    /// No access session: no call is placed (§6.8).
+    NoSession,
     /// This side's own arguments are not valid (a `call_id` that is no
     /// ULID or was used, an empty or too long SDP): nothing was sent.
     Invalid,
@@ -130,6 +132,7 @@ impl std::fmt::Display for CallError {
             Self::Held => f.write_str("call: the vault is held"),
             Self::Vault(code) => write!(f, "call: the vault answered {code}"),
             Self::Busy => f.write_str("call: a call is in progress"),
+            Self::NoSession => f.write_str("call: no access session"),
             Self::Invalid => f.write_str("call: invalid call arguments"),
         }
     }

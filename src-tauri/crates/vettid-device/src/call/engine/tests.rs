@@ -13,71 +13,71 @@ use zeroize::Zeroizing;
 
 use super::*;
 
-const CALL: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T51";
-const CONN_AT_A: &str = "conn-of-b";
-const CONN_AT_B: &str = "conn-of-a";
-const CALL2: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T52";
-const SDP_A: &str = "v=0 caller";
-const SDP_B: &str = "v=0 callee";
+pub(super) const CALL: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T51";
+pub(super) const CONN_AT_A: &str = "conn-of-b";
+pub(super) const CONN_AT_B: &str = "conn-of-a";
+pub(super) const CALL2: &str = "01JB2Z6V9K3M4N5P6Q7R8S9T52";
+pub(super) const SDP_A: &str = "v=0 caller";
+pub(super) const SDP_B: &str = "v=0 callee";
 
-fn b64(b: &[u8]) -> String {
+pub(super) fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-fn t0() -> DateTime<Utc> {
+pub(super) fn t0() -> DateTime<Utc> {
     DateTime::from_timestamp(1_900_000_000, 0).unwrap()
 }
 
-fn secs(n: i64) -> TimeDelta {
+pub(super) fn secs(n: i64) -> TimeDelta {
     TimeDelta::seconds(n)
 }
 
 /// The monotonic clock at [`t0`].
-fn mono0() -> tokio::time::Instant {
+pub(super) fn mono0() -> tokio::time::Instant {
     static BASE: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
     *BASE.get_or_init(tokio::time::Instant::now)
 }
 
 /// Both clocks at `wall`, moved on together from [`t0`].
-fn at(wall: DateTime<Utc>) -> Now {
+pub(super) fn at(wall: DateTime<Utc>) -> Now {
     Now { wall, mono: mono0() + (wall - t0()).to_std().unwrap() }
 }
 
 /// The wall clock at `wall`, the monotonic one `mono` after [`t0`]: a
 /// clock set, or a sleep it doesn't count.
-fn at2(wall: DateTime<Utc>, mono: TimeDelta) -> Now {
+pub(super) fn at2(wall: DateTime<Utc>, mono: TimeDelta) -> Now {
     Now { wall, mono: mono0() + mono.to_std().unwrap() }
 }
 
 /// A's vault's key and B's, as their sessions give them.
-fn ik_a() -> [u8; IK_SIZE] {
+pub(super) fn ik_a() -> [u8; IK_SIZE] {
     SigningKey::from_bytes(&[0x63; 32]).verifying_key().to_bytes()
 }
 
-fn ik_b() -> [u8; IK_SIZE] {
+pub(super) fn ik_b() -> [u8; IK_SIZE] {
     SigningKey::from_bytes(&[0x64; 32]).verifying_key().to_bytes()
 }
 
-fn inner(kind: &str, body: &str, ts: DateTime<Utc>) -> Inner {
+pub(super) fn inner(kind: &str, body: &str, ts: DateTime<Utc>) -> Inner {
     Inner { id: new_ulid(ts).unwrap(), kind: kind.into(), ts, seq: None, response: None, exp: None, body: Zeroizing::new(body.into()) }
 }
 
-fn reply(re: &str, status: Status, body: &str, ts: DateTime<Utc>) -> Inner {
+pub(super) fn reply(re: &str, status: Status, body: &str, ts: DateTime<Utc>) -> Inner {
     let mut m = inner(TYPE_START, body, ts);
     m.response = Some(Response { re: re.into(), status });
     m
 }
 
 /// The two members: A calls B.
-struct World {
-    a_device: SigningKey,
-    a_vault: SigningKey,
-    b_device: SigningKey,
-    b_vault: SigningKey,
+pub(super) struct World {
+    pub(super) a_device: SigningKey,
+    pub(super) a_vault: SigningKey,
+    pub(super) b_device: SigningKey,
+    pub(super) b_vault: SigningKey,
 }
 
 impl World {
-    fn new() -> World {
+    pub(super) fn new() -> World {
         World {
             a_device: SigningKey::from_bytes(&[0x61; 32]),
             a_vault: SigningKey::from_bytes(&[0x63; 32]),
@@ -86,33 +86,33 @@ impl World {
         }
     }
 
-    fn a(&self) -> CallEngine {
-        CallEngine::new(sdp_any)
+    pub(super) fn a(&self) -> CallEngine {
+        live(CallEngine::new(sdp_any))
     }
 
-    fn b(&self) -> CallEngine {
-        CallEngine::new(sdp_any)
+    pub(super) fn b(&self) -> CallEngine {
+        live(CallEngine::new(sdp_any))
     }
 
     /// A call from A to B, as `Outgoing::place` names it from A's record of
     /// B.
-    fn to_b(&self) -> Placed {
+    pub(super) fn to_b(&self) -> Placed {
         Placed { connection_id: CONN_AT_A.into(), parties: self.parties(), again: false }
     }
 
     /// A call from B to A.
-    fn to_a(&self) -> Placed {
+    pub(super) fn to_a(&self) -> Placed {
         let p = self.parties();
         Placed { connection_id: CONN_AT_B.into(), parties: vettid_vms::call::Parties { caller: p.callee, callee: p.caller }, again: false }
     }
 
-    fn parties(&self) -> vettid_vms::call::Parties {
+    pub(super) fn parties(&self) -> vettid_vms::call::Parties {
         vettid_vms::call::Parties { caller: self.a_vault.verifying_key().to_bytes(), callee: self.b_vault.verifying_key().to_bytes() }
     }
 
     /// An offer at B, checked as `Incoming::check_offer` checks it, with
     /// `record` as B's record of the caller's key: `None` where it refuses.
-    fn checked_at_b(&self, m: &Inner, record: [u8; IK_SIZE]) -> Option<Checked> {
+    pub(super) fn checked_at_b(&self, m: &Inner, record: [u8; IK_SIZE]) -> Option<Checked> {
         let f = offer_fields(m)?;
         if f.connection_id() != CONN_AT_B {
             return None;
@@ -125,11 +125,11 @@ impl World {
 
     /// B's driver with an offer: checked against B's record of A, then to
     /// the engine; nothing if the check refuses it.
-    fn ring(&self, b: &mut CallEngine, m: &Inner, now: DateTime<Utc>) -> Vec<Action> {
+    pub(super) fn ring(&self, b: &mut CallEngine, m: &Inner, now: DateTime<Utc>) -> Vec<Action> {
         self.ring_with(b, m, self.a_vault.verifying_key().to_bytes(), now)
     }
 
-    fn ring_with(&self, b: &mut CallEngine, m: &Inner, record: [u8; IK_SIZE], now: DateTime<Utc>) -> Vec<Action> {
+    pub(super) fn ring_with(&self, b: &mut CallEngine, m: &Inner, record: [u8; IK_SIZE], now: DateTime<Utc>) -> Vec<Action> {
         match self.checked_at_b(m, record) {
             Some(c) => b.on_offer(m, c, &self.b_vault.verifying_key().to_bytes(), at(now), at(now)),
             None => Vec::new(),
@@ -139,7 +139,7 @@ impl World {
 
 /// The driver answering, with the connection confirmed: the offer taken,
 /// then answered.
-fn answer_now(e: &mut CallEngine, device: &SigningKey, call_id: &str, sdp: &str, now: DateTime<Utc>) -> Vec<Action> {
+pub(super) fn answer_now(e: &mut CallEngine, device: &SigningKey, call_id: &str, sdp: &str, now: DateTime<Utc>) -> Vec<Action> {
     match e.take_ringing(call_id, at(now)) {
         Some(c) => e.answer(device, c.offer, sdp, at(now)).unwrap_or_default(),
         None => Vec::new(),
@@ -147,7 +147,7 @@ fn answer_now(e: &mut CallEngine, device: &SigningKey, call_id: &str, sdp: &str,
 }
 
 /// The tests' SDP check: any SDP (DC3 brings the real one).
-fn sdp_any(_: Media, _: &str) -> bool {
+pub(super) fn sdp_any(_: Media, _: &str) -> bool {
     true
 }
 
@@ -156,29 +156,35 @@ thread_local! {
 }
 
 /// An SDP check that records what it saw and refuses it.
-fn sdp_refuse_and_record(media: Media, sdp: &str) -> bool {
+pub(super) fn sdp_refuse_and_record(media: Media, sdp: &str) -> bool {
     SDP_SEEN.with(|s| s.borrow_mut().push((media, sdp.to_owned())));
     false
 }
 
+/// An engine in a live access session.
+pub(super) fn live(mut e: CallEngine) -> CallEngine {
+    assert!(e.set_session(true).is_empty());
+    e
+}
+
 /// A canonical ICE configuration and its `ice_sig` by `vault`.
-fn ice(vault: &SigningKey, call_id: &str, exp: i64) -> (String, String) {
+pub(super) fn ice(vault: &SigningKey, call_id: &str, exp: i64) -> (String, String) {
     let config = format!(r#"{{"v":1,"call_id":"{call_id}","exp":{exp},"ice_servers":[{{"urls":["stun:stun.example.org:3478"]}}]}}"#);
     let sig = sign(vault, LABEL_ICE, config.as_bytes());
     (b64(config.as_bytes()), b64(&sig))
 }
 
-fn start_answer_body(vault: &SigningKey, call_id: &str, exp: i64) -> String {
+pub(super) fn start_answer_body(vault: &SigningKey, call_id: &str, exp: i64) -> String {
     let (config, sig) = ice(vault, call_id, exp);
     Builder::new().string("call_id", call_id).string("exp", &format_ts(t0() + secs(45))).raw("ice_config", &format!("\"{config}\"")).raw("ice_sig", &format!("\"{sig}\"")).finish()
 }
 
-fn field(body: &str, name: &str) -> String {
+pub(super) fn field(body: &str, name: &str) -> String {
     strict_json::parse_object(body.as_bytes()).unwrap().string(name).unwrap()
 }
 
 /// The only `Start` action, for any call.
-fn start_body_any(out: &[Action]) -> String {
+pub(super) fn start_body_any(out: &[Action]) -> String {
     match out {
         [Action::Start { body, .. }] => body.to_string(),
         other => panic!("{other:?}"),
@@ -186,7 +192,7 @@ fn start_body_any(out: &[Action]) -> String {
 }
 
 /// The only `Start` action.
-fn start_body(out: &[Action]) -> String {
+pub(super) fn start_body(out: &[Action]) -> String {
     match out {
         [Action::Start { call_id, body }] if call_id == CALL => body.to_string(),
         other => panic!("{other:?}"),
@@ -195,7 +201,7 @@ fn start_body(out: &[Action]) -> String {
 
 /// A's vault turns `call.start` into B's `call.offer`: vouched by A's
 /// vault, with B's vault's ICE configuration.
-fn offer_from(w: &World, start: &str, ts: DateTime<Utc>, exp: DateTime<Utc>) -> Inner {
+pub(super) fn offer_from(w: &World, start: &str, ts: DateTime<Utc>, exp: DateTime<Utc>) -> Inner {
     let o = strict_json::parse_object(start.as_bytes()).unwrap();
     let call_id = o.string("call_id").unwrap();
     let ek = o.base64("ek", None).unwrap();
@@ -228,7 +234,7 @@ fn offer_from(w: &World, start: &str, ts: DateTime<Utc>, exp: DateTime<Utc>) -> 
 }
 
 /// B's vault turns B's `call.answer` into A's: vouched by B's vault.
-fn answer_from(w: &World, answer: &str, ts: DateTime<Utc>) -> Inner {
+pub(super) fn answer_from(w: &World, answer: &str, ts: DateTime<Utc>) -> Inner {
     let o = strict_json::parse_object(answer.as_bytes()).unwrap();
     let call_id = o.string("call_id").unwrap();
     let enc = o.base64("enc", None).unwrap();
@@ -255,7 +261,7 @@ fn answer_from(w: &World, answer: &str, ts: DateTime<Utc>) -> Inner {
 }
 
 /// `body` with field `name` set to the JSON value `v`.
-fn with(body: &str, name: &str, v: &str) -> String {
+pub(super) fn with(body: &str, name: &str, v: &str) -> String {
     let o = strict_json::parse_object(body.as_bytes()).unwrap();
     assert!(o.has(name), "{name}");
     let mut b = Builder::new();
@@ -266,7 +272,7 @@ fn with(body: &str, name: &str, v: &str) -> String {
 }
 
 /// `body` without field `name`.
-fn without(body: &str, name: &str) -> String {
+pub(super) fn without(body: &str, name: &str) -> String {
     let o = strict_json::parse_object(body.as_bytes()).unwrap();
     assert!(o.has(name), "{name}");
     let mut b = Builder::new();
@@ -276,13 +282,13 @@ fn without(body: &str, name: &str) -> String {
     b.finish()
 }
 
-fn end(call_id: &str, reason: &str, ts: DateTime<Utc>) -> Inner {
+pub(super) fn end(call_id: &str, reason: &str, ts: DateTime<Utc>) -> Inner {
     inner(TYPE_END, &Builder::new().string("call_id", call_id).string("reason", reason).finish(), ts)
 }
 
 /// A places the call and the vault takes it; returns the start body and
 /// the request id.
-fn placed(w: &World, a: &mut CallEngine) -> (String, String) {
+pub(super) fn placed(w: &World, a: &mut CallEngine) -> (String, String) {
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, at(t0()));
@@ -292,17 +298,23 @@ fn placed(w: &World, a: &mut CallEngine) -> (String, String) {
 }
 
 /// B rings for A's call and answers it; returns B's `call.answer` body.
-fn rung_and_answered(w: &World, b: &mut CallEngine, start: &str) -> (String, AnswerKey) {
+pub(super) fn rung_and_answered(w: &World, b: &mut CallEngine, start: &str) -> (String, AnswerKey) {
     let out = w.ring(b, &offer_from(w, start, t0() + secs(1), t0() + secs(46)), t0() + secs(1));
     assert!(matches!(&out[..], [Action::Ring { media: Media::Audio, .. }]), "{out:?}");
     let mut out = answer_now(b, &w.b_device, CALL, SDP_B, t0() + secs(5));
+    assert!(is_keepalive(&out.pop().unwrap(), t0() + secs(5)), "the first keep-alive at once");
     let Some(Action::Connected { established: Established::Callee { key, suite: 1, peer_sdp, .. }, .. }) = out.pop() else { panic!() };
     assert_eq!(peer_sdp.as_str(), SDP_A);
     let [Action::StopRinging { .. }, Action::Send { kind: TYPE_ANSWER, body }] = &out[..] else { panic!("{out:?}") };
     (body.to_string(), key)
 }
 
-fn ended_with(out: &[Action]) -> Option<(Option<&str>, &Cause)> {
+/// A `call.keepalive` for CALL sent at `at` (the wall clock).
+pub(super) fn is_keepalive(a: &Action, at: DateTime<Utc>) -> bool {
+    matches!(a, Action::SendOnce { kind: TYPE_KEEPALIVE, body, exp } if field(body, "call_id") == CALL && *exp == at + KEEPALIVE_EVERY)
+}
+
+pub(super) fn ended_with(out: &[Action]) -> Option<(Option<&str>, &Cause)> {
     let sent = out.iter().find_map(|a| match a {
         Action::Send { kind: TYPE_END, body } => Some(body.as_str()),
         _ => None,
@@ -313,7 +325,7 @@ fn ended_with(out: &[Action]) -> Option<(Option<&str>, &Cause)> {
     })
 }
 
-fn reason_of(body: Option<&str>) -> Option<String> {
+pub(super) fn reason_of(body: Option<&str>) -> Option<String> {
     body.map(|b| field(b, "reason"))
 }
 
@@ -331,7 +343,8 @@ fn a_call_set_up_end_to_end() {
     let (answer, b_key) = rung_and_answered(&w, &mut b, &start);
     assert_eq!(b.active(), Some(CALL));
     let out = a.on_message(&answer_from(&w, &answer, t0() + secs(6)), &ik_a(), at(t0() + secs(6)));
-    let [Action::Connected { established: Established::Caller { key, suite: 1, peer_sdp, peer_device_ik }, .. }] = &out[..] else { panic!("{out:?}") };
+    let [Action::Connected { established: Established::Caller { key, suite: 1, peer_sdp, peer_device_ik }, .. }, ka] = &out[..] else { panic!("{out:?}") };
+    assert!(is_keepalive(ka, t0() + secs(6)), "the first keep-alive at once");
     assert_eq!(key.expose(), b_key.expose());
     assert_eq!(peer_sdp.as_str(), SDP_B);
     assert_eq!(*peer_device_ik, w.b_device.verifying_key().to_bytes());
@@ -422,7 +435,7 @@ fn messages_before_the_start_answer_are_kept_and_used_once_it_comes() {
     assert!(a.on_message(&ice_msg, &ik_a(), at(t0() + secs(6))).is_empty());
     assert!(a.on_message(&answer_from(&w, &answer, t0() + secs(7)), &ik_a(), at(t0() + secs(7))).is_empty());
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(8)), &ik_a(), at(t0() + secs(8)));
-    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Candidates { .. }, Action::Connected { .. }]), "{out:?}");
+    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Candidates { .. }, Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
 }
 
 #[test]
@@ -458,7 +471,7 @@ fn messages_before_the_start_answer_are_kept_while_it_is_placed() {
     // The start answer comes 28 s later (after the second retransmission,
     // due first): the answer kept is used.
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(29)), &ik_a(), at(t0() + secs(29)));
-    assert!(matches!(&out[..], [Action::Retransmit { .. }, Action::Placed { .. }, Action::Connected { .. }]), "{out:?}");
+    assert!(matches!(&out[..], [Action::Retransmit { .. }, Action::Placed { .. }, Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
 }
 
 #[test]
@@ -732,7 +745,7 @@ fn an_answer_needs_a_ringing_call_and_an_sdp() {
     assert!(answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(45)).is_empty());
     assert!(answer_now(&mut b, &w.b_device, CALL2, SDP_B, t0()).is_empty());
     assert_eq!((b.ringing().count(), b.active()), (1, None));
-    assert_eq!(answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(44)).len(), 3);
+    assert_eq!(answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(44)).len(), 4);
 }
 
 #[test]
@@ -801,7 +814,7 @@ fn the_answer_is_kept_outside_the_cap() {
     }
     let _ = a.on_message(&answer_from(&w, &answer, t0() + secs(6)), &ik_a(), at(t0() + secs(6)));
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(7)), &ik_a(), at(t0() + secs(7)));
-    assert!(matches!(out.last(), Some(Action::Connected { .. })), "{out:?}");
+    assert!(matches!(&out[out.len() - 2..], [Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
 }
 
 #[test]
@@ -869,9 +882,9 @@ fn the_callers_candidates_while_ringing_come_after_the_answer() {
         assert!(b.on_message(&ice_msg, &ik_b(), at(t0())).is_empty());
     }
     let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
-    assert!(matches!(&out[..3], [Action::StopRinging { .. }, Action::Send { kind: TYPE_ANSWER, .. }, Action::Connected { .. }]), "{out:?}");
-    assert_eq!(out[3..].iter().filter(|x| matches!(x, Action::Candidates { .. })).count(), EARLY_CAP);
-    assert_eq!(out.len(), 3 + EARLY_CAP);
+    assert!(matches!(&out[..4], [Action::StopRinging { .. }, Action::Send { kind: TYPE_ANSWER, .. }, Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
+    assert_eq!(out[4..].iter().filter(|x| matches!(x, Action::Candidates { .. })).count(), EARLY_CAP);
+    assert_eq!(out.len(), 4 + EARLY_CAP);
 }
 
 #[test]
@@ -898,7 +911,7 @@ fn the_first_answer_before_the_start_answer_is_the_one_used() {
     let _ = a.on_message(&genuine, &ik_a(), at(t0() + secs(6)));
     let _ = a.on_message(&forged, &ik_a(), at(t0() + secs(6)));
     let out = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(7)), &ik_a(), at(t0() + secs(7)));
-    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Connected { .. }]), "{out:?}");
+    assert!(matches!(&out[..], [Action::Placed { .. }, Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
 }
 
 #[test]
@@ -909,12 +922,12 @@ fn without_the_sdp_check_of_dc3_nothing_rings_and_no_answer_is_used() {
     let offer = offer_from(&w, &start, t0(), t0() + secs(45));
     // The only check outside tests in this part refuses: the genuine offer
     // doesn't ring and nothing is sent.
-    let mut b = CallEngine::new(no_sdp_yet);
+    let mut b = live(CallEngine::new(no_sdp_yet));
     assert!(w.ring(&mut b, &offer, t0()).is_empty());
     assert_eq!(b.ringing().count(), 0);
     // And a caller with it ends a genuine answer not_encrypted, the
     // answer to this very call (it would connect with an SDP check).
-    let mut a = CallEngine::new(no_sdp_yet);
+    let mut a = live(CallEngine::new(no_sdp_yet));
     let (start, _) = placed(&w, &mut a);
     let mut b = w.b();
     let (answer, _) = rung_and_answered(&w, &mut b, &start);
@@ -931,7 +944,7 @@ fn the_sdp_check_runs_after_the_signatures_and_the_suite() {
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
     let good = offer_from(&w, &start, t0(), t0() + secs(45));
     let seen = || SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    let mut b = CallEngine::new(sdp_refuse_and_record);
+    let mut b = live(CallEngine::new(sdp_refuse_and_record));
     let _ = seen();
     // A forged vouch, another connection, an offer without suites: not
     // asked.
@@ -951,7 +964,7 @@ fn the_sdp_check_runs_after_the_signatures_and_the_suite() {
     // As caller: a forged answer isn't asked; the genuine one is, with
     // the callee's SDP.
     for forged in [true, false] {
-        let mut a = CallEngine::new(sdp_refuse_and_record);
+        let mut a = live(CallEngine::new(sdp_refuse_and_record));
         let (start, _) = placed(&w, &mut a);
         let mut b2 = w.b();
         let (answer, _) = rung_and_answered(&w, &mut b2, &start);
@@ -962,6 +975,190 @@ fn the_sdp_check_runs_after_the_signatures_and_the_suite() {
         let want = if forged { vec![] } else { vec![(Media::Audio, SDP_B.to_owned())] };
         assert_eq!(seen(), want, "forged: {forged}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The keep-alive and the session rules.
+
+/// A and B with the call set up, at t0 + 6 s (A) and t0 + 5 s (B).
+pub(super) fn connected(w: &World) -> (CallEngine, CallEngine) {
+    let (mut a, mut b) = (w.a(), w.b());
+    let (start, _) = placed(w, &mut a);
+    let (answer, _) = rung_and_answered(w, &mut b, &start);
+    let out = a.on_message(&answer_from(w, &answer, t0() + secs(6)), &ik_a(), at(t0() + secs(6)));
+    assert!(matches!(&out[..], [Action::Connected { .. }, Action::SendOnce { .. }]), "{out:?}");
+    (a, b)
+}
+
+pub(super) fn keepalives(out: &[Action]) -> usize {
+    out.iter().filter(|x| matches!(x, Action::SendOnce { kind: TYPE_KEEPALIVE, .. })).count()
+}
+
+#[test]
+fn a_keepalive_every_30_s_while_the_call_is_active() {
+    let w = World::new();
+    let (mut a, mut b) = connected(&w);
+    assert_eq!(keepalives(&a.tick(at(t0() + secs(35)))), 0);
+    let out = a.tick(at(t0() + secs(36)));
+    assert!(matches!(&out[..], [k] if is_keepalive(k, t0() + secs(36))), "{out:?}");
+    // A late tick sends one, and the next is 30 s after it.
+    assert_eq!(keepalives(&b.tick(at(t0() + secs(200)))), 1);
+    assert_eq!(keepalives(&b.tick(at(t0() + secs(229)))), 0);
+    assert_eq!(keepalives(&b.tick(at(t0() + secs(230)))), 1);
+    // None once the call ended, and none for a call only ringing or placed.
+    let _ = a.hang_up(CALL);
+    assert_eq!(keepalives(&a.tick(at(t0() + secs(300)))), 0);
+    let mut c = w.a();
+    let _ = placed(&w, &mut c);
+    assert_eq!(keepalives(&c.tick(at(t0() + secs(40)))), 0);
+}
+
+/// The keep-alive runs on both clocks: a wall clock set back doesn't hold
+/// it, and a sleep the monotonic clock doesn't count doesn't either. Its
+/// `exp` is the wall clock's.
+#[test]
+fn the_keepalive_runs_on_both_clocks() {
+    let w = World::new();
+    // B answered at t0 + 5 s on both clocks.
+    let (_, mut b) = connected(&w);
+    let back = t0() - TimeDelta::hours(1);
+    assert_eq!(keepalives(&b.tick(at2(back, secs(34)))), 0);
+    let out = b.tick(at2(back, secs(35)));
+    assert!(matches!(&out[..], [k] if is_keepalive(k, back)), "{out:?}");
+    let (_, mut b) = connected(&w);
+    assert_eq!(keepalives(&b.tick(at2(t0() + secs(34), secs(6)))), 0);
+    assert_eq!(keepalives(&b.tick(at2(t0() + secs(35), secs(6)))), 1);
+}
+
+#[test]
+fn without_a_session_no_call_is_placed_rung_or_answered() {
+    let w = World::new();
+    let mut a = CallEngine::new(sdp_any);
+    assert_eq!(a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).err(), Some(CallError::NoSession));
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+    let offer = offer_from(&w, &start, t0(), t0() + secs(45));
+    let mut b = CallEngine::new(sdp_any);
+    assert!(w.ring(&mut b, &offer, t0()).is_empty());
+    // It rings, the session ends: it stops at once, with nothing sent.
+    let mut b = w.b();
+    assert_eq!(w.ring(&mut b, &offer, t0()).len(), 1);
+    let out = b.set_session(false);
+    assert!(matches!(&out[..], [Action::StopRinging { .. }, Action::Ended { cause: Cause::SessionEnded, .. }]), "{out:?}");
+    assert!(answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(1)).is_empty());
+    // A live session again doesn't bring that call back.
+    let _ = b.set_session(true);
+    assert!(w.ring(&mut b, &offer, t0() + secs(2)).is_empty());
+    // An offer taken to be confirmed when the session ends: not answered.
+    let mut b = w.b();
+    let _ = w.ring(&mut b, &offer, t0());
+    let taken = b.take_ringing(CALL, at(t0() + secs(1))).unwrap();
+    let _ = b.set_session(false);
+    assert!(b.take_ringing(CALL, at(t0() + secs(1))).is_none());
+    assert_eq!(b.answer(&w.b_device, taken.offer, SDP_B, at(t0() + secs(1))).err(), Some(NotAnswered::NotWaiting));
+}
+
+#[test]
+fn a_call_in_progress_outlives_an_expired_session() {
+    let w = World::new();
+    let (mut a, _b) = connected(&w);
+    assert!(a.set_session(false).is_empty());
+    assert_eq!(a.active(), Some(CALL));
+    assert!(a.needs_collect());
+    assert_eq!(keepalives(&a.tick(at(t0() + secs(36)))), 1);
+    let ice_msg = inner(TYPE_ICE, &format!(r#"{{"call_id":"{CALL}"}}"#), t0() + secs(37));
+    assert!(matches!(&a.on_message(&ice_msg, &ik_a(), at(t0() + secs(37)))[..], [Action::Candidates { .. }]));
+    let out = a.on_message(&end(CALL, "hangup", t0() + secs(38)), &ik_a(), at(t0() + secs(38)));
+    assert!(matches!(&out[..], [Action::Ended { .. }]));
+    assert!(!a.needs_collect());
+    // An outgoing call placed in a session goes on after it, too.
+    let mut c = w.a();
+    let _ = placed(&w, &mut c);
+    assert!(c.set_session(false).is_empty());
+    assert!(c.outgoing().is_some() && c.needs_collect());
+}
+
+#[test]
+fn ending_access_on_purpose_hangs_up_first() {
+    let w = World::new();
+    let (mut a, mut b) = connected(&w);
+    for e in [&mut a, &mut b] {
+        let out = e.end_access();
+        let (sent, cause) = ended_with(&out).unwrap();
+        assert_eq!((reason_of(sent).as_deref(), cause), (Some("hangup"), &Cause::AccessEnded));
+        assert_eq!(e.active(), None);
+        assert_eq!(e.place(&w.a_device, &w.to_b(), CALL2, Media::Audio, SDP_A, at(t0())).err(), Some(CallError::NoSession));
+    }
+    let mut c = w.a();
+    let _ = placed(&w, &mut c);
+    assert!(matches!(ended_with(&c.end_access()), Some((Some(_), Cause::AccessEnded))));
+    assert!(w.a().end_access().is_empty());
+    // A call whose start isn't reported sent yet: ended, and its late
+    // report gives the end to send after the start, as for a hang-up.
+    let mut c = w.a();
+    let _ = c.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
+    assert!(matches!(ended_with(&c.end_access()), Some((Some(_), Cause::AccessEnded))));
+    let out = c.started(CALL, &new_ulid(t0()).unwrap(), at(t0()));
+    assert!(matches!(&out[..], [Action::Send { kind: TYPE_END, .. }]), "{out:?}");
+}
+
+pub(super) fn call_list(now: &str, calls: &[String]) -> String {
+    format!(r#"{{"v":2,"now":"{now}","calls":[{}]}}"#, calls.join(","))
+}
+
+pub(super) fn listed(id: &str, direction: &str, state: &str, exp: &str, device: Option<&str>) -> String {
+    let device = device.map(|d| format!(r#","device_id":"{d}""#)).unwrap_or_default();
+    format!(r#"{{"call_id":"{id}","connection_id":"c","direction":"{direction}","media":"audio","state":"{state}","started_at":"2030-03-17T17:46:00.000Z","exp":"{exp}"{device}}}"#)
+}
+
+#[test]
+fn the_sweep_at_start_ends_this_devices_stale_calls_only() {
+    let w = World::new();
+    let (now, past, ahead) = (format_ts(t0()), format_ts(t0() - secs(60)), format_ts(t0() + secs(60)));
+    let (now, past, ahead) = (now.as_str(), past.as_str(), ahead.as_str());
+    let ids = ["01JB2Z6V9K3M4N5P6Q7R8S9T71", "01JB2Z6V9K3M4N5P6Q7R8S9T72", "01JB2Z6V9K3M4N5P6Q7R8S9T73", "01JB2Z6V9K3M4N5P6Q7R8S9T74", "01JB2Z6V9K3M4N5P6Q7R8S9T75", "01JB2Z6V9K3M4N5P6Q7R8S9T76"];
+    let body = call_list(
+        now,
+        &[
+            listed(ids[0], "in", "active", ahead, Some("dev-1")),   // ours, active: failed
+            listed(ids[1], "out", "ringing", past, Some("dev-1")),  // ours, out, past exp: timeout
+            listed(ids[2], "out", "ringing", ahead, Some("dev-1")), // ours, still within exp
+            listed(ids[2], "out", "ringing", now, Some("dev-1")).replace(ids[2], "01JB2Z6V9K3M4N5P6Q7R8S9T77"), // ours, at exp: timeout
+            listed(ids[3], "in", "active", ahead, Some("dev-2")),   // another device's
+            listed(ids[4], "in", "ringing", past, None),            // rings on every device
+            listed("01JB2Z6V9K3M4N5P6Q7R8S9T78", "in", "ringing", past, Some("dev-1")), // incoming: never by this rule
+            listed(ids[5], "out", "ended", past, Some("dev-1")),    // over
+        ],
+    );
+    let mut a = w.a();
+    let out = a.sweep(&body, "dev-1");
+    let ended: Vec<(String, Option<String>, Cause)> = out
+        .chunks(2)
+        .map(|p| match p {
+            [Action::Send { kind: TYPE_END, body }, Action::Ended { call_id, cause }] => (call_id.clone(), Some(field(body, "reason")), cause.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        vec![
+            (ids[0].to_string(), Some("failed".to_string()), Cause::Stale(Reason::Failed)),
+            (ids[1].to_string(), Some("timeout".to_string()), Cause::Stale(Reason::Timeout)),
+            ("01JB2Z6V9K3M4N5P6Q7R8S9T77".to_string(), Some("timeout".to_string()), Cause::Stale(Reason::Timeout)),
+        ]
+    );
+    // Not while a call is in progress here, and not without a device id.
+    let (mut c, _) = connected(&w);
+    assert!(c.sweep(&body, "dev-1").is_empty());
+    assert!(w.a().sweep(&body, "").is_empty());
+    // Nor while a call rings here.
+    let mut a = w.a();
+    let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
+    let mut b = w.b();
+    let _ = w.ring(&mut b, &offer_from(&w, &start, t0(), t0() + secs(45)), t0());
+    assert!(b.sweep(&body, "dev-1").is_empty());
+    // A list without `now` is not judged by this device's clock.
+    assert!(w.a().sweep(&body.replacen(&format!(r#""now":"{now}","#), "", 1), "dev-1").is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,8 +1197,8 @@ fn an_offer_is_answered_only_once_confirmed() {
     assert_eq!(w.ring(&mut b, &offer, t0()).len(), 1);
     let taken = b.take_ringing(CALL, at(t0() + secs(1))).unwrap();
     assert_eq!(b.answer(&w.b_device, taken.offer, "", at(t0() + secs(1))).err(), Some(NotAnswered::BadSdp));
-    let mut out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
-    assert!(matches!(out.pop(), Some(Action::Connected { .. })), "answered after all");
+    let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
+    assert!(out.iter().any(|x| matches!(x, Action::Connected { .. })), "answered after all: {out:?}");
 
     // The reading failed (a timeout): the offer goes back, and the member
     // can answer again.
@@ -1010,8 +1207,8 @@ fn an_offer_is_answered_only_once_confirmed() {
     let taken = b.take_ringing(CALL, at(t0() + secs(1))).unwrap();
     assert!(b.take_ringing(CALL, at(t0() + secs(1))).is_none());
     assert!(b.not_confirmed(CALL, NotConfirmed { error: CallError::Session(crate::session::SessionError::TimedOut), again: Some(Box::new(taken)) }).is_empty());
-    let mut out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
-    assert!(matches!(out.pop(), Some(Action::Connected { .. })), "answered after all");
+    let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(2));
+    assert!(out.iter().any(|x| matches!(x, Action::Connected { .. })), "answered after all: {out:?}");
 
     // Past its ring time: nothing to take.
     let mut b = w.b();
@@ -1354,8 +1551,8 @@ fn answer_says_why_it_did_nothing() {
     assert_eq!(b.answer(&w.b_device, other.offer, SDP_B, at(t0() + secs(1))).err(), Some(NotAnswered::NotWaiting));
     let taken = b.take_ringing(CALL, at(t0() + secs(1))).expect("back");
     let out = b.answer(&w.b_device, taken.offer, SDP_B, at(t0() + secs(1))).unwrap();
-    assert_eq!(out.len(), 3);
-    let [_, Action::Send { kind: TYPE_ANSWER, body }, _] = &out[..] else { panic!("{out:?}") };
+    assert_eq!(out.len(), 4);
+    let [_, Action::Send { kind: TYPE_ANSWER, body }, _, _] = &out[..] else { panic!("{out:?}") };
     let o = strict_json::parse_object(body.as_bytes()).unwrap();
     assert!(o.bool("keepalive").unwrap(), "keepalive in call.answer");
 }
@@ -1544,16 +1741,15 @@ fn an_offer_that_is_this_call_expired_or_too_long_does_not_ring() {
 #[test]
 fn the_sdp_check_of_an_answer_gets_the_calls_media() {
     let w = World::new();
-    let mut a = CallEngine::new(sdp_refuse_and_record);
+    let mut a = live(CallEngine::new(sdp_refuse_and_record));
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Video, SDP_A, at(t0())).unwrap());
     let id = new_ulid(t0()).unwrap();
     a.started(CALL, &id, at(t0()));
     let _ = a.on_message(&reply(&id, Status::Ok, &start_answer_body(&w.a_vault, CALL, t0().timestamp() + 3600), t0() + secs(1)), &ik_a(), at(t0() + secs(1)));
     let mut b = w.b();
     let _ = w.ring(&mut b, &offer_from(&w, &start, t0() + secs(1), t0() + secs(46)), t0() + secs(1));
-    let mut out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(5));
-    let _ = out.pop();
-    let [_, Action::Send { body, .. }] = &out[..] else { panic!("{out:?}") };
+    let out = answer_now(&mut b, &w.b_device, CALL, SDP_B, t0() + secs(5));
+    let [_, Action::Send { body, .. }, Action::Connected { .. }, Action::SendOnce { .. }] = &out[..] else { panic!("{out:?}") };
     let _ = SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let _ = a.on_message(&answer_from(&w, body, t0() + secs(6)), &ik_a(), at(t0() + secs(6)));
     assert_eq!(SDP_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut())), vec![(Media::Video, SDP_B.to_owned())]);
