@@ -89,16 +89,21 @@
 //!   one however late the tick). At start, with no call here,
 //!   [`CallEngine::sweep`] ends the calls the vault still holds with this
 //!   device as their device (`failed` if active, `timeout` if outgoing and
-//!   past `exp` by the list's `now`).
+//!   past `exp` by the list's `now`), except those that ended here; with a
+//!   call here it is skipped and says so.
 //! - **Sessions (§6.8).** Without a live access session nothing rings and
 //!   no call is placed or answered; one that rings when the session ends
 //!   stops at once, with nothing sent. A call placed or in progress
 //!   outlives an expired session, and the driver keeps collecting while
 //!   [`CallEngine::needs_collect`]. Access ended on purpose
-//!   ([`CallEngine::end_access`]) hangs the call up first.
+//!   ([`CallEngine::end_access`]) ends the call first, `unavailable`
+//!   (CALLS-PLAN §14.2 "Sessions").
 //! - **`call.update`** (`engine/update.rs`, [`UpdateEvent`]): an ICE
 //!   restart or video added or dropped, inside an active call, signed and
 //!   checked under the call's own keys, with its `seq`, glare and timers.
+//!   A peer's offer that comes while this device's call is still placed
+//!   (its answer not yet here) is held, the latest, and checked once the
+//!   call is active, its window counted from its receipt.
 //!
 //! # The driver's contract
 //!
@@ -132,6 +137,10 @@
 //!   new id, and the vault would end the call for this device
 //!   (`unavailable`). [`CallEngine::answer`] says why it did nothing
 //!   ([`NotAnswered`]).
+//!   If the send of the `call.answer` surely never went, the driver carries
+//!   out nothing after it in that list of actions (not the
+//!   [`Action::Connected`], the keep-alive or the candidates): it calls
+//!   [`CallEngine::answer_failed`] at once and carries out what that gives.
 //! - **A refused `call.start`.** [`Cause::Held`] (`owner_check_required`):
 //!   the driver passes the same answer to [`crate::access::Access`]
 //!   (`learn_held_answer`) as for any other request. [`Cause::Refused`]
@@ -148,15 +157,53 @@
 //!   [`crate::session::memory_only`] must cover both before any driver
 //!   uses this engine.
 //! - **`call.keepalive`.** [`Action::SendOnce`] is sent once, from memory,
-//!   with the `exp` given ([`crate::session::Session::send_once`]).
+//!   with the `exp` given ([`crate::session::Session::send_once`]). One
+//!   whose send fails is not sent again and not reported: the next goes 30
+//!   s after it, as usual. The vault ends a call it hears no keep-alive of
+//!   for 90 s (`call.end{failed}`, which reaches the driver as any end);
+//!   the engine doesn't end it for a failed send.
 //! - **`call.update`.** [`Action::Update`] is sent as a request from memory
-//!   only (it carries the SDP; [`crate::session::memory_only`] covers it),
-//!   and its inner id reported with [`CallEngine::update_sent`];
-//!   [`Action::RetransmitUpdate`] goes again under that id. Every response
+//!   only (it carries the SDP; [`crate::session::memory_only`] covers it).
+//!   Once sent (or once it may have arrived), the driver reports it with
+//!   [`CallEngine::update_sent`], naming its `seq` and role (an offer of
+//!   this device's, from [`CallEngine::update`], or its answer, from
+//!   [`CallEngine::update_answer`]) and its inner id. If the send surely
+//!   never went, it calls [`CallEngine::update_failed`] with the same
+//!   `seq` and role instead, so that the offer doesn't block the next one
+//!   for 30 s (it is given up at once, [`UpdateFailure::NotSent`]) and an
+//!   answer is rolled back ([`UpdateEvent::AnswerRolledBack`]).
+//!   [`Action::RetransmitUpdate`] goes again under its id. Every response
 //!   is passed on, however late.
+//! - **What the media does with an update** ([`UpdateEvent`]). A
+//!   [`UpdateEvent::PeerOffer`] handed on before the call's media is up
+//!   (the engine's call is active once it is set up, before the first
+//!   path is found) is held by the driver and answered once the media is
+//!   up, if `answer_by` (and the engine's deadline) still allow; a video
+//!   offer whose `answer_by` is past is answered audio at once. A
+//!   description the media fails to apply: for
+//!   [`UpdateEvent::Answered`] or [`UpdateEvent::AnswerAccepted`] the
+//!   media rolls it back and the driver calls
+//!   [`CallEngine::update_not_applied`] (the peer applied its side, so a
+//!   restoring offer follows); a [`UpdateEvent::PeerOffer`] it can't
+//!   apply is left unanswered (the engine lets it go at its `exp`); an
+//!   own offer it can't make is never passed to [`CallEngine::update`].
+//!   [`UpdateFailure::Stale`] means the change is offered again at once,
+//!   and the member is told nothing; [`UpdateFailure::Busy`] means it is
+//!   offered again once [`CallEngine::update`] no longer answers `Busy`.
+//! - **A restore** ([`UpdateEvent::Restore`]): the driver offers the
+//!   call's current state with [`CallEngine::update`]. If that answers
+//!   [`CallError::Busy`] (a peer's offer came first, or the wait after
+//!   `busy` runs), the driver drops it: the engine asks for it again once
+//!   an offer can go, unless an exchange that succeeds meanwhile has made
+//!   it unneeded.
 //! - **The session.** The driver tells the engine whether this device's
 //!   access session is live ([`CallEngine::set_session`]; none until it
-//!   does), and ends access on purpose through [`CallEngine::end_access`].
+//!   does), and ends access on purpose through [`CallEngine::end_access`]:
+//!   it sends the `call.end{unavailable}` that gives before it ends access
+//!   (CALLS-PLAN §14.2 "Sessions").
+//! - **The sweep.** [`CallEngine::sweep`] answers `None` when it was
+//!   skipped (a call is placed, rings or is active here): the driver runs
+//!   it again, with a fresh `call.list`, once no call is here.
 //!
 //! The ending's cause ([`Cause`]) is internal: what the member reads comes
 //! with DC3, for the owner's approval.
@@ -183,7 +230,7 @@ pub const TYPE_RINGING: &str = "call.ringing";
 pub const TYPE_KEEPALIVE: &str = "call.keepalive";
 
 mod update;
-pub use update::{UpdateEvent, UpdateFailure, TYPE_UPDATE};
+pub use update::{UpdateEvent, UpdateFailure, BUSY_WAIT, MAX_SEQ_JUMP, SENDS_VIDEO, TYPE_UPDATE, UPDATE_GRACE};
 
 /// A `call.keepalive` goes this often while a call is active here, the
 /// first at once (§10.10 "Liveness"); its `exp` is as far ahead.
@@ -444,6 +491,10 @@ struct Outgoing {
     /// The `call.ice` and `call.ringing` that came before it (at most
     /// [`EARLY_CAP`]).
     early: Vec<Inner>,
+    /// A peer's `call.update` offer that came while the call was placed
+    /// (the latest), with when it was received: checked once the call is
+    /// active, its window counted from then (§10.10 "What a device does").
+    held_update: Option<(Inner, Now)>,
 }
 
 struct Incoming {
@@ -499,8 +550,9 @@ pub struct CallEngine {
     incoming: Vec<Incoming>,
     ended: VecDeque<String>,
     /// A call placed here that ended before the driver reported its
-    /// `call.start` sent.
-    unreported: Option<String>,
+    /// `call.start` sent, and the reason of the `call.end` that follows
+    /// that report.
+    unreported: Option<(String, Reason)>,
 }
 
 impl std::fmt::Debug for CallEngine {
@@ -639,7 +691,7 @@ impl CallEngine {
         let o = self.outgoing.take()?;
         self.remember_ended(&o.call_id);
         if o.request.is_none() {
-            self.unreported = Some(o.call_id.clone());
+            self.unreported = Some((o.call_id.clone(), Reason::Hangup));
         }
         Some(o)
     }
@@ -727,6 +779,7 @@ impl CallEngine {
             retries: 0,
             early_answer: None,
             early: Vec::new(),
+            held_update: None,
         });
         Ok(vec![Action::Start { call_id: call_id.to_owned(), body }])
     }
@@ -740,9 +793,8 @@ impl CallEngine {
             o.request = Some((id.to_owned(), now));
             return Vec::new();
         }
-        if self.unreported.as_deref() == Some(call_id) {
-            self.unreported = None;
-            return vec![send_end(call_id, Reason::Hangup)];
+        if let Some((_, reason)) = self.unreported.take_if(|(c, _)| c == call_id) {
+            return vec![send_end(call_id, reason)];
         }
         Vec::new()
     }
@@ -867,7 +919,8 @@ impl CallEngine {
     /// ends `not_encrypted`. Only one answer is taken: the pending call is
     /// consumed by it.
     fn accept(&mut self, m: &Inner, now: Now) -> Vec<Action> {
-        let Some(o) = self.outgoing.take() else { return Vec::new() };
+        let Some(mut o) = self.outgoing.take() else { return Vec::new() };
+        let held = o.held_update.take();
         let (call_id, media, parties) = (o.call_id.clone(), o.media, *o.pending.parties());
         self.remember_ended(&call_id);
         let accepted = (|| {
@@ -898,7 +951,12 @@ impl CallEngine {
             Some(established) => {
                 let Established::Caller { peer_device_ik, .. } = &established else { unreachable!("the caller's") };
                 let ka = self.activate(&call_id, Side::Caller, parties, *peer_device_ik, now);
-                vec![Action::Connected { call_id, established }, ka]
+                let mut out = vec![Action::Connected { call_id, established }, ka];
+                // A peer offer held while the call was placed, checked now.
+                if let Some((u, received)) = held {
+                    out.extend(self.update_event(&u, received, now));
+                }
+                out
             }
             None => vec![send_end(&call_id, Reason::NotEncrypted), Action::Ended { call_id, cause: Cause::NotEncrypted }],
         }
@@ -935,9 +993,15 @@ impl CallEngine {
             return Vec::new();
         }
         let Some(call_id) = call_id_of(&m.body) else { return Vec::new() };
-        if self.outgoing.as_ref().is_some_and(|o| o.call_id == call_id) {
-            // An update comes only for an active call.
+        if let Some(o) = self.outgoing.as_mut().filter(|o| o.call_id == call_id) {
+            // An update comes only for an active call: a peer's offer that
+            // comes while it connects (its answer not yet here) is held,
+            // the latest, until it is active.
             if m.kind == TYPE_UPDATE {
+                let offer = strict_json::parse_object(m.body.as_bytes()).ok().and_then(|b| b.string("role").ok()).is_some_and(|r| r == "offer");
+                if offer {
+                    o.held_update = Some((m.clone(), now));
+                }
                 return Vec::new();
             }
             return self.outgoing_event(m, now);
@@ -950,7 +1014,7 @@ impl CallEngine {
                     vec![Action::Ended { call_id, cause: Cause::Peer(Self::end_reason(m)) }]
                 }
                 TYPE_ICE => vec![candidates(&call_id, m)],
-                TYPE_UPDATE => self.update_event(m, now),
+                TYPE_UPDATE => self.update_event(m, now, now),
                 _ => Vec::new(),
             };
         }
@@ -1262,8 +1326,8 @@ impl CallEngine {
 
     /// Access is ended on purpose (the member's End access, an unlink, or
     /// this desktop's own End session, which warns first): the call placed
-    /// or in progress here is hung up before that ends (the vault would end
-    /// it `unavailable`), and nothing rings any more.
+    /// or in progress here is ended `unavailable` before that ends
+    /// (CALLS-PLAN §14.2 "Sessions"), and nothing rings any more.
     pub fn end_access(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
         let call = match self.end_outgoing() {
@@ -1272,7 +1336,13 @@ impl CallEngine {
         };
         if let Some(call_id) = call {
             self.remember_ended(&call_id);
-            out.push(send_end(&call_id, Reason::Hangup));
+            // A start not yet reported sent: its end follows the report.
+            if let Some((c, reason)) = self.unreported.as_mut() {
+                if *c == call_id {
+                    *reason = Reason::Unavailable;
+                }
+            }
+            out.push(send_end(&call_id, Reason::Unavailable));
             out.push(Action::Ended { call_id, cause: Cause::AccessEnded });
         }
         out.extend(self.set_session(false));
@@ -1285,9 +1355,19 @@ impl CallEngine {
     /// ended: `failed` if active, `timeout` if it is this device's
     /// outgoing call still ringing past its `exp` by the list's `now` (the
     /// vault's clock, never this device's). Other devices' calls are left
-    /// alone. Nothing while a call is placed, rings or is active here.
-    pub fn sweep(&mut self, body: &str, own_device_id: &str) -> Vec<Action> {
-        if self.busy() || !self.incoming.is_empty() || own_device_id.is_empty() {
+    /// alone, and so are calls that ended here already (their end was
+    /// sent). `None`: skipped, since a call is placed, rings or is active
+    /// here; the driver runs it again, with a fresh `call.list`, once none
+    /// is.
+    pub fn sweep(&mut self, body: &str, own_device_id: &str) -> Option<Vec<Action>> {
+        if self.busy() || !self.incoming.is_empty() {
+            return None;
+        }
+        Some(self.sweep_list(body, own_device_id))
+    }
+
+    fn sweep_list(&mut self, body: &str, own_device_id: &str) -> Vec<Action> {
+        if own_device_id.is_empty() {
             return Vec::new();
         }
         let Ok(o) = strict_json::parse_object(body.as_bytes()) else { return Vec::new() };
@@ -1297,7 +1377,7 @@ impl CallEngine {
         for raw in calls {
             let Ok(c) = strict_json::as_object(raw, 1) else { continue };
             let (Ok(call_id), Ok(state)) = (c.string("call_id"), c.string("state")) else { continue };
-            if !valid_ulid(&call_id) || c.opt_string("device_id").ok().flatten().as_deref() != Some(own_device_id) {
+            if !valid_ulid(&call_id) || self.is_ended(&call_id) || c.opt_string("device_id").ok().flatten().as_deref() != Some(own_device_id) {
                 continue;
             }
             let reason = match state.as_str() {

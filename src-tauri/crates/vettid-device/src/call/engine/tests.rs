@@ -1078,14 +1078,16 @@ fn a_call_in_progress_outlives_an_expired_session() {
     assert!(c.outgoing().is_some() && c.needs_collect());
 }
 
+/// CALLS-PLAN §14.2 "Sessions": access ended on purpose ends the call
+/// `unavailable`.
 #[test]
-fn ending_access_on_purpose_hangs_up_first() {
+fn ending_access_on_purpose_ends_the_call_unavailable_first() {
     let w = World::new();
     let (mut a, mut b) = connected(&w);
     for e in [&mut a, &mut b] {
         let out = e.end_access();
         let (sent, cause) = ended_with(&out).unwrap();
-        assert_eq!((reason_of(sent).as_deref(), cause), (Some("hangup"), &Cause::AccessEnded));
+        assert_eq!((reason_of(sent).as_deref(), cause), (Some("unavailable"), &Cause::AccessEnded));
         assert_eq!(e.active(), None);
         assert_eq!(e.place(&w.a_device, &w.to_b(), CALL2, Media::Audio, SDP_A, at(t0())).err(), Some(CallError::NoSession));
     }
@@ -1099,7 +1101,27 @@ fn ending_access_on_purpose_hangs_up_first() {
     let _ = c.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
     assert!(matches!(ended_with(&c.end_access()), Some((Some(_), Cause::AccessEnded))));
     let out = c.started(CALL, &new_ulid(t0()).unwrap(), at(t0()));
-    assert!(matches!(&out[..], [Action::Send { kind: TYPE_END, .. }]), "{out:?}");
+    assert!(matches!(&out[..], [Action::Send { kind: TYPE_END, body }] if field(body, "reason") == "unavailable"), "{out:?}");
+    // A hang-up's late report still gives `hangup`.
+    let mut c = w.a();
+    let _ = c.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap();
+    let _ = c.hang_up(CALL);
+    let out = c.started(CALL, &new_ulid(t0()).unwrap(), at(t0()));
+    assert!(matches!(&out[..], [Action::Send { kind: TYPE_END, body }] if field(body, "reason") == "hangup"), "{out:?}");
+}
+
+/// The call ended by `end_access` is remembered: a sweep after it (the
+/// vault may still list it) doesn't end it again.
+#[test]
+fn a_call_ended_by_end_access_is_not_swept_again() {
+    let w = World::new();
+    let listed_active = call_list(&format_ts(t0()), &[listed(CALL, "out", "active", &format_ts(t0() + secs(60)), Some("dev-1"))]);
+    let (mut a, _) = connected(&w);
+    assert!(ended_with(&a.end_access()).is_some());
+    assert!(a.sweep(&listed_active, "dev-1").unwrap().is_empty());
+    // A device that never had it ends it.
+    let out = w.a().sweep(&listed_active, "dev-1").unwrap();
+    assert!(matches!(ended_with(&out), Some((Some(_), Cause::Stale(Reason::Failed)))), "{out:?}");
 }
 
 pub(super) fn call_list(now: &str, calls: &[String]) -> String {
@@ -1131,7 +1153,7 @@ fn the_sweep_at_start_ends_this_devices_stale_calls_only() {
         ],
     );
     let mut a = w.a();
-    let out = a.sweep(&body, "dev-1");
+    let out = a.sweep(&body, "dev-1").unwrap();
     let ended: Vec<(String, Option<String>, Cause)> = out
         .chunks(2)
         .map(|p| match p {
@@ -1147,18 +1169,24 @@ fn the_sweep_at_start_ends_this_devices_stale_calls_only() {
             ("01JB2Z6V9K3M4N5P6Q7R8S9T77".to_string(), Some("timeout".to_string()), Cause::Stale(Reason::Timeout)),
         ]
     );
-    // Not while a call is in progress here, and not without a device id.
+    // A second sweep ends none of them again: they ended here.
+    assert!(a.sweep(&body, "dev-1").unwrap().is_empty());
+    // Skipped while a call is in progress here, and says so; nothing
+    // without a device id.
     let (mut c, _) = connected(&w);
-    assert!(c.sweep(&body, "dev-1").is_empty());
-    assert!(w.a().sweep(&body, "").is_empty());
+    assert!(c.sweep(&body, "dev-1").is_none());
+    assert!(w.a().sweep(&body, "").unwrap().is_empty());
     // Nor while a call rings here.
     let mut a = w.a();
     let start = start_body(&a.place(&w.a_device, &w.to_b(), CALL, Media::Audio, SDP_A, at(t0())).unwrap());
     let mut b = w.b();
     let _ = w.ring(&mut b, &offer_from(&w, &start, t0(), t0() + secs(45)), t0());
-    assert!(b.sweep(&body, "dev-1").is_empty());
+    assert!(b.sweep(&body, "dev-1").is_none());
+    // Once none is, it runs.
+    let _ = b.decline(CALL);
+    assert_eq!(b.sweep(&body, "dev-1").unwrap().len(), 6);
     // A list without `now` is not judged by this device's clock.
-    assert!(w.a().sweep(&body.replacen(&format!(r#""now":"{now}","#), "", 1), "dev-1").is_empty());
+    assert!(w.a().sweep(&body.replacen(&format!(r#""now":"{now}","#), "", 1), "dev-1").unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------
