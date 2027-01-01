@@ -2362,18 +2362,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // earlier batches, then this one's) is handled right after the
         // message that activates the epoch, in the order it came.
         let mut kept = std::mem::take(&mut self.deferred);
-        let mut kept_refresh = self.kept_refresh.take();
+        // The token requests kept unacked, the one kept before first.
+        let mut kept_refresh: Vec<String> = self.kept_refresh.take().into_iter().collect();
         for m in &msgs {
             let epoch = self.keys.current().id();
             self.kept_refresh_now = false;
             if self.handle(m, &mut events) {
                 acks.push(m.msg_id.clone());
             } else if std::mem::take(&mut self.kept_refresh_now) {
-                // A newer request for a token: the older one is the same
-                // ask, acked so the kept ones can't fill a batch.
-                if let Some(old) = kept_refresh.replace(m.msg_id.clone()).filter(|o| *o != m.msg_id) {
-                    acks.push(old);
-                }
+                kept_refresh.push(m.msg_id.clone());
             }
             if self.keys.current().id() != epoch {
                 kept.append(&mut self.deferred);
@@ -2408,9 +2405,16 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         // Handled and stored: what a rekey in it changed is known now.
         self.collected_all |= all;
-        // The newest kept (a later token in this batch answers it at its
-        // next delivery).
-        self.kept_refresh = kept_refresh;
+        // Of the token requests kept, the last one stays (a later token
+        // answers it at its next delivery); the others are the same ask,
+        // acked so the kept ones can't fill a batch. Never the one kept,
+        // whatever order the relay brings them in.
+        self.kept_refresh = kept_refresh.last().cloned();
+        for id in kept_refresh {
+            if Some(&id) != self.kept_refresh.as_ref() && !acks.contains(&id) {
+                acks.push(id);
+            }
+        }
         for id in acks {
             // Best effort: what isn't acked comes again, and is a duplicate.
             let _ = self.transport.ack(&self.state.relay_url, &id).await;

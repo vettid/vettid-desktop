@@ -3429,3 +3429,42 @@ async fn a_token_taken_outside_a_round_ends_its_try() {
     assert_eq!(s.state.vault_token.as_str(), fresh);
     assert!(s.round_try.is_none());
 }
+
+/// Two kept token requests at the relay, the older one brought again
+/// after the newer one was kept (its ack lost, or a restart while it was
+/// leased): the newer one stays, only the older is acked.
+#[tokio::test(start_paused = true)]
+async fn the_kept_token_request_survives_an_older_one_brought_again() {
+    for restart in [false, true] {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        revoke_held(&faults, &s);
+        assert_eq!(s.send(&mut store, "test.ping", "{}", false).await.unwrap_err(), SessionError::Refused);
+        faults.lock().unwrap().lease = true;
+        vault_deposit(&mut vault, event("relay.token.refresh", "{}"), None).await;
+        s.poll(&mut store).await.unwrap();
+        let b = event("relay.token.refresh", "{}");
+        let b_id = b.id.clone();
+        vault_deposit(&mut vault, b, None).await;
+        if restart {
+            // A still leased: B alone comes, and is kept.
+            s = session(&relay, &faults, &mut store, Ticking::new());
+        } else {
+            // A's ack is lost: it stays at the relay.
+            faults.lock().unwrap().acks = 1;
+        }
+        s.poll(&mut store).await.unwrap();
+        assert_eq!(vault.device_waiting(), 2, "restart {restart}");
+        tokio::time::advance(LEASE + std::time::Duration::from_secs(1)).await;
+        s.poll(&mut store).await.unwrap();
+        assert_eq!(vault.device_waiting(), 1, "restart {restart}: the newer one kept");
+        s.state.vault_token_exp -= TimeDelta::days(1);
+        let (_, ev) = issued(&vault);
+        vault_deposit(&mut vault, ev, None).await;
+        s.poll(&mut store).await.unwrap();
+        assert!(!s.is_refused());
+        tokio::time::advance(LEASE + std::time::Duration::from_secs(1)).await;
+        s.poll(&mut store).await.unwrap();
+        assert!(s.state.seen_inner.contains_key(&b_id), "restart {restart}: answered");
+    }
+}
