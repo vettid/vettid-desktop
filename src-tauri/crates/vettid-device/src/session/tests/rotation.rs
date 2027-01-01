@@ -29,7 +29,7 @@ fn ik(vault: &Vault) -> [u8; 32] {
 #[tokio::test]
 async fn a_notice_is_followed_and_kept() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let paired_ik = s.vault_ik();
     let a = vault.rotate(21);
     vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
@@ -39,7 +39,7 @@ async fn a_notice_is_followed_and_kept() {
     assert!(s.take_rotation_refusals().is_empty());
     assert_eq!(vault.device_waiting(), 0, "acked");
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), ik(&vault), "stored");
     assert_eq!(s.state.vault.paired_ik, paired_ik);
     assert_eq!(s.state.vault.chain.len(), 1);
@@ -49,7 +49,7 @@ async fn a_notice_is_followed_and_kept() {
 #[tokio::test]
 async fn a_notice_of_32_links() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let links: Vec<Rotation> = (0..32).map(|i| vault.rotate(40 + i)).collect();
     let body = notice(&links);
     assert!(body.len() > INBOX_MAX_BODY, "{} bytes", body.len());
@@ -64,7 +64,7 @@ async fn a_notice_of_32_links() {
 #[tokio::test]
 async fn a_rekey_carries_its_rotations() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let old_epoch = s.keys.current().id();
     vault.rotations = vec![vault.rotate(21), vault.rotate(22)];
     vault.start_rekey().await;
@@ -81,7 +81,7 @@ async fn a_rekey_carries_its_rotations() {
 #[tokio::test]
 async fn a_rekey_with_32_links() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     vault.rotations = (0..32).map(|i| vault.rotate(40 + i)).collect();
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
@@ -95,7 +95,7 @@ async fn a_rekey_with_32_links() {
 #[tokio::test]
 async fn a_refused_rekey_moves_no_key() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     let a = vault.rotate(21);
     vault.rotations = vec![forged(&a)];
@@ -126,7 +126,7 @@ async fn a_refused_rekey_moves_no_key() {
 #[tokio::test(start_paused = true)]
 async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let a = vault.rotate(21);
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
@@ -138,10 +138,10 @@ async fn rekeys_refused_for_a_day_make_the_keys_stale() {
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.state.vault.rekey_refused_since, Some(since));
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::offset(23 * 3600));
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::offset(23 * 3600));
     assert!(!s.vault_keys_stale(), "23 hours");
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
     assert!(!s.vault_keys_stale(), "not before a collect got through");
     s.poll(&mut store).await.unwrap();
     assert!(!s.vault_keys_stale(), "a short batch so soon after the start proves nothing");
@@ -170,11 +170,11 @@ async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
     let mut state = DeviceState::load_paired(&mut store).unwrap().unwrap();
     state.vault.rekey_refused_since = Some(Utc::now() + TimeDelta::days(10));
     state.save(&mut store).unwrap();
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(5));
     assert!(!s.vault_keys_stale());
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
     tokio::time::advance(DRAIN_AFTER).await;
     s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored at open, so 25 hours later it is stale");
@@ -187,7 +187,7 @@ async fn a_refusal_time_ahead_of_the_clock_is_brought_back() {
 #[tokio::test]
 async fn a_conflict_over_two_deliveries() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     let mut copy = Vault::new(&relay);
     copy.ik = vault.ik.clone();
@@ -208,7 +208,7 @@ async fn a_conflict_over_two_deliveries() {
     let c = s.vault_conflict().unwrap().clone();
     assert_eq!((c.old_ik, c.first), (before, *a.new_ik()));
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_conflict(), Some(&c), "kept across a restart");
     // The first successor is still followed; the conflict stays.
     vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(&[a, b])), None).await;
@@ -222,7 +222,7 @@ async fn a_conflict_over_two_deliveries() {
 #[tokio::test]
 async fn a_failed_store_keeps_nothing() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     vault.rotations = vec![vault.rotate(21)];
     vault.start_rekey().await;
@@ -233,7 +233,7 @@ async fn a_failed_store_keeps_nothing() {
     assert_eq!(vault.device_waiting(), 1, "not acked");
     drop(s);
     store.fail = false;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), before, "nothing was stored");
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.vault_ik(), ik(&vault));
@@ -251,11 +251,11 @@ async fn a_stored_notice_is_followed_at_open() {
     stored.seq = Some(1);
     state.inbox.push(stored);
     state.save(&mut store).unwrap();
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), ik(&vault));
     assert!(s.pending_inbox().is_empty());
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), ik(&vault), "stored at open");
     assert!(s.state.inbox.is_empty());
 }
@@ -264,7 +264,7 @@ async fn a_stored_notice_is_followed_at_open() {
 #[tokio::test]
 async fn a_removed_device_follows_nothing() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     vault_deposit(&mut vault, event("device.unlinked", "{}"), None).await;
     s.poll(&mut store).await.unwrap();
@@ -303,7 +303,7 @@ async fn deposit_in_old_epoch(vault: &mut Vault, inner: Inner) {
 #[tokio::test]
 async fn an_answer_pinned_to_a_former_key_does_not_establish() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let epoch = s.keys.current().id();
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
@@ -319,7 +319,7 @@ async fn an_answer_pinned_to_a_former_key_does_not_establish() {
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.keys.current().id(), epoch, "not established");
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert!(s.awaiting.is_empty(), "stored so");
     assert_eq!(s.keys.current().id(), epoch);
 }
@@ -329,7 +329,7 @@ async fn an_answer_pinned_to_a_former_key_does_not_establish() {
 #[tokio::test]
 async fn a_stored_answer_pinned_to_a_former_key_ends_at_open() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let epoch = s.keys.current().id();
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
@@ -345,7 +345,7 @@ async fn a_stored_answer_pinned_to_a_former_key_ends_at_open() {
     state.vault.ik = vault.ik.verifying_key();
     state.vault.kem = vault.kem.public().clone();
     state.save(&mut store).unwrap();
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert!(s.awaiting.is_empty(), "ended at open");
     vault.deposit_raw(&fin).await;
     s.poll(&mut store).await.unwrap();
@@ -357,7 +357,7 @@ async fn a_stored_answer_pinned_to_a_former_key_ends_at_open() {
 /// would be), with the link `a`.
 async fn followed_then_back_at_k0(moved: i64) -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, Flaky, Session<Mem, Ticking>, Rotation) {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let k0 = vault.ik.clone();
     let kem0 = std::mem::replace(&mut vault.kem, PrivateKey::from_seed(&[0; 32]).unwrap());
     let a = vault.rotate(21);
@@ -424,7 +424,7 @@ async fn a_newer_rekey_under_a_former_key_starts_the_clock() {
 #[tokio::test]
 async fn a_rekey_with_unreadable_rotations_starts_the_clock() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     vault.start_rekey_edited(|b| {
         let mut v: serde_json::Value = serde_json::from_str(&b).unwrap();
         v["rotations"] = serde_json::json!([{"v": 1}]);
@@ -442,7 +442,7 @@ async fn a_rekey_with_unreadable_rotations_starts_the_clock() {
 #[tokio::test]
 async fn a_rekey_with_another_kem_than_its_links_is_refused() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     vault.rotations = vec![vault.rotate(21)];
     vault.kem = PrivateKey::from_seed(&[5; 32]).unwrap();
@@ -458,12 +458,12 @@ async fn a_rekey_with_another_kem_than_its_links_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_refusal_time_ahead_is_brought_back_at_a_poll() {
     let (relay, _vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     s.state.vault.rekey_refused_since = Some(Utc::now() + TimeDelta::days(10));
     s.poll_now(&mut store).await.unwrap();
     assert!(s.state.vault.rekey_refused_since.unwrap() <= Utc::now() + TimeDelta::seconds(30));
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
     tokio::time::advance(DRAIN_AFTER).await;
     s.poll(&mut store).await.unwrap();
     assert!(s.vault_keys_stale(), "stored");
@@ -485,7 +485,7 @@ async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
     };
     refused_long_ago(&mut store);
     // From the start.
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     s.poll(&mut store).await.unwrap();
     assert!(!s.vault_keys_stale(), "a short batch right after the start");
     tokio::time::advance(DRAIN_AFTER).await;
@@ -495,7 +495,7 @@ async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
 
     // The relay out of reach at the start, then from the last failure.
     faults.lock().unwrap().collects = 3;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     tokio::time::advance(DRAIN_AFTER).await;
     for _ in 0..3 {
         assert!(s.poll(&mut store).await.is_err());
@@ -510,7 +510,7 @@ async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
 
     // A transport that collects on its own (the pump): its newest collect
     // came back full, or one of its own went unanswered lately.
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     tokio::time::advance(DRAIN_AFTER).await;
     faults.lock().unwrap().newest_full = true;
     s.poll(&mut store).await.unwrap();
@@ -532,7 +532,7 @@ async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
     let mut links = Vec::new();
     for fixed in [false, true] {
         refused_long_ago(&mut store);
-        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
         tokio::time::advance(DRAIN_AFTER).await;
         for i in 0..32 {
             vault_deposit(&mut vault, event("test.event", &format!(r#"{{"n":{i}}}"#)), None).await;
@@ -550,12 +550,12 @@ async fn stale_keys_wait_for_the_mailbox_read_to_its_end() {
         assert!(!s.vault_keys_stale(), "answered: the repair is under way");
         drop(s);
         // A day later, its hs.fin never came: stale again.
-        let mut s = session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
+        let mut s = fresh_session(&relay, &faults, &mut store, Ticking::offset(25 * 3600));
         tokio::time::advance(DRAIN_AFTER).await;
         s.poll(&mut store).await.unwrap();
         assert!(s.vault_keys_stale(), "an answer a day old doesn't hold it off");
         drop(s);
-        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
         let fin = vault.finish_rekey().await;
         vault.deposit_raw(&fin).await;
         s.poll(&mut store).await.unwrap();
@@ -577,16 +577,16 @@ async fn a_failed_save_at_open_does_not_fail_it() {
     state.inbox.push(stored);
     state.save(&mut store).unwrap();
     store.fail = true;
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), ik(&vault));
     assert!(s.dirty);
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), ik(&vault), "followed again");
     store.fail = false;
     s.poll_now(&mut store).await.unwrap();
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert!(s.state.inbox.is_empty(), "stored with the next batch");
     assert_eq!(s.vault_ik(), ik(&vault));
 }
@@ -596,7 +596,7 @@ async fn a_failed_save_at_open_does_not_fail_it() {
 #[tokio::test]
 async fn a_rekeys_links_are_judged_against_the_stored_seen_links() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     let k0 = vault.ik.clone();
     let a = vault.rotate(21);
@@ -606,7 +606,7 @@ async fn a_rekeys_links_are_judged_against_the_stored_seen_links() {
     assert_eq!(s.state.vault.seen_links.len(), 1, "a seen");
     let _ = s.take_rotation_refusals();
     drop(s);
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     // A second successor of K0, carried by a rekey.
     vault.ik = k0;
     vault.rotations = vec![vault.rotate(31)];
@@ -622,7 +622,7 @@ async fn a_rekeys_links_are_judged_against_the_stored_seen_links() {
 #[tokio::test]
 async fn refusal_codes_are_capped() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let a = vault.rotate(21);
     for _ in 0..MAX_ROTATION_REFUSALS + 5 {
         vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(&[forged(&a)])), None).await;
@@ -646,7 +646,7 @@ async fn a_removed_device_does_not_follow_stored_notices() {
     state.inbox.push(stored);
     state.unlinked = Some(String::new());
     state.save(&mut store).unwrap();
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.state.vault.ik, before);
     assert!(!s.state.inbox.iter().any(|e| e.kind == IDENTITY_ROTATE));
 }
@@ -655,7 +655,7 @@ async fn a_removed_device_does_not_follow_stored_notices() {
 #[tokio::test]
 async fn an_identity_rotate_response_is_not_followed() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let before = s.vault_ik();
     let mut m = event(IDENTITY_ROTATE, &notice(&[vault.rotate(21)]));
     m.response = Some(Response { re: new_ulid(Utc::now()).unwrap(), status: Status::Ok });
@@ -670,7 +670,7 @@ async fn an_identity_rotate_response_is_not_followed() {
 #[tokio::test]
 async fn another_refusal_starts_no_clock() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     vault.start_rekey_edited(|b| {
         let mut v: serde_json::Value = serde_json::from_str(&b).unwrap();
         v["ctx"] = serde_json::json!(vettid_vms::handshake::epoch_ctx(&[0; 16]));
@@ -687,7 +687,7 @@ async fn another_refusal_starts_no_clock() {
 #[tokio::test]
 async fn a_later_conflict_keeps_the_first() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let k0 = vault.ik.clone();
     let a = vault.rotate(21);
     vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
@@ -708,7 +708,7 @@ async fn a_later_conflict_keeps_the_first() {
 #[tokio::test]
 async fn a_failed_store_rolls_back_the_refusal_codes() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let a = vault.rotate(21);
     vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(&[forged(&a)])), None).await;
     store.fail = true;
@@ -735,7 +735,7 @@ async fn more_seen_links_than_the_cap_are_refused() {
 #[tokio::test]
 async fn a_whole_second_session() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let paired_ik = s.vault_ik();
     let old_epoch = s.keys.current().id();
     let a = vault.rotate(21);
@@ -744,7 +744,7 @@ async fn a_whole_second_session() {
     assert_eq!(s.vault_ik(), ik(&vault));
     drop(s);
 
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.vault_ik(), *a.new_ik(), "the first rotation stored");
     // The second rotation, carried by a rekey with the whole chain (S8).
     let b = vault.rotate(22);
@@ -756,7 +756,7 @@ async fn a_whole_second_session() {
     assert!(s.take_rotation_refusals().is_empty());
     drop(s);
 
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!(s.awaiting.len(), 1, "the answer waits across the restart");
     assert_eq!(s.state.vault.chain.len(), 2);
     assert_eq!(s.state.vault.paired_ik, paired_ik);
@@ -774,7 +774,7 @@ async fn a_whole_second_session() {
     assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["test.back"]);
     let new_epoch = s.keys.current().id();
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert_eq!((s.vault_ik(), s.keys.current().id()), (ik(&vault), new_epoch), "all of it stored");
     assert!(s.vault_conflict().is_none() && !s.vault_keys_stale());
 }
@@ -785,7 +785,7 @@ async fn a_whole_second_session() {
 #[tokio::test]
 async fn a_notice_under_a_retired_epoch_is_followed() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
     let fin = vault.finish_rekey().await;
@@ -816,7 +816,7 @@ async fn dirty_survives_failed_saves() {
     state.inbox.push(stored);
     state.save(&mut store).unwrap();
     store.fail = true;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     for _ in 0..2 {
         assert!(s.poll_now(&mut store).await.is_err());
         assert!(s.dirty, "still dirty after a failed save");
@@ -825,7 +825,7 @@ async fn dirty_survives_failed_saves() {
     s.poll_now(&mut store).await.unwrap();
     assert!(!s.dirty);
     drop(s);
-    let s = session(&relay, &faults, &mut store, Ticking::new());
+    let s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     assert!(s.state.inbox.is_empty(), "stored by the quiet poll");
     assert_eq!(s.vault_ik(), ik(&vault));
 }
@@ -835,7 +835,7 @@ async fn dirty_survives_failed_saves() {
 #[tokio::test]
 async fn the_clock_clears_at_the_fin_not_the_answer() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let a = vault.rotate(21);
     vault.start_rekey().await;
     s.poll(&mut store).await.unwrap();
@@ -856,7 +856,7 @@ async fn the_clock_clears_at_the_fin_not_the_answer() {
 #[tokio::test]
 async fn a_refused_rekey_gives_its_own_reason() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let _ = vault.rotate(21);
     let b = vault.rotate(22); // K1→K2, skipping K0→K1
     vault.rotations = vec![b];
@@ -872,7 +872,7 @@ async fn a_refused_rekey_gives_its_own_reason() {
 #[tokio::test]
 async fn from_kem_when_the_links_were_followed_already() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let a = vault.rotate(21);
     vault_deposit(&mut vault, event(IDENTITY_ROTATE, &notice(std::slice::from_ref(&a))), None).await;
     s.poll(&mut store).await.unwrap();
@@ -892,7 +892,7 @@ async fn from_kem_when_the_links_were_followed_already() {
 #[tokio::test]
 async fn a_refusal_lowers_a_time_ahead_of_the_clock() {
     let (relay, _vault, faults, mut store) = paired().await;
-    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
     let now = Utc::now();
     s.state.vault.rekey_refused_since = Some(now + TimeDelta::days(3));
     s.note_rekey_refused(now);

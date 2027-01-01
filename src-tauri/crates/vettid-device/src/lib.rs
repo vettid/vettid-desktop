@@ -33,6 +33,9 @@ compile_error!("the dev-file-store feature writes keys to a plain file: it is fo
 #[cfg(all(feature = "dev-relay", not(debug_assertions)))]
 compile_error!("the dev-relay feature trusts the dev stack's TEST-ONLY TLS root: it is for development builds only");
 
+#[cfg(all(feature = "test-util", not(debug_assertions)))]
+compile_error!("the test-util feature is for tests only: it is for development builds only");
+
 pub mod access;
 pub mod call;
 pub mod display;

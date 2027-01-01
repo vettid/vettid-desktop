@@ -101,6 +101,7 @@ async fn nothing_is_sent_without_a_live_session() {
 
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = live(dir.path()).await;
+    link.session.opened_earlier_for_tests(vettid_device::session::DRAIN_AFTER);
     vault.answer(&k, Ok("{}"));
     vault.revoke(false);
     assert_eq!(link.op(&k, &b, any, false).await, Err(OpError::Refused));

@@ -52,7 +52,16 @@ async fn paired() -> (Arc<Mutex<Relay>>, Vault, Arc<Mutex<Faults>>, Flaky) {
     (relay, vault, faults, store)
 }
 
+/// A session opened [`DRAIN_AFTER`] ago (a short batch proves the
+/// mailbox read to its end at once, as in an app that has been running);
+/// [`fresh_session`] for one just opened.
 fn session(relay: &Arc<Mutex<Relay>>, faults: &Arc<Mutex<Faults>>, store: &mut impl Persist, clock: Ticking) -> Session<Mem, Ticking> {
+    let mut s = fresh_session(relay, faults, store, clock);
+    s.opened = tokio::time::Instant::now().checked_sub(DRAIN_AFTER).expect("a clock past DRAIN_AFTER");
+    s
+}
+
+fn fresh_session(relay: &Arc<Mutex<Relay>>, faults: &Arc<Mutex<Faults>>, store: &mut impl Persist, clock: Ticking) -> Session<Mem, Ticking> {
     Session::open(store, mem(relay, faults), clock).unwrap().unwrap()
 }
 
@@ -2699,6 +2708,11 @@ async fn an_open_round_is_settled_by_the_next_collect() {
     faults.lock().unwrap().collects = 1;
     s.send(&mut store, "test.ping", "{}", false).await.unwrap();
     let before = deposits(&faults);
+    // Right after the failure a short batch proves nothing (§6.3 "A short
+    // batch"): the round stays open, nothing goes.
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.is_refused());
+    tokio::time::advance(DRAIN_AFTER).await;
     s.poll(&mut store).await.unwrap();
     assert_eq!(deposits(&faults), before);
     assert!(s.is_refused());
@@ -2869,6 +2883,9 @@ async fn an_open_round_with_an_empty_outbox_is_settled_by_a_collect() {
     let e = s.send_once(&mut store, "presence.ping", "{}", exp()).await.unwrap_err();
     assert_eq!(e, SessionError::Relay(RelayError::Transport));
     assert_eq!(deposits(&faults), before);
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.is_refused(), "not yet read to its end after the failure");
+    tokio::time::advance(DRAIN_AFTER).await;
     s.poll(&mut store).await.unwrap();
     assert!(s.is_refused(), "no other token came");
 }
@@ -3467,4 +3484,124 @@ async fn the_kept_token_request_survives_an_older_one_brought_again() {
         s.poll(&mut store).await.unwrap();
         assert!(s.state.seen_inner.contains_key(&b_id), "restart {restart}: answered");
     }
+}
+
+/// The newer token handed to a collect whose answer was lost, then a
+/// restart (or, in a running app, a failed collect): its lease hides it,
+/// and a short batch proves nothing (RELAY-PROTOCOL §6.3 "A short
+/// batch"). The round stays open, nothing goes and nothing is lost; once
+/// the lease ends the token clears it and the entry goes.
+#[tokio::test(start_paused = true)]
+async fn a_token_hidden_by_a_lost_collects_lease_isnt_missed() {
+    for restart in [true, false] {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        faults.lock().unwrap().lease = true;
+        let (fresh, ev) = issued(&vault);
+        vault_deposit(&mut vault, ev, None).await;
+        s.state.vault_token_exp -= TimeDelta::days(1);
+        s.save(&mut store).unwrap();
+        // Handed out, its answer lost.
+        assert_eq!(s.transport.collect(URL, 0, POLL_MAX).await.unwrap().len(), 1);
+        if restart {
+            s = fresh_session(&relay, &faults, &mut store, Ticking::new());
+        } else {
+            faults.lock().unwrap().collects = 1;
+            let _ = s.poll(&mut store).await;
+        }
+        revoke_held(&faults, &s);
+        s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+        assert!(!s.is_refused(), "restart {restart}: a short batch proves nothing yet");
+        assert_eq!(s.outbox_len(), 1, "restart {restart}: nothing lost");
+        tokio::time::advance(LEASE + std::time::Duration::from_secs(1)).await;
+        s.poll(&mut store).await.unwrap();
+        assert!(!s.is_refused(), "restart {restart}");
+        assert_eq!(s.state.vault_token.as_str(), fresh);
+        assert_eq!(s.outbox_len(), 0, "restart {restart}: sent under it");
+    }
+}
+
+/// A removed device whose app restarts every few minutes: its rounds
+/// stay open (nothing goes), and it ends refused, by `device.unlinked`, or
+/// by the first read that proves the mailbox read to its end.
+#[tokio::test(start_paused = true)]
+async fn a_removed_device_restarted_often_is_refused_in_the_end() {
+    for unlinked in [true, false] {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = fresh_session(&relay, &faults, &mut store, Ticking::new());
+        revoke_held(&faults, &s);
+        let before = deposits(&faults);
+        for _ in 0..5 {
+            let _ = s.send(&mut store, "test.ping", "{}", false).await;
+            assert!(!s.is_refused());
+            tokio::time::advance(std::time::Duration::from_secs(180)).await;
+            s = fresh_session(&relay, &faults, &mut store, Ticking::new());
+        }
+        assert_eq!(deposits(&faults), before + 1, "one try, then nothing under the refused token");
+        if unlinked {
+            vault_deposit(&mut vault, event("device.unlinked", "{}"), None).await;
+            s.poll(&mut store).await.unwrap();
+            assert!(s.is_refused() && s.unlinked().is_some());
+        } else {
+            tokio::time::advance(DRAIN_AFTER).await;
+            s.poll(&mut store).await.unwrap();
+            assert!(s.is_refused(), "the mailbox read to its end");
+        }
+        assert_eq!(s.outbox_len(), 0);
+    }
+}
+
+/// The answers to the vault's hs.init and token request, made just before
+/// the refusal (the first one possibly stored): kept through it and a
+/// restart, and sent once a later token clears it; `device.unlinked`
+/// drops them. The member's own messages end unsent, reported.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_keeps_the_answers_the_vault_waits_for() {
+    for unlinked in [false, true] {
+        let (relay, mut vault, faults, mut store) = paired().await;
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        faults.lock().unwrap().temporary = 1;
+        // Held by its backoff past the poll's first flush; the collect
+        // lifts the hold, so it leads the second flush.
+        s.send(&mut store, "test.mine", "{}", false).await.unwrap();
+        revoke_held(&faults, &s);
+        faults.lock().unwrap().revoked_after_retry = true;
+        vault.start_rekey().await;
+        vault_deposit(&mut vault, event("relay.token.refresh", "{}"), None).await;
+        let _ = s.poll(&mut store).await;
+        assert!(s.is_refused());
+        assert_eq!(s.outbox_len(), 2, "unlinked {unlinked}: the hs.resp and the token kept");
+        assert_eq!(s.take_dropped().len() + s.take_maybe_sent().len(), 1, "the member's own message reported");
+        let mut s = session(&relay, &faults, &mut store, Ticking::new());
+        assert_eq!(s.outbox_len(), 2, "stored");
+        if unlinked {
+            vault_deposit(&mut vault, event("device.unlinked", "{}"), None).await;
+            s.poll(&mut store).await.unwrap();
+            assert_eq!(s.outbox_len(), 0, "dropped");
+            assert_eq!(vault.waiting(), 0);
+        } else {
+            s.state.vault_token_exp -= TimeDelta::days(1);
+            let (_, ev) = issued(&vault);
+            vault_deposit(&mut vault, ev, None).await;
+            s.poll(&mut store).await.unwrap();
+            assert!(!s.is_refused());
+            assert_eq!(s.outbox_len(), 0);
+            assert_eq!(vault.waiting(), 2, "both reached the vault");
+        }
+    }
+}
+
+/// A refusal keeps each waiting hs.resp and only the newest token for the
+/// vault; the rest leaves unsent.
+#[tokio::test]
+async fn a_refusal_keeps_only_the_newest_token_for_the_vault() {
+    let (relay, _vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    let entry = |kind: &str| crate::store::OutboxEntry { kind: kind.into(), payload: vec![1], created: Utc::now(), exp: None, re: None, maybe_stored: false };
+    for k in ["test.mine", "hs.resp", "relay.token.issued", "test.two", "relay.token.refresh", "hs.resp"] {
+        s.state.outbox.push(entry(k));
+    }
+    s.refuse(&mut store, None).unwrap();
+    let kept: Vec<&str> = s.state.outbox.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kept, ["hs.resp", "relay.token.refresh", "hs.resp"]);
 }

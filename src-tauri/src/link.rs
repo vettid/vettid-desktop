@@ -2363,7 +2363,7 @@ mod tests {
         let logged = |link: &Link<FakeVault, SystemClock>| link.logged_refusals.lock().unwrap().clone();
         for op in ["read_status", "refresh", "end", "collect", "request_access", "refused_request", "recheck_refused"] {
             let dir = tempfile::tempdir().unwrap();
-            let (vault, mut link) = FakeVault::paired(dir.path());
+            let (vault, mut link) = FakeVault::paired_running(dir.path());
             if op == "collect" {
                 vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
                 link.read_status_in_test().await;
@@ -2417,7 +2417,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_device_is_not_live_and_the_refresh_stops() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         link.read_status_in_test().await;
         assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
@@ -2446,7 +2446,7 @@ mod tests {
     #[tokio::test]
     async fn a_device_unlinked_after_the_refusal_is_found_by_a_recheck() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         link.read_status_in_test().await;
         vault.revoke(false);
@@ -2478,7 +2478,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_recheck_loop_repeats_while_the_device_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.revoke(false);
         let _ = link.read_status().await;
         assert!(link.refused());
@@ -2527,7 +2527,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_later_token_clears_the_refusal_and_the_refresh_goes_on() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         vault.revoke_token("test-token");
         let _ = link.read_status().await;
@@ -2569,12 +2569,37 @@ mod tests {
         assert!(!link.as_ref().unwrap().refusal_polled, "a later refusal is noted again");
     }
 
+    /// §8.6, the first minutes after a start: a refused token with nothing
+    /// else in the mailbox proves nothing yet (a token may still be hidden
+    /// by a lost collect's lease). What the member sees: not reachable, not
+    /// refused, nothing sent under the refused token; refused once the
+    /// mailbox is proved read to its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_right_after_a_start_shows_unreachable_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let r = link.read_status().await;
+        assert!(r.is_err(), "no answer");
+        assert!(!link.refused(), "not refused yet");
+        assert!(!link.reachable, "shown as not reachable");
+        let snap = link.snapshot(Utc::now());
+        assert!(!snap.refused);
+        let before = vault.deposited().len();
+        let _ = link.read_status().await;
+        assert_eq!(vault.deposited().len(), before, "nothing under the refused token");
+        tokio::time::advance(vettid_device::session::DRAIN_AFTER).await;
+        let _ = link.read_status().await;
+        assert!(link.refused(), "refused once the mailbox is read to its end");
+    }
+
     /// §8.6: a recheck that finds a token from the vault clears the
     /// refusal, and the next refusal is noted (and collected) again.
     #[tokio::test(start_paused = true)]
     async fn a_recheck_that_clears_the_refusal_notes_the_next_one_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         vault.revoke_token("test-token");
         let _ = link.read_status().await;
@@ -2590,7 +2615,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refusal_cleared_elsewhere_is_noted_again_after_the_next_operation() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         vault.revoke_token("test-token");
         let _ = link.read_status().await;
@@ -3010,7 +3035,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_device_doesnt_ask_for_access() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.revoke(false);
         let _ = link.read_status().await;
         assert!(link.refused());

@@ -236,6 +236,15 @@ impl FakeVault {
         Self::paired_with(dir, false)
     }
 
+    /// [`FakeVault::paired`], its session as if the app had been running
+    /// [`vettid_device::session::DRAIN_AFTER`]: a short batch proves the mailbox read to its end
+    /// (§8.6 settles a refusal at once). A fresh one waits that long.
+    pub(crate) fn paired_running(dir: &std::path::Path) -> (FakeVault, Link<FakeVault, SystemClock>) {
+        let (vault, mut link) = Self::paired(dir);
+        link.session.opened_earlier_for_tests(vettid_device::session::DRAIN_AFTER);
+        (vault, link)
+    }
+
     /// [`FakeVault::paired`], with a `device.session.end` stored unanswered
     /// by an earlier run if `end_pending`.
     pub(crate) fn paired_with(dir: &std::path::Path, end_pending: bool) -> (FakeVault, Link<FakeVault, SystemClock>) {

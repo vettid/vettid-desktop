@@ -444,6 +444,7 @@ async fn a_denial_takes_its_whole_batch() {
 async fn a_call_message_with_the_token_that_clears_a_refusal_reaches_the_calls() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, mut link) = live(dir.path()).await;
+    link.session.opened_earlier_for_tests(vettid_device::session::DRAIN_AFTER);
     let call_id = with_a_call(&vault, &mut link).await;
     let _ = link.calls.take_events();
     vault.revoke_token("test-token");

@@ -357,6 +357,10 @@ struct Collected {
     heard: bool,
     /// The batch came back full: more may wait behind it.
     full: bool,
+    /// A short batch that proves the mailbox read to its end (`all`, see
+    /// [`DRAIN_AFTER`]): fresh, and started long enough after the start
+    /// and the last collect that failed or went unanswered.
+    drained: bool,
     /// The relay handed out a message (even one not heard after the
     /// refusal: a pump's queue).
     any: bool,
@@ -364,9 +368,11 @@ struct Collected {
 
 impl Collected {
     /// Whether it settles a §8.6 round: heard, and the mailbox read to
-    /// its end (a newer token can't wait behind it).
+    /// its end (a newer token can't wait behind it, nor be hidden by the
+    /// lease of a collect whose answer was lost: RELAY-PROTOCOL §6.3 "A
+    /// short batch").
     fn settles(&self) -> bool {
-        self.heard && !self.full
+        self.heard && self.drained
     }
 }
 
@@ -787,7 +793,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
     }
 
     /// `token_revoked`: this device is refused from now on, and what waits
-    /// in the outbox leaves unsent (reported, see [`Session::lost`]), with
+    /// in the outbox leaves unsent but the vault's upkeep answers
+    /// ([`Session::lose_outbox_but_upkeep`]) (reported, see [`Session::lost`]), with
     /// `in_flight` (a message from memory that may have been stored) as
     /// "may have been sent"; then stored. If that can't be stored, all of
     /// it rolls back (nothing reported twice) and the refusal is met again
@@ -795,7 +802,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
     fn refuse(&mut self, store: &mut impl Persist, in_flight: Option<String>) -> Result<(), StoreError> {
         let cp = self.checkpoint();
         self.state.refused = true;
-        self.lose_outbox();
+        self.lose_outbox_but_upkeep();
         self.maybe_sent.extend(in_flight);
         if let Err(e) = self.save(store) {
             self.rollback(cp);
@@ -823,6 +830,17 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// outbox if the round ends refused.
     fn holds_back(&self) -> bool {
         (self.state.refused || self.held_refused()) && self.state.unlinked.is_none()
+    }
+
+    /// TESTS ONLY (`test-util`, refused in release builds): this session
+    /// as if opened `by` earlier, for another crate's tests of an app that
+    /// has been running. Only the start moves: failures, the transport's
+    /// and whether a batch proves the mailbox read to its end are judged
+    /// as always.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn opened_earlier_for_tests(&mut self, by: std::time::Duration) {
+        self.opened = self.opened.checked_sub(by).expect("a clock past `by`");
     }
 
     /// Whether the held token is the round's one more try (§8.6).
@@ -937,7 +955,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     Err(e) => Err(e.into()),
                 };
             }
-            // Not heard after the refusal: once more if it brought
+            // Not settled (not heard after the refusal, or the mailbox not
+            // yet proved read to its end): once more if it brought
             // something (a pump's queue); with nothing at all, stop.
             if !full && !any {
                 break;
@@ -1040,6 +1059,22 @@ impl<T: Transport, C: Clock> Session<T, C> {
     }
 
     /// Every entry of the outbox leaves unsent (see [`Session::lost`]).
+    /// (§8.6) A refusal a later token may clear: the outbox leaves unsent
+    /// (reported), except the answers the vault waits for and doesn't ask
+    /// again: each waiting `hs.resp`, and the newest token for the vault.
+    /// They go once a token clears the refusal; `device.unlinked` drops
+    /// them too.
+    fn lose_outbox_but_upkeep(&mut self) {
+        let newest_token = self.state.outbox.iter().rposition(|e| e.kind == RELAY_TOKEN_ISSUED || e.kind == RELAY_TOKEN_REFRESH);
+        for (i, e) in std::mem::take(&mut self.state.outbox).into_iter().enumerate() {
+            if e.kind == TYPE_RESP || Some(i) == newest_token {
+                self.state.outbox.push(e);
+            } else {
+                self.lost(e);
+            }
+        }
+    }
+
     fn lose_outbox(&mut self) {
         for e in std::mem::take(&mut self.state.outbox) {
             self.lost(e);
@@ -2331,7 +2366,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     let until = tokio::time::Instant::now() + collect_wait(cap, asked.min(budget), started.elapsed());
                     tokio::time::sleep_until(deadline.map_or(until, |d| d.min(until))).await;
                 }
-                return if pending.is_empty() { Err(e.into()) } else { Ok(Collected { events: pending, failed: Some(e), heard: false, full: false, any: false }) };
+                return if pending.is_empty() { Err(e.into()) } else { Ok(Collected { events: pending, failed: Some(e), heard: false, full: false, drained: false, any: false }) };
             }
         };
         // The relay answers again (#81, #86): no more waiting between
@@ -2419,7 +2454,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
             // Best effort: what isn't acked comes again, and is a duplicate.
             let _ = self.transport.ack(&self.state.relay_url, &id).await;
         }
-        Ok(Collected { events, failed: None, heard, full, any: !msgs.is_empty() })
+        Ok(Collected { events, failed: None, heard, full, drained: all, any: !msgs.is_empty() })
     }
 
     /// The inbox events this session hasn't returned yet, marked returned.

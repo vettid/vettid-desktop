@@ -1503,7 +1503,7 @@ mod tests {
         assert!(already_open(&pairing, &none, false).await.is_none(), "the count drops with the pairing");
 
         let dir = tempfile::tempdir().unwrap();
-        let (vault, l) = FakeVault::paired(dir.path());
+        let (vault, l) = FakeVault::paired_running(dir.path());
         let open = tokio::sync::Mutex::new(Some(l));
         let r = already_open(&pairing, &open, false).await.expect("open already");
         assert!(r.unlocked && r.notice.is_none());
@@ -1755,7 +1755,7 @@ mod tests {
         let live = |v: &FakeVault| v.set_session(Some(("s-1", chrono::Utc::now() + chrono::TimeDelta::hours(1))));
 
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut l) = FakeVault::paired(dir.path());
+        let (vault, mut l) = FakeVault::paired_running(dir.path());
         live(&vault);
         l.read_status_in_test().await;
         vault.revoke(false);

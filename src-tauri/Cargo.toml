@@ -163,6 +163,9 @@ tempfile = "3"
 # Paused time, for the link loop's tests.
 tokio = { version = "1", features = ["full", "test-util"] }
 ed25519-dalek = "3"
+# Tests only: a session as if open a while (refused in release builds; CI
+# checks the app's own dependencies never enable it).
+vettid-device = { path = "crates/vettid-device", features = ["test-util"] }
 
 [features]
 default = ["custom-protocol"]
