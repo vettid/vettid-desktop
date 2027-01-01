@@ -54,7 +54,7 @@ ignore = [
     # more calls. Not reached here: the app's one object is
     # tauri-plugin-single-instance's, registered once while its connection
     # is built, and its only method doesn't touch the objects; notify-rust
-    # only sends calls. The fix, zbus 5.19.3, was published 2026-12-31
+    # registers no object. The fix, zbus 5.19.3, was published 2026-12-31
     # 23:03 UTC; this repository takes a release only once it is 14 days
     # old (2027-01-15). Then zbus goes to 5.19.3 and zvariant to 5.15.3
     # together, and the four zbus ignores are removed (5.19.2, planned for
