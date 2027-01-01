@@ -55,6 +55,10 @@ pub(crate) struct Relay {
     pub(crate) redeemed_tags: Vec<Vec<(String, [u8; 32])>>,
 }
 
+/// How long the fake relay's lease keeps a message handed out and not
+/// acked from the next collect ([`Faults::lease`]).
+pub(crate) const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Failures to inject into one party's relay calls.
 #[derive(Default)]
 pub(crate) struct Faults {
@@ -126,6 +130,15 @@ pub(crate) struct Faults {
     pub(crate) register_takes: Option<(Arc<AtomicI64>, i64)>,
     /// The same at the next collect (a collect that took that long).
     pub(crate) collect_takes: Option<(Arc<AtomicI64>, i64)>,
+    /// As the real relay (§6.3): a message handed out and not acked comes
+    /// again only after [`LEASE`]. Off by default.
+    pub(crate) lease: bool,
+    /// Collects made (counted at the call), and after how many more the
+    /// next one never returns.
+    pub(crate) collects_seen: usize,
+    pub(crate) hang_collect_after: Option<usize>,
+    hang: bool,
+    pub(crate) leased: HashMap<String, tokio::time::Instant>,
     /// What the transport says, as a pump would, of its newest collect
     /// (came back full) and its last unanswered one.
     pub(crate) newest_full: bool,
@@ -247,10 +260,10 @@ impl Transport for Mem {
         }
         Ok(id)
     }
-    /// Every waiting message, up to `max`, each time: unlike the real
-    /// relay there is no lease, so an unacked message comes back on the
-    /// next collect (and `max` or more unacked messages would hide the
-    /// rest).
+    /// Every waiting message, up to `max`, each time: unless
+    /// [`Faults::lease`] is on, there is no lease, so an unacked message
+    /// comes back on the next collect (and `max` or more unacked messages
+    /// would hide the rest).
     async fn collect_since(&self, base: &str, wait: u64, max: u32) -> Result<(Vec<Message>, Option<crate::order::Stamp>), RelayError> {
         let (started, no_since, clock) = {
             let f = self.faults.lock().unwrap();
@@ -267,6 +280,14 @@ impl Transport for Mem {
             if let Some((ticks, secs)) = f.collect_takes.take() {
                 ticks.fetch_add(secs, Ordering::SeqCst);
             }
+            f.collects_seen += 1;
+            if let Some(n) = f.hang_collect_after.as_mut() {
+                if *n == 0 {
+                    f.hang = true;
+                } else {
+                    *n -= 1;
+                }
+            }
             if f.collects > 0 {
                 f.collects -= 1;
                 return Err(RelayError::Transport);
@@ -277,10 +298,26 @@ impl Transport for Mem {
             }
             f.long_poll
         };
+        if std::mem::take(&mut self.faults.lock().unwrap().hang) {
+            std::future::pending::<()>().await;
+        }
         if long_poll && self.relay.lock().unwrap().mailboxes.get(&self.mailbox()).is_none_or(|m| m.is_empty()) {
             tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
-        let msgs: Vec<Message> = self.relay.lock().unwrap().mailboxes.get(&self.mailbox()).map(|m| m.iter().take(max as usize).cloned().collect()).unwrap_or_default();
+        let all: Vec<Message> = self.relay.lock().unwrap().mailboxes.get(&self.mailbox()).cloned().unwrap_or_default();
+        let msgs: Vec<Message> = {
+            let mut f = self.faults.lock().unwrap();
+            if f.lease {
+                let now = tokio::time::Instant::now();
+                let out: Vec<Message> = all.into_iter().filter(|m| f.leased.get(&m.msg_id).is_none_or(|u| *u <= now)).take(max as usize).collect();
+                for m in &out {
+                    f.leased.insert(m.msg_id.clone(), now + LEASE);
+                }
+                out
+            } else {
+                all.into_iter().take(max as usize).collect()
+            }
+        };
         if msgs.is_empty() {
             tokio::task::yield_now().await;
         }

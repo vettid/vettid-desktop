@@ -323,6 +323,9 @@ pub const REFUSED_TOKENS_KEEP: usize = 16;
 /// (§8.6) A round's collect reads on while batches come back full, up to
 /// this many batches; past it the round stays open and decides nothing.
 pub const ROUND_BATCHES: usize = 4;
+/// (§8.6) A waiting request's pause between two polls that leave a round
+/// open (nothing heard after the refusal yet).
+const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// The outbox label of a refresh request (its reply is labelled
 /// `relay.token.refresh`): only the newest of each is worth sending.
 const REFRESH_REQUEST: &str = "relay.token.refresh?";
@@ -354,6 +357,9 @@ struct Collected {
     heard: bool,
     /// The batch came back full: more may wait behind it.
     full: bool,
+    /// The relay handed out a message (even one not heard after the
+    /// refusal: a pump's queue).
+    any: bool,
 }
 
 impl Collected {
@@ -555,6 +561,11 @@ pub struct Session<T: Transport, C: Clock> {
     /// opens a round of its own (each round needs a newer token, so they
     /// end).
     round_try: Option<String>,
+    /// (§8.6) The vault's `relay.token.refresh` request kept unacked while
+    /// refused: only the newest is kept, an older one is acked (it is the
+    /// same ask). `kept_refresh_now`: [`Session::handle`] just kept one.
+    kept_refresh: Option<String>,
+    kept_refresh_now: bool,
     outbox_backoff: TimeDelta,
     refresh_sent: Option<tokio::time::Instant>,
     /// The requests this session sent lately (newest last, at most
@@ -694,6 +705,8 @@ impl<T: Transport, C: Clock> Session<T, C> {
             hold_n: None,
             round_n: None,
             round_try: None,
+            kept_refresh: None,
+            kept_refresh_now: false,
             outbox_backoff: OUTBOX_BACKOFF,
             refresh_sent: None,
             tracked: Vec::new(),
@@ -803,6 +816,15 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.state.refused_tokens.contains_key(&self.held_jti())
     }
 
+    /// (§8.6) Refused, or a round open (the held token refused), and not
+    /// removed: the vault's `hs.init` and its `relay.token.refresh`
+    /// request, which it doesn't send again, are left for a later token
+    /// (unacked, unseen). Answered now, they would be dropped with the
+    /// outbox if the round ends refused.
+    fn holds_back(&self) -> bool {
+        (self.state.refused || self.held_refused()) && self.state.unlinked.is_none()
+    }
+
     /// Whether the held token is the round's one more try (§8.6).
     fn held_is_round_try(&self) -> bool {
         self.round_try.as_ref().is_some_and(|j| *j == self.held_jti())
@@ -891,46 +913,37 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// collect that fails (its error), or one that heard nothing after the
     /// refusal, or the mailbox still full at the cap (`TimedOut`).
     async fn settle_refused(&mut self, store: &mut impl Persist) -> Result<(), SessionError> {
-        let mut out = Vec::new();
-        let mut decided = Err(SessionError::TimedOut);
         for _ in 0..ROUND_BATCHES {
-            let got = match self.collect_batch(store, 0, None).await {
-                Ok(got) => got,
-                Err(e) => {
-                    decided = Err(e);
-                    break;
-                }
-            };
-            let (settles, full) = (got.settles(), got.full);
-            out.extend(got.events);
+            let got = self.collect_batch(store, 0, None).await?;
+            let (settles, full, any) = (got.settles(), got.full, got.any);
+            // Held at once (the inbox events not yet returned first, as a
+            // poll returns them): an operation cancelled at the next
+            // collect loses none of them.
+            let mut b = self.unreturned();
+            b.extend(got.events);
+            self.held.append(&mut b);
             if let Some(e) = got.failed {
-                decided = Err(e.into());
-                break;
+                return Err(e.into());
             }
             if self.state.refused {
-                decided = Err(SessionError::Refused);
-                break;
+                return Err(SessionError::Refused);
             }
             if !self.held_refused() {
-                decided = Ok(());
-                break;
+                return Ok(());
             }
             if settles {
-                decided = match self.refuse(store, None) {
+                return match self.refuse(store, None) {
                     Ok(()) => Err(SessionError::Refused),
                     Err(e) => Err(e.into()),
                 };
+            }
+            // Not heard after the refusal: once more if it brought
+            // something (a pump's queue); with nothing at all, stop.
+            if !full && !any {
                 break;
             }
-            if !full {
-                break; // heard nothing after the refusal
-            }
         }
-        // The inbox events not yet returned first (as a poll returns them).
-        let mut all = self.unreturned();
-        all.append(&mut out);
-        self.held.append(&mut all);
-        decided
+        Err(SessionError::TimedOut)
     }
 
     /// A deposit to the vault from memory (`env`, sealed from an inner
@@ -1932,6 +1945,11 @@ impl<T: Transport, C: Clock> Session<T, C> {
             if self.clock.now() >= deadline || tokio::time::Instant::now() >= mono {
                 return Err(SessionError::TimedOut);
             }
+            // §8.6: a round its collects can't settle yet: a pause between
+            // two, not a run of them.
+            if self.held_refused() {
+                tokio::time::sleep_until(mono.min(tokio::time::Instant::now() + ROUND_PAUSE)).await;
+            }
         }
     }
 
@@ -2216,52 +2234,51 @@ impl<T: Transport, C: Clock> Session<T, C> {
     /// first flush's §8.6 round brought comes first, and the collect then
     /// doesn't wait.
     async fn poll_batch(&mut self, store: &mut impl Persist, wait_secs: u64, deadline: Option<tokio::time::Instant>) -> Result<Vec<Inner>, SessionError> {
+        // Everything this poll returns waits in `held` from `had` on until
+        // it returns: an operation cancelled at an await loses none of it.
         let had = self.held.len();
         match self.flush(store).await {
             Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) | Err(SessionError::TimedOut) => {}
             Err(e) => return Err(e),
         }
-        let mut first = self.held.split_off(had.min(self.held.len()));
-        let wait_secs = if first.is_empty() { wait_secs } else { 0 };
-        let got = match self.collect_batch(store, wait_secs, deadline).await {
-            Ok(got) => got,
-            Err(e) => {
-                self.held.append(&mut first);
-                return Err(e);
-            }
-        };
+        let wait_secs = if self.held.len() > had { 0 } else { wait_secs };
+        let got = self.collect_batch(store, wait_secs, deadline).await?;
         let settles = got.settles();
-        let mut events = got.events;
+        // The inbox events not yet returned (stored, so not lost) come
+        // first, then the batch's other events.
+        let mut b = self.unreturned();
+        b.extend(got.events);
+        self.held.append(&mut b);
         if let Some(e) = got.failed {
-            first.append(&mut events);
-            return if first.is_empty() { Err(e.into()) } else { Ok(first) };
+            let out = self.held.split_off(had.min(self.held.len()));
+            return if out.is_empty() { Err(e.into()) } else { Ok(out) };
         }
         // §8.6: a round still open after a collect that settles it (heard
         // after the refusal, the mailbox read to its end) has no other
-        // token: the device is refused.
-        if let Err(e) = if settles { self.refuse_if_held_refused(store) } else { Ok(()) } {
-            let mut out = self.unreturned();
-            out.append(&mut events);
-            self.held.append(&mut first);
-            self.held.append(&mut out);
-            return Err(e.into());
+        // token: the device is refused. A refused device whose batch came
+        // back full reads on at once, up to ROUND_BATCHES: a token may wait
+        // behind what it keeps unacked.
+        if settles {
+            self.refuse_if_held_refused(store)?;
+        } else if self.state.refused && self.state.unlinked.is_none() && got.full {
+            for _ in 1..ROUND_BATCHES {
+                let more = self.collect_batch(store, 0, None).await?;
+                let mut b = self.unreturned();
+                b.extend(more.events);
+                self.held.append(&mut b);
+                if more.failed.is_some() || !more.full || !self.state.refused {
+                    break;
+                }
+            }
         }
         // Right after a collect the relay took: this clock is confirmed for
         // this flush (#107).
-        let flushed = self.flush(store).await;
-        // The inbox events not yet returned (stored, so not lost) come
-        // first, then the batch's other events.
-        let mut out = first;
-        out.append(&mut self.unreturned());
-        out.append(&mut events);
-        match flushed {
-            Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) | Err(SessionError::TimedOut) => Ok(out),
-            Err(e) => {
-                // The batch is stored and acked: its events wait for the
-                // next poll rather than be lost to this error.
-                self.held.append(&mut out);
-                Err(e)
-            }
+        match self.flush(store).await {
+            // What this flush's round brought comes after the batch.
+            Ok(()) | Err(SessionError::Relay(_)) | Err(SessionError::Refused) | Err(SessionError::TimedOut) => Ok(self.held.split_off(had.min(self.held.len()))),
+            // The batch is stored and acked: its events wait for the next
+            // poll rather than be lost to this error.
+            Err(e) => Err(e),
         }
     }
 
@@ -2314,7 +2331,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
                     let until = tokio::time::Instant::now() + collect_wait(cap, asked.min(budget), started.elapsed());
                     tokio::time::sleep_until(deadline.map_or(until, |d| d.min(until))).await;
                 }
-                return if pending.is_empty() { Err(e.into()) } else { Ok(Collected { events: pending, failed: Some(e), heard: false, full: false }) };
+                return if pending.is_empty() { Err(e.into()) } else { Ok(Collected { events: pending, failed: Some(e), heard: false, full: false, any: false }) };
             }
         };
         // The relay answers again (#81, #86): no more waiting between
@@ -2345,10 +2362,18 @@ impl<T: Transport, C: Clock> Session<T, C> {
         // earlier batches, then this one's) is handled right after the
         // message that activates the epoch, in the order it came.
         let mut kept = std::mem::take(&mut self.deferred);
+        let mut kept_refresh = self.kept_refresh.take();
         for m in &msgs {
             let epoch = self.keys.current().id();
+            self.kept_refresh_now = false;
             if self.handle(m, &mut events) {
                 acks.push(m.msg_id.clone());
+            } else if std::mem::take(&mut self.kept_refresh_now) {
+                // A newer request for a token: the older one is the same
+                // ask, acked so the kept ones can't fill a batch.
+                if let Some(old) = kept_refresh.replace(m.msg_id.clone()).filter(|o| *o != m.msg_id) {
+                    acks.push(old);
+                }
             }
             if self.keys.current().id() != epoch {
                 kept.append(&mut self.deferred);
@@ -2383,11 +2408,14 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
         // Handled and stored: what a rekey in it changed is known now.
         self.collected_all |= all;
+        // The newest kept (a later token in this batch answers it at its
+        // next delivery).
+        self.kept_refresh = kept_refresh;
         for id in acks {
             // Best effort: what isn't acked comes again, and is a duplicate.
             let _ = self.transport.ack(&self.state.relay_url, &id).await;
         }
-        Ok(Collected { events, failed: None, heard, full })
+        Ok(Collected { events, failed: None, heard, full, any: !msgs.is_empty() })
     }
 
     /// The inbox events this session hasn't returned yet, marked returned.
@@ -2449,10 +2477,11 @@ impl<T: Transport, C: Clock> Session<T, C> {
             }
         }
         match inner.kind.as_str() {
-            // Refused, not removed (§8.6): a later token may clear it, and
-            // the vault doesn't send this again. Left unseen and unacked:
-            // the relay delivers it again, and it is answered then.
-            TYPE_INIT if self.state.refused && self.state.unlinked.is_none() => {
+            // Refused, or a round open, not removed (§8.6): a later token
+            // may clear it, and the vault doesn't send this again. Left
+            // unseen and unacked: the relay delivers it again, and it is
+            // answered then.
+            TYPE_INIT if self.holds_back() => {
                 self.state.seen.remove(&m.msg_id);
                 self.dirty = was_dirty || pruned || confirmed;
                 return false;
@@ -2682,10 +2711,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         if self.state.seen_inner.contains_key(&inner.id) && !waiting {
             return true;
         }
-        // Refused, not removed (§8.6): the vault's request for a token,
-        // which it doesn't send again, waits for a later token to clear
-        // the refusal (not acked, see handle).
-        if inner.response.is_none() && inner.kind == RELAY_TOKEN_REFRESH && self.state.refused && self.state.unlinked.is_none() {
+        // Refused, or a round open, not removed (§8.6): the vault's
+        // request for a token, which it doesn't send again, waits for a
+        // later token to clear the refusal (not acked, see handle; only
+        // the newest is kept, see collect_batch).
+        if inner.response.is_none() && inner.kind == RELAY_TOKEN_REFRESH && self.holds_back() {
+            self.kept_refresh_now = true;
             return false;
         }
         let for_inbox = inner.response.is_none() && INBOX_TYPES.contains(&inner.kind.as_str());
