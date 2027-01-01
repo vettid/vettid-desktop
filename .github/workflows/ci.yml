@@ -158,6 +158,23 @@ jobs:
             echo "a profile in src-tauri/Cargo.toml enables debug-assertions"; exit 1
           fi
 
+      # The tests' helpers (test-util): enabled only by the app's
+      # dev-dependencies; refused in any release or optimized build, and
+      # never enabled by the app's own (normal or build) dependencies.
+      - name: test-util gate (vettid-device)
+        shell: bash
+        run: |
+          for env in "" "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true"; do
+            if env $env cargo check --manifest-path src-tauri/Cargo.toml -p vettid-device --features test-util --release --locked 2> release.log; then
+              echo "a release build accepted the test-util feature ($env)"; exit 1
+            fi
+            grep -q "for development builds only" release.log
+          done
+          tree=$(cargo tree --manifest-path src-tauri/Cargo.toml -p vettid-desktop -e normal,build,features --all-features --locked)
+          if grep -q "test-util" <<< "$(grep 'vettid-device' <<< "$tree")"; then
+            echo "the app can enable the test-util feature"; exit 1
+          fi
+
       - name: dev relay gate (vettid-relay, vettid-device)
         shell: bash
         run: |

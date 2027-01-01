@@ -98,6 +98,18 @@ pub fn check_from_vault(
     Ok(c.exp)
 }
 
+/// A vault token's handle for §8.6 (a `token_revoked` names one token):
+/// its `jti`. Every token that doesn't read under `vault_relay_key` shares
+/// one handle, unlike the vault's `jti`s (26 base32 characters): only the
+/// held token can be such (one that doesn't read is never taken), and a
+/// shared handle can only hold back more, never less.
+pub fn handle_of(token: &str, vault_relay_key: &VerifyingKey) -> String {
+    parse_token(token, vault_relay_key).map_or_else(|_| UNREADABLE_TOKEN.to_string(), |c| c.jti)
+}
+
+/// [`handle_of`] a token that doesn't read.
+const UNREADABLE_TOKEN: &str = "unreadable token";
+
 #[cfg(test)]
 mod tests {
     use super::*;

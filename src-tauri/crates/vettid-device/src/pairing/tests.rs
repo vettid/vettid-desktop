@@ -247,6 +247,7 @@ fn stored_state() -> (DeviceState, Epoch) {
         asked: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), vettid_vms::envelope::parse_ts("2026-10-02T12:00:00.000Z").unwrap())].into(),
         asked_kinds: [("01JB2Z6V9K3M4N5P6Q7R8S9T0W".to_string(), "test.ask".to_string())].into(),
         refused: true,
+        refused_tokens: std::collections::BTreeMap::new(),
         unlinked: Some("removed".into()),
         inbox: vec![vettid_vms::envelope::Inner::parse(
             br#"{"v":1,"id":"01JB2Z6V9K3M4N5P6Q7R8S9T0Y","type":"device.unlinked","ts":"2026-10-01T12:00:00.000Z","seq":3,"body":{"reason":"removed"}}"#,

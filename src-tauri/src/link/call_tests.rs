@@ -436,3 +436,27 @@ async fn a_denial_takes_its_whole_batch() {
     assert!(matches!(r, Err(RequestFailed::Denied)), "{r:?}");
     assert!(matches!(link.access.vault(), VaultState::Held { .. }), "the hold after the denial was taken");
 }
+
+/// §8.6: a refused link whose recheck finds a token from the vault and a
+/// `call.end` in the same batch: the refusal clears, and the `call.end`
+/// reaches the calls (it is acked with the batch, so it isn't lost).
+#[tokio::test]
+async fn a_call_message_with_the_token_that_clears_a_refusal_reaches_the_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, mut link) = live(dir.path()).await;
+    link.session.opened_earlier_for_tests(vettid_device::session::DRAIN_AFTER);
+    let call_id = with_a_call(&vault, &mut link).await;
+    let _ = link.calls.take_events();
+    vault.revoke_token("test-token");
+    let _ = link.read_status().await;
+    assert!(link.refused());
+    vault.issue_token();
+    vault.event("call.end", &end_body(&call_id), Utc::now());
+    link.recheck_refused().await;
+    assert!(!link.refused());
+    let ev = link.calls.take_events();
+    assert!(
+        ev.iter().any(|e| matches!(e, CallEvent::Ended { call_id: c, cause: Cause::Peer(Reason::Hangup) } if *c == call_id)),
+        "{ev:?}"
+    );
+}

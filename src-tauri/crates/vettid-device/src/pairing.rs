@@ -467,6 +467,7 @@ pub async fn start<T: Transport, C: Clock>(
         asked: Default::default(),
         asked_kinds: Default::default(),
         refused: false,
+        refused_tokens: std::collections::BTreeMap::new(),
         unlinked: None,
         inbox: Vec::new(),
         access_end: None,

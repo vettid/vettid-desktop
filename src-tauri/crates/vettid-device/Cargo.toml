@@ -27,6 +27,10 @@ dev-file-store = []
 # DEVELOPMENT ONLY: the local dev stack's relay (vettid-relay's
 # dev-relay), refused in release builds like dev-file-store.
 dev-relay = ["vettid-relay/dev-relay"]
+# TESTS ONLY: lets another crate's tests start a session as if it had been
+# open a while (Session::opened_earlier_for_tests). Refused in release
+# builds like dev-file-store; only the app's [dev-dependencies] enable it.
+test-util = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

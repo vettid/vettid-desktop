@@ -785,7 +785,13 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// (§8.6); [`Link::unlinked`] then says so. Later collects are
     /// [`Link::recheck_refused`]'s.
     async fn note_refused(&mut self) {
-        if !self.refused() || self.refusal_polled {
+        if !self.refused() {
+            // A later token cleared a refusal (§8.6): a new one is noted
+            // again.
+            self.refusal_polled = false;
+            return;
+        }
+        if self.refusal_polled {
             return;
         }
         self.refusal_polled = true;
@@ -795,11 +801,17 @@ impl<T: Transport, C: Clock> Link<T, C> {
 
     /// Collect the mailbox of a refused device once more, where a
     /// `device.unlinked` sent after the refusal may now wait (§8.6);
-    /// [`Link::unlinked`] then says so. Nothing is shown or claimed on a
-    /// failed collect: the device stays refused, with no session.
+    /// [`Link::unlinked`] then says so. A token from the vault found there
+    /// clears the refusal (§8.6): [`Link::refused`] then says so, and the
+    /// refresh goes on as before. Nothing is shown or claimed on a failed
+    /// collect: the device stays refused, with no session.
     pub async fn recheck_refused(&mut self) {
         if self.refused() && !self.unlinked() {
             self.collect_refused().await;
+            if !self.refused() {
+                self.refusal_polled = false;
+                log::info!("link: a new token from the vault; the refusal is cleared");
+            }
         }
         self.log_rotation_refusals();
     }
@@ -818,6 +830,13 @@ impl<T: Transport, C: Clock> Link<T, C> {
     async fn collect_refused(&mut self) {
         let got = self.session.poll(&mut self.store).await;
         match got {
+            // A token from the vault in this batch cleared the refusal
+            // (§8.6): the batch goes as any other (its call messages to the
+            // calls), not to Access alone: it is acked already.
+            Ok(msgs) if !self.refused() => {
+                let views = self.views_live(Utc::now());
+                self.take_in(msgs, views).await;
+            }
             Ok(msgs) => {
                 for m in &msgs {
                     let e = self.access.observe(&mut self.session, &mut self.store, m);
@@ -1920,7 +1939,14 @@ pub async fn refresh_loop<T: Transport, C: Clock>(
             match recheck_refused_round(&mut slot).await {
                 Round::Gone => return None,
                 Round::Unlinked { erased } => return Some(erased),
-                Round::Continue(snap) | Round::Stop(snap, _) => show(snap),
+                Round::Continue(snap) | Round::Stop(snap, _) => {
+                    // A later token cleared the refusal (§8.6): the
+                    // refresh goes on, soon.
+                    if !snap.refused {
+                        wait = first;
+                    }
+                    show(snap)
+                }
             }
             *marks.lock().unwrap_or_else(|p| p.into_inner()) = LoopMarks { due: due_after(Utc::now(), wait), woke: None };
             continue;
@@ -2337,7 +2363,7 @@ mod tests {
         let logged = |link: &Link<FakeVault, SystemClock>| link.logged_refusals.lock().unwrap().clone();
         for op in ["read_status", "refresh", "end", "collect", "request_access", "refused_request", "recheck_refused"] {
             let dir = tempfile::tempdir().unwrap();
-            let (vault, mut link) = FakeVault::paired(dir.path());
+            let (vault, mut link) = FakeVault::paired_running(dir.path());
             if op == "collect" {
                 vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
                 link.read_status_in_test().await;
@@ -2391,7 +2417,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_device_is_not_live_and_the_refresh_stops() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         link.read_status_in_test().await;
         assert!(link.snapshot(Utc::now()).active_at(Utc::now()));
@@ -2410,7 +2436,7 @@ mod tests {
         let link = slot.as_ref().unwrap();
         assert!(link.keep_refreshing(Utc::now()), "kept up: only to look for device.unlinked");
         assert!(!link.unlinked());
-        assert_eq!(vault.collects(), 1, "collected once after the refusal");
+        assert_eq!(vault.collects(), 2, "§8.6's collect (wait=0), then once after the refusal");
     }
 
     /// #65: a `device.unlinked` that arrives after the refusal (and after
@@ -2420,13 +2446,13 @@ mod tests {
     #[tokio::test]
     async fn a_device_unlinked_after_the_refusal_is_found_by_a_recheck() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
         link.read_status_in_test().await;
         vault.revoke(false);
         let mut slot = Some(link);
         assert!(matches!(refresh_round(&mut slot).await, Round::Stop(_, Some(REFUSED_NOTICE))));
-        assert_eq!(vault.collects(), 1, "collected once after the refusal");
+        assert_eq!(vault.collects(), 2, "§8.6's collect (wait=0), then once after the refusal");
 
         match recheck_refused_round(&mut slot).await {
             Round::Continue(snap) => {
@@ -2435,7 +2461,7 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
-        assert_eq!(vault.collects(), 2, "collected again");
+        assert_eq!(vault.collects(), 3, "collected again");
         assert!(slot.is_some());
         assert!(crate::credential::device_store::exists(dir.path()), "nothing erased yet");
 
@@ -2452,11 +2478,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_recheck_loop_repeats_while_the_device_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.revoke(false);
         let _ = link.read_status().await;
         assert!(link.refused());
-        assert_eq!(vault.collects(), 1);
+        assert_eq!(vault.collects(), 2, "§8.6's collect, then once after the refusal");
         let shown = Arc::new(std::sync::Mutex::new(Vec::<Snapshot>::new()));
         let slot = Arc::new(Mutex::new(Some(link)));
         let (s2, sh2) = (slot.clone(), shown.clone());
@@ -2475,6 +2501,131 @@ mod tests {
         assert!(shown.lock().unwrap().iter().all(|s| s.refused && !s.active_at(Utc::now())));
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    /// §8.6: the token refused with a newer one already in the mailbox: the
+    /// status read goes again under the newer one, and nothing is refused.
+    #[tokio::test]
+    async fn a_refused_token_with_a_newer_one_waiting_is_not_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        vault.issue_token();
+        link.read_status_in_test().await;
+        assert!(!link.refused());
+        let snap = link.snapshot(Utc::now());
+        assert!(!snap.refused);
+        assert!(snap.active_at(Utc::now()));
+        assert_eq!(vault.deposited().iter().filter(|k| *k == "vault.status").count(), 1, "deposited once, under the newer token");
+    }
+
+    /// §8.6: a refused device whose recheck finds a token from the vault:
+    /// the refusal is cleared, the refresh loop goes back to its own pace
+    /// (a status read soon, not a recheck 15 minutes on), and a later
+    /// refusal is noted again.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_token_clears_the_refusal_and_the_refresh_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let _ = link.read_status().await;
+        assert!(link.refused());
+        let shown = Arc::new(std::sync::Mutex::new(Vec::<Snapshot>::new()));
+        let slot = Arc::new(Mutex::new(Some(link)));
+        let (s2, sh2) = (slot.clone(), shown.clone());
+        let every = std::time::Duration::from_secs(900);
+        let first = std::time::Duration::from_secs(1);
+        let task = tokio::spawn(async move { refresh_loop(&s2, first, every, |snap| sh2.lock().unwrap().push(snap), |_| {}).await });
+        // Time moves on a second at a time (a collect may wait) until `done`,
+        // at most `limit`; how long it took.
+        let run = |limit: u64, done: Box<dyn Fn() -> bool>| async move {
+            for s in 0..limit {
+                if done() {
+                    return s;
+                }
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            panic!("not within {limit} s");
+        };
+        let sh = shown.clone();
+        run(120, Box::new(move || sh.lock().unwrap().last().is_some_and(|s| s.refused))).await;
+        vault.issue_token();
+        let sh = shown.clone();
+        let took = run(1200, Box::new(move || sh.lock().unwrap().last().is_some_and(|s| !s.refused))).await;
+        assert!(took >= 800, "cleared at the next recheck: {took} s");
+        let reads = vault.deposited().iter().filter(|k| *k == "vault.status").count();
+        let v = vault.clone();
+        let took = run(120, Box::new(move || v.deposited().iter().filter(|k| *k == "vault.status").count() > reads)).await;
+        assert!(took < 60, "a status read at the refresh's own pace, not 15 minutes on: {took} s");
+        let sh = shown.clone();
+        run(120, Box::new(move || sh.lock().unwrap().last().is_some_and(|s| !s.refused && s.active_at(Utc::now())))).await;
+        task.abort();
+        let link = slot.lock().await;
+        assert!(!link.as_ref().unwrap().refusal_polled, "a later refusal is noted again");
+    }
+
+    /// §8.6, the first minutes after a start: a refused token with nothing
+    /// else in the mailbox proves nothing yet (a token may still be hidden
+    /// by a lost collect's lease). What the member sees: not reachable, not
+    /// refused, nothing sent under the refused token; refused once the
+    /// mailbox is proved read to its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_right_after_a_start_shows_unreachable_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let r = link.read_status().await;
+        assert!(r.is_err(), "no answer");
+        assert!(!link.refused(), "not refused yet");
+        assert!(!link.reachable, "shown as not reachable");
+        let snap = link.snapshot(Utc::now());
+        assert!(!snap.refused);
+        let before = vault.deposited().len();
+        let _ = link.read_status().await;
+        assert_eq!(vault.deposited().len(), before, "nothing under the refused token");
+        tokio::time::advance(vettid_device::session::DRAIN_AFTER).await;
+        let _ = link.read_status().await;
+        assert!(link.refused(), "refused once the mailbox is read to its end");
+    }
+
+    /// §8.6: a recheck that finds a token from the vault clears the
+    /// refusal, and the next refusal is noted (and collected) again.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_that_clears_the_refusal_notes_the_next_one_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let _ = link.read_status().await;
+        assert!(link.refused() && link.refusal_polled);
+        vault.issue_token();
+        link.recheck_refused().await;
+        assert!(!link.refused());
+        assert!(!link.refusal_polled, "reset by the recheck");
+    }
+
+    /// §8.6: a refusal cleared by another collect (not a recheck): the next
+    /// operation sees it, and a later refusal is noted again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_cleared_elsewhere_is_noted_again_after_the_next_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
+        vault.set_session(Some(("s-1", Utc::now() + TimeDelta::hours(1))));
+        vault.revoke_token("test-token");
+        let _ = link.read_status().await;
+        assert!(link.refused() && link.refusal_polled);
+        vault.issue_token();
+        let _ = link.session.poll(&mut link.store).await;
+        assert!(!link.refused());
+        assert!(link.refusal_polled, "not reset yet");
+        let _ = link.read_status().await;
+        assert!(!link.refusal_polled, "reset by the next operation");
     }
 
     /// Aborting the task (lock, log-out, End session) stops the rechecks.
@@ -2884,7 +3035,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_device_doesnt_ask_for_access() {
         let dir = tempfile::tempdir().unwrap();
-        let (vault, mut link) = FakeVault::paired(dir.path());
+        let (vault, mut link) = FakeVault::paired_running(dir.path());
         vault.revoke(false);
         let _ = link.read_status().await;
         assert!(link.refused());

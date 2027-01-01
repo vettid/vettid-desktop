@@ -201,9 +201,16 @@ pub struct DeviceState {
     pub asked: BTreeMap<String, DateTime<Utc>>,
     /// The `type` of each waiting request (its response must have it).
     pub asked_kinds: BTreeMap<String, String>,
-    /// The vault's mailbox refused this device (`token_revoked`), or the
-    /// vault said it was unlinked: nothing more is sent.
+    /// The vault's mailbox refused this device (`token_revoked`, and no
+    /// other token to send under, §8.6), or the vault said it was
+    /// unlinked: nothing more is sent.
     pub refused: bool,
+    /// (§8.6) The tokens the relay refused (`token_revoked`), by `jti`,
+    /// each kept until its `exp`: none is deposited under again, or taken
+    /// again from the vault. A held token found here is a refusal not yet
+    /// settled (a restart or a failed collect came between): it is settled
+    /// before the next deposit.
+    pub refused_tokens: BTreeMap<String, DateTime<Utc>>,
     /// The vault's `device.unlinked` arrived, with its `reason` (empty if
     /// none): the device was removed, and the app erases its state.
     pub unlinked: Option<String>,
@@ -418,6 +425,7 @@ impl DeviceState {
             + links
             + end
             + (self.seen.len() + self.seen_inner.len() + self.asked.len()) * 64
+            + self.refused_tokens.keys().map(|k| k.len() * 6 + 48).sum::<usize>()
     }
 
     /// The stored form: strict JSON, secret (wiped when dropped).
@@ -568,6 +576,7 @@ impl DeviceState {
                     &self.asked_kinds.iter().fold(Builder::with_capacity(self.asked_kinds.len() * 64 + 16), |b, (k, v)| b.string(k, v)).finish(),
                 )
                 .bool("refused", self.refused)
+                .raw("refused_tokens", &times(&self.refused_tokens))
                 .raw("inbox", &inbox)
                 .finish(),
         );
@@ -775,6 +784,9 @@ impl DeviceState {
             // An unlinked device is refused, whatever was stored.
             refused: o.has("unlinked") || if o.has("refused") { o.bool("refused").map_err(c)? } else { false },
             unlinked: o.opt_string("unlinked").map_err(c)?,
+            // Absent (a state stored before §8.6's round) is none; a refused
+            // state then names its held token at open (see `Session::open`).
+            refused_tokens: times(&o, "refused_tokens")?,
             // An inbox entry this build can't read is dropped, rather than
             // lose the keys with a state refused as corrupt.
             inbox: o
