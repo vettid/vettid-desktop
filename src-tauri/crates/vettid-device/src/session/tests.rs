@@ -3591,17 +3591,45 @@ async fn a_refusal_keeps_the_answers_the_vault_waits_for() {
     }
 }
 
-/// A refusal keeps each waiting hs.resp and only the newest token for the
-/// vault; the rest leaves unsent.
+/// A refusal keeps each waiting hs.resp and the newest token for the vault
+/// of each kind (issued, and an answer to its request); the rest leaves
+/// unsent.
 #[tokio::test]
 async fn a_refusal_keeps_only_the_newest_token_for_the_vault() {
     let (relay, _vault, faults, mut store) = paired().await;
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
     let entry = |kind: &str| crate::store::OutboxEntry { kind: kind.into(), payload: vec![1], created: Utc::now(), exp: None, re: None, maybe_stored: false };
-    for k in ["test.mine", "hs.resp", "relay.token.issued", "test.two", "relay.token.refresh", "hs.resp"] {
+    for k in ["test.mine", "relay.token.refresh", "hs.resp", "relay.token.issued", "test.two", "relay.token.refresh", "relay.token.issued", "hs.resp"] {
         s.state.outbox.push(entry(k));
     }
     s.refuse(&mut store, None).unwrap();
     let kept: Vec<&str> = s.state.outbox.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(kept, ["hs.resp", "relay.token.refresh", "hs.resp"]);
+    assert_eq!(kept, ["hs.resp", "relay.token.refresh", "relay.token.issued", "hs.resp"], "the newest of each kind, in order");
+}
+
+/// The newer token in a batch that couldn't be stored: rolled back, not
+/// acked, and hidden by its lease. Until then a short batch proves
+/// nothing: the round stays open; once the lease ends the token clears it.
+#[tokio::test(start_paused = true)]
+async fn a_batch_not_stored_hides_nothing_from_the_round() {
+    let (relay, mut vault, faults, mut store) = paired().await;
+    let mut s = session(&relay, &faults, &mut store, Ticking::new());
+    faults.lock().unwrap().lease = true;
+    s.state.vault_token_exp -= TimeDelta::days(1);
+    s.save(&mut store).unwrap();
+    let (fresh, ev) = issued(&vault);
+    vault_deposit(&mut vault, ev, None).await;
+    store.fail = true;
+    assert!(s.poll(&mut store).await.is_err(), "the batch not stored");
+    store.fail = false;
+    assert_ne!(s.state.vault_token.as_str(), fresh);
+    revoke_held(&faults, &s);
+    s.send(&mut store, "test.ping", "{}", false).await.unwrap();
+    assert!(!s.is_refused(), "a short batch proves nothing yet");
+    assert_eq!(s.outbox_len(), 1);
+    tokio::time::advance(LEASE + std::time::Duration::from_secs(1)).await;
+    s.poll(&mut store).await.unwrap();
+    assert!(!s.is_refused());
+    assert_eq!(s.state.vault_token.as_str(), fresh);
+    assert_eq!(s.outbox_len(), 0, "sent under it");
 }

@@ -1058,16 +1058,18 @@ impl<T: Transport, C: Clock> Session<T, C> {
         Ok(())
     }
 
-    /// Every entry of the outbox leaves unsent (see [`Session::lost`]).
     /// (§8.6) A refusal a later token may clear: the outbox leaves unsent
     /// (reported), except the answers the vault waits for and doesn't ask
-    /// again: each waiting `hs.resp`, and the newest token for the vault.
-    /// They go once a token clears the refusal; `device.unlinked` drops
-    /// them too.
+    /// again: each waiting `hs.resp`, and the newest token for the vault of
+    /// each kind (a `relay.token.issued`, and an answer to its
+    /// `relay.token.refresh`: the vault takes that one only while it
+    /// remembers the request). They go once a token clears the refusal;
+    /// `device.unlinked` drops them too.
     fn lose_outbox_but_upkeep(&mut self) {
-        let newest_token = self.state.outbox.iter().rposition(|e| e.kind == RELAY_TOKEN_ISSUED || e.kind == RELAY_TOKEN_REFRESH);
+        let newest_issued = self.state.outbox.iter().rposition(|e| e.kind == RELAY_TOKEN_ISSUED);
+        let newest_answer = self.state.outbox.iter().rposition(|e| e.kind == RELAY_TOKEN_REFRESH);
         for (i, e) in std::mem::take(&mut self.state.outbox).into_iter().enumerate() {
-            if e.kind == TYPE_RESP || Some(i) == newest_token {
+            if e.kind == TYPE_RESP || Some(i) == newest_issued || Some(i) == newest_answer {
                 self.state.outbox.push(e);
             } else {
                 self.lost(e);
@@ -1075,6 +1077,7 @@ impl<T: Transport, C: Clock> Session<T, C> {
         }
     }
 
+    /// Every entry of the outbox leaves unsent (see [`Session::lost`]).
     fn lose_outbox(&mut self) {
         for e in std::mem::take(&mut self.state.outbox) {
             self.lost(e);
@@ -2433,8 +2436,12 @@ impl<T: Transport, C: Clock> Session<T, C> {
         self.maintain();
         if self.dirty {
             if let Err(e) = self.save(store) {
-                // Nothing acked: the relay delivers the batch again.
+                // Nothing acked: the relay delivers the batch again, once
+                // its lease ends. Until then a short batch proves nothing
+                // (§8.6: a token in it is hidden), as after a collect that
+                // got no answer.
                 self.rollback(cp);
+                self.unsure_at = Some(tokio::time::Instant::now());
                 return Err(e.into());
             }
         }
