@@ -32,9 +32,9 @@ ignore = [
     # removed. The scan fails from 2027-01-06 while they are here.
     "RUSTSEC-2026-0705",
     "RUSTSEC-2026-0710",
-    # RUSTSEC-2026-0724 expires 2027-01-14
-    # RUSTSEC-2026-0740 expires 2027-01-14
-    # RUSTSEC-2026-0741 expires 2027-01-14
+    # RUSTSEC-2026-0724 expires 2027-01-18
+    # RUSTSEC-2026-0740 expires 2027-01-18
+    # RUSTSEC-2026-0741 expires 2027-01-18
     # zbus 5.14.0 with zvariant 5.10.0, Linux only, under
     # tauri-plugin-single-instance and notify-rust: a message with an
     # unknown header field (0724) or an invalid one (0740) ends the app's
@@ -43,12 +43,22 @@ ignore = [
     # program that may send to the app on the same bus, and costs the
     # second-start hand-over and notifications, or the running app, until
     # a restart; no data is read or changed (5.5, availability only). The
-    # fixes, zbus 5.19.2 and zvariant 5.15.2, were published 2026-12-29;
-    # this repository takes a release only once it is 14 days old
-    # (2027-01-12). Then both go up together and these ignores are
-    # removed (5.19.1, planned for 0724 alone, is skipped). The scan fails
-    # from 2027-01-15 while they are here.
+    # fixes are in zbus 5.19.2 and zvariant 5.15.2; they come with the
+    # update named under 0752.
     "RUSTSEC-2026-0724",
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
+    # RUSTSEC-2026-0752 expires 2027-01-18
+    # zbus 5.14.0, Linux only: a service that registers, unregisters or
+    # looks up an object while it answers a call can lock up and answer no
+    # more calls. Not reached here: the app's one object is
+    # tauri-plugin-single-instance's, registered once while its connection
+    # is built, and its only method doesn't touch the objects; notify-rust
+    # registers no object. The fix, zbus 5.19.3, was published 2026-12-31
+    # 23:03 UTC; this repository takes a release only once it is 14 days
+    # old (2027-01-15). Then zbus goes to 5.19.3 and zvariant to 5.15.3
+    # together, and the four zbus ignores are removed (5.19.2, planned for
+    # 2027-01-12, is skipped). The scan fails from 2027-01-19 while they
+    # are here.
+    "RUSTSEC-2026-0752",
 ]
