@@ -26,6 +26,7 @@ pub mod envelope;
 pub mod handshake;
 pub mod invite;
 pub mod paircode;
+pub mod relay_link;
 pub mod rotation;
 pub mod strict_json;
 pub mod suite;
