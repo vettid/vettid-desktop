@@ -17,6 +17,7 @@ those files are authoritative: this crate must reproduce them byte for byte.
 | `pair-code.json` | `15ffe9d8df31c9a97bc9799c8b5086b0b2690b94` (2026-11-25) | `e08ffccab89cf71f5064c9aa113565da1a057cb51ac7a464b8be167adcb51d78` |
 | `calls.json` | `f3c9aa4d6f890295bdfde7bab43cbdb7d7499b54` (2026-11-30) | `21c86de90cbf2d9ef1e8c271b824c7ea06d597eff2cceed1ad314a284557ab60` |
 | `identity_rotate.json` | `d2a7c02f45f0c652d3564aceb8a0a5fed7321fb9` (2026-12-30) | `ba91cf51827fec81dfa900192b1da068d3db4786d3be999e899d12cf47537aff` |
+| `relay_rotate.json` | `3ae9dcffd6307380a53095e90f0da8d4b515d799` (2026-11-12) | `61cf543067e0a9b7d1e67ca40d35bd81f14c02d7e8fc1e7941098ff2fc833e7a` |
 
 Copied on 2026-11-02 with `git show origin/main:testdata/vectors/<file>`
 (not from a working tree, whose line endings may differ). `rekey.json` was
@@ -24,7 +25,9 @@ added on 2026-11-03 the same way, at `origin/main` `f6bfca1`, `pair-code.json` o
 on 2026-12-30, at `origin/main` `561b8ac`.
 `identity_rotate.json` was copied on 2026-12-29 from vettid/vettid-vault#449
 at its head `9589cac`; on 2026-12-30 it was checked again, unchanged, at that
-PR's merge commit on the vault's `main`, which the row names. To update: copy
+PR's merge commit on the vault's `main`, which the row names.
+`relay_rotate.json` was copied on 2027-01-02 the same way, at `origin/main`
+`90ebe59`. To update: copy
 them the same way, update this table, and run `cargo test -p vettid-vms`;
 the `vendored_vectors_match_source_md` test checks the hashes above and
 that the files have no CR.
