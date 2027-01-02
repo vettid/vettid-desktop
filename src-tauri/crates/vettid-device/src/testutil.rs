@@ -448,6 +448,14 @@ impl Clock for Offset {
     }
 }
 
+/// A state's stored form as version 3 wrote it: `v` 3, and without
+/// version 4's relay fields (which must then be empty).
+pub(crate) fn v3_of(json: &str) -> String {
+    let out = json.replacen(r#""v":4"#, r#""v":3"#, 1).replacen(r#","relay_earlier":[],"relay_seen":[]"#, "", 1);
+    assert!(!out.contains("relay_earlier") && !out.contains("relay_seen") && !out.contains("relay_conflict"), "a state with relay links has no version 3 form");
+    out
+}
+
 pub(crate) fn keys() -> serde_json::Value {
     serde_json::from_str(include_str!("../../vettid-vms/tests/vectors/keys.json")).unwrap()
 }

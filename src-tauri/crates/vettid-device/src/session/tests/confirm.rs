@@ -345,7 +345,7 @@ async fn no_hs_confirm_once_confirmed() {
 #[tokio::test]
 async fn a_store_from_before_opens_unconfirmed() {
     let (relay, mut vault, faults, mut store) = paired().await;
-    let v3 = DeviceState::load(&mut store).unwrap().unwrap().to_json();
+    let v3 = v3_of(&DeviceState::load(&mut store).unwrap().unwrap().to_json());
     let v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     store.save(v2.as_bytes()).unwrap();
     let mut s = session(&relay, &faults, &mut store, Ticking::new());
@@ -355,7 +355,7 @@ async fn a_store_from_before_opens_unconfirmed() {
     vault.send("test.event", "{}".into()).await;
     s.poll(&mut store).await.unwrap();
     assert!(s.keys.current_confirmed());
-    assert!(DeviceState::load(&mut store).unwrap().unwrap().to_json().contains(r#""v":3"#), "written as version 3");
+    assert!(DeviceState::load(&mut store).unwrap().unwrap().to_json().contains(r#""v":4"#), "written as version 4");
 }
 
 /// Owed from the key change (§3.4): the time the vault's keys moved is the
@@ -634,7 +634,7 @@ async fn a_store_from_before_with_an_answer_opens_confirmed() {
     s.poll(&mut store).await.unwrap();
     assert_eq!(s.awaiting.len(), 1);
     drop(s);
-    let v3 = DeviceState::load(&mut store).unwrap().unwrap().to_json();
+    let v3 = v3_of(&DeviceState::load(&mut store).unwrap().unwrap().to_json());
     let mut v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1);
     for f in ["epoch_confirmed", "base", "confirm_queued_at"] {
         v2 = strip(&v2, f);

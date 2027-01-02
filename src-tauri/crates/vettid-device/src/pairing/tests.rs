@@ -322,7 +322,7 @@ fn stored_confirmation() {
     // Version 2: what an earlier build wrote.
     let (mut old, _) = stored_state();
     old.awaiting = vec![(waiting(at("2026-10-01T12:00:02.000Z")), "01JB2Z6V9K3M4N5P6Q7R8S9T0V".into(), [9; 16])];
-    let v3 = old.to_json();
+    let v3 = v3_of(&old.to_json());
     let v2 = v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1);
     assert_eq!(v2.matches("epoch_confirmed").count() + v2.matches(r#""base""#).count(), 0);
     let read = DeviceState::from_json(v2.as_bytes()).unwrap();
@@ -331,13 +331,13 @@ fn stored_confirmation() {
     assert_eq!(read.awaiting[0].2, old.epoch.id, "based on the current epoch");
     let mut none_waiting = old.clone();
     none_waiting.awaiting.clear();
-    let v2_none = none_waiting.to_json().replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
+    let v2_none = v3_of(&none_waiting.to_json()).replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     assert!(!DeviceState::from_json(v2_none.as_bytes()).unwrap().epoch_confirmed, "no answer waits: unconfirmed");
     // Version 2 with any of version 3's fields: refused.
     for with in [
         v3.replacen(r#""v":3"#, r#""v":2"#, 1),
         v3.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1),
-        json.replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":false"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1),
+        v3_of(&json).replacen(r#""v":3"#, r#""v":2"#, 1).replacen(r#","epoch_confirmed":false"#, "", 1).replacen(&format!(r#","base":"{}""#, b64(&[9; 16])), "", 1),
     ] {
         assert_eq!(DeviceState::from_json(with.as_bytes()).unwrap_err(), StoreError::Corrupt);
     }
@@ -345,6 +345,64 @@ fn stored_confirmation() {
 
 /// The vault's identity links (§3.4) are stored with it, checked as they
 /// are read; a store from before them reads as freshly paired.
+/// Version 4's relay fields (§3.4.1 rule U): kept, read back the same,
+/// and checked as they are read; none of them in an older version.
+#[test]
+fn stored_relay_links() {
+    use crate::store::{EarlierRelay, RelayConflict};
+    use vettid_vms::handshake::RelayAddr;
+    use vettid_vms::relay_link::RelayLink;
+    let key = |n: u8| SigningKey::from_bytes(&[0xc0 + n; 32]);
+    let link = |a: u8, b: u8| RelayLink::create(&key(a), &key(b)).unwrap();
+    let (mut state, _) = stored_state();
+    let pk = key(2).verifying_key();
+    state.vault.relay = RelayAddr { url: state.vault.relay.url.clone(), mailbox: vettid_relay::auth::mailbox_id(&pk), pk };
+    let (a, b) = ("01JB2Z6V9K3M4N5P6Q7R8S9T0A", "01JB2Z6V9K3M4N5P6Q7R8S9T0B");
+    state.vault.relay_earlier = vec![EarlierRelay { link: link(0, 1), cut_off: a.into() }, EarlierRelay { link: link(1, 2), cut_off: b.into() }];
+    state.vault.relay_seen = vec![link(0, 1), link(1, 2), link(1, 3)];
+    state.vault.relay_conflict = Some(RelayConflict { old: [1; 32], first: [2; 32], second: [3; 32] });
+    let json = state.to_json();
+    assert!(json.contains(r#""v":4"#));
+    let back = DeviceState::from_json(json.as_bytes()).unwrap();
+    assert_eq!(back.to_json().as_str(), json.as_str());
+    assert_eq!(back.vault.relay_earlier, state.vault.relay_earlier);
+    assert_eq!(back.vault.relay_seen, state.vault.relay_seen);
+    assert_eq!(back.vault.relay_conflict, state.vault.relay_conflict);
+
+    // Refused as they are read: earlier links that don't end at relay.pk,
+    // that don't join, cut-offs out of order or not a msg_id, a seen link
+    // that doesn't verify, more than 32.
+    let refused = |name: &str, f: &dyn Fn(&mut DeviceState)| {
+        let mut bad = state.clone();
+        f(&mut bad);
+        assert_eq!(DeviceState::from_json(bad.to_json().as_bytes()).err(), Some(StoreError::Corrupt), "{name}");
+    };
+    refused("not ending at relay.pk", &|s| s.vault.relay_earlier.truncate(1));
+    refused("not joining", &|s| s.vault.relay_earlier[0].link = link(0, 3));
+    refused("cut-offs out of order", &|s| s.vault.relay_earlier[0].cut_off = "01JB2Z6V9K3M4N5P6Q7R8S9T0C".into());
+    // One update that followed both links: one cut-off for both keys.
+    let mut one = state.clone();
+    one.vault.relay_earlier[0].cut_off = b.into();
+    DeviceState::from_json(one.to_json().as_bytes()).unwrap();
+    refused("a cut-off not a msg_id", &|s| s.vault.relay_earlier[1].cut_off = "not-a-msg-id".into());
+    refused("more than 32 seen", &|s| s.vault.relay_seen = (0..33).map(|i| link(i, i + 1)).collect());
+    let forged = json.replacen(&b64(&key(1).verifying_key().to_bytes()), &b64(&key(4).verifying_key().to_bytes()), 1);
+    assert_ne!(forged, json.as_str());
+    assert_eq!(DeviceState::from_json(forged.as_bytes()).unwrap_err(), StoreError::Corrupt, "a link that doesn't verify");
+    // None of them: a store with no earlier key reads as before.
+    let (plain, _) = stored_state();
+    let back = DeviceState::from_json(plain.to_json().as_bytes()).unwrap();
+    assert!(back.vault.relay_earlier.is_empty() && back.vault.relay_seen.is_empty() && back.vault.relay_conflict.is_none());
+
+    // Version 3: none of them, read as empty; with any of them, refused.
+    let v3 = v3_of(&plain.to_json());
+    let read = DeviceState::from_json(v3.as_bytes()).unwrap();
+    assert!(read.vault.relay_earlier.is_empty() && read.vault.relay_seen.is_empty() && read.vault.relay_conflict.is_none());
+    for with in [json.replacen(r#""v":4"#, r#""v":3"#, 1), plain.to_json().replacen(r#""v":4"#, r#""v":3"#, 1)] {
+        assert_eq!(DeviceState::from_json(with.as_bytes()).unwrap_err(), StoreError::Corrupt);
+    }
+}
+
 #[test]
 fn stored_vault_links() {
     use vettid_vms::rotation::{Conflict, Rotation, VaultKeys};
@@ -373,17 +431,18 @@ fn stored_vault_links() {
 
     // Version 1, from before: none of the fields, read as paired at ik.
     let (old, _) = stored_state();
-    let v1 = old.to_json().replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
+    let v1 = v3_of(&old.to_json()).replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     let v1 = v1.replace(&format!(r#","paired_ik":"{}","chain":[],"seen_links":[]"#, b64(&old.vault.ik.to_bytes())), "");
     let read = DeviceState::from_json(v1.as_bytes()).unwrap();
     assert_eq!(read.vault.paired_ik, old.vault.ik.to_bytes());
     assert!(read.vault.chain.is_empty() && read.vault.seen_links.is_empty() && read.vault.conflict.is_none());
     // Version 1 with any of them: refused.
-    let v1_with = old.to_json().replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
+    let v1_with = v3_of(&old.to_json()).replacen(r#""v":3"#, r#""v":1"#, 1).replacen(r#","epoch_confirmed":true"#, "", 1);
     assert_eq!(DeviceState::from_json(v1_with.as_bytes()).unwrap_err(), StoreError::Corrupt);
     // A version this build doesn't know.
-    let v4 = json.replacen(r#""v":3"#, r#""v":4"#, 1);
-    assert_eq!(DeviceState::from_json(v4.as_bytes()).unwrap_err(), StoreError::Corrupt);
+    let v5 = json.replacen(r#""v":4"#, r#""v":5"#, 1);
+    assert_ne!(v5, json.as_str());
+    assert_eq!(DeviceState::from_json(v5.as_bytes()).unwrap_err(), StoreError::Corrupt);
 
     // Version 2 without paired_ik: never read as paired.
     let k1b64 = b64(&k1.verifying_key().to_bytes());

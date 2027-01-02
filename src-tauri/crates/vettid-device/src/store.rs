@@ -18,6 +18,7 @@ use vettid_vms::handshake::{EpochState, Policy, RelayAddr, ResponderState, Role,
 use vettid_vms::strict_json::{self, Builder, Object};
 use vettid_vms::suite::kem::PublicKey;
 use vettid_vms::suite::kid::Kid;
+use vettid_vms::relay_link::{RelayLink, MAX_RELAY_LINKS};
 use vettid_vms::rotation::{Conflict, Rotation, VaultKeys, MAX_SEEN};
 use vettid_vms::suite::EK_SIZE;
 use zeroize::Zeroizing;
@@ -33,7 +34,10 @@ type Direction = (Zeroizing<[u8; 32]>, Kid, Kid);
 /// epoch. Versions 1 and 2 read with the current epoch unconfirmed, no
 /// confirmed epoch, no `hs.confirm` queued yet, and every waiting rekey
 /// based on the current epoch (the only one a rekey was answered from).
-pub const STATE_VERSION: u64 = 3;
+/// 4 adds the vault's relay links (§3.4.1 rule U): the earlier relay keys
+/// with their followed links and cut-offs, the relay links kept as seen,
+/// and a relay conflict. Versions 1 to 3 read with none of them.
+pub const STATE_VERSION: u64 = 4;
 
 /// A store's failure. Carries no stored content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,29 @@ pub struct OutboxEntry {
     pub maybe_stored: bool,
 }
 
+/// A relay key of the vault's that this device followed it away from
+/// (§3.4.1 rule U): the key is the link's `old`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierRelay {
+    /// The followed link from this key to the next one.
+    pub link: RelayLink,
+    /// The relay `msg_id` of the update that followed it: a message
+    /// deposited with this key is before the cut-off when its `msg_id` is
+    /// smaller (one mailbox; ids are ULIDs, so they compare as strings).
+    pub cut_off: String,
+}
+
+/// A second successor of one of the vault's relay keys (§3.4.1 rule C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayConflict {
+    /// The key with two successors.
+    pub old: [u8; 32],
+    /// The successor recorded first, followed or seen: it stays.
+    pub first: [u8; 32],
+    /// The other successor: refused.
+    pub second: [u8; 32],
+}
+
 /// What this device knows of its vault.
 #[derive(Debug, Clone)]
 pub struct VaultRecord {
@@ -133,13 +160,66 @@ pub struct VaultRecord {
     /// earlier `ts` is late. `None` in a store from before it: every one
     /// counts as newer.
     pub keys_moved_ts: Option<DateTime<Utc>>,
+    /// The relay keys followed away from, oldest first, at most
+    /// [`MAX_RELAY_LINKS`]: their links join and end at `relay.pk`.
+    pub relay_earlier: Vec<EarlierRelay>,
+    /// The valid relay links kept as seen (§3.4.1 rule C), at most
+    /// [`MAX_RELAY_LINKS`].
+    pub relay_seen: Vec<RelayLink>,
+    /// A second successor of one of the vault's relay keys: kept until the
+    /// member acts; the first successor stays.
+    pub relay_conflict: Option<RelayConflict>,
 }
 
 impl VaultRecord {
     /// The record a pairing makes: no links yet.
     pub fn paired(ik: VerifyingKey, kem: PublicKey, relay: RelayAddr) -> Self {
-        Self { paired_ik: ik.to_bytes(), ik, kem, relay, chain: Vec::new(), seen_links: Vec::new(), conflict: None, rekey_refused_since: None, keys_moved_ts: None }
+        Self {
+            paired_ik: ik.to_bytes(),
+            ik,
+            kem,
+            relay,
+            chain: Vec::new(),
+            seen_links: Vec::new(),
+            conflict: None,
+            rekey_refused_since: None,
+            keys_moved_ts: None,
+            relay_earlier: Vec::new(),
+            relay_seen: Vec::new(),
+            relay_conflict: None,
+        }
     }
+
+    /// The earlier relay keys check: at most [`MAX_RELAY_LINKS`], each
+    /// link verifies, each starts where the one before ended, the last
+    /// ends at `relay.pk`, no key twice, and each cut-off is a relay
+    /// `msg_id`, in order; at most [`MAX_RELAY_LINKS`] seen links, each
+    /// valid.
+    pub fn check_relay(&self) -> Result<(), StoreError> {
+        let bad = Err(StoreError::Corrupt);
+        if self.relay_earlier.len() > MAX_RELAY_LINKS || self.relay_seen.len() > MAX_RELAY_LINKS {
+            return bad;
+        }
+        let pk = self.relay.pk.to_bytes();
+        if let Some(first) = self.relay_earlier.first() {
+            let links: Vec<RelayLink> = self.relay_earlier.iter().map(|e| e.link.clone()).collect();
+            if vettid_vms::relay_link::verify_chain(first.link.old_key(), &pk, &links).is_err() {
+                return bad;
+            }
+        }
+        let mut last: Option<&str> = None;
+        for e in &self.relay_earlier {
+            if !vettid_relay::client::valid_msg_id(&e.cut_off) || last.is_some_and(|l| l > e.cut_off.as_str()) {
+                return bad;
+            }
+            last = Some(&e.cut_off);
+        }
+        if self.relay_seen.iter().any(|l| l.verify().is_err()) {
+            return bad;
+        }
+        Ok(())
+    }
+
 
     /// The vault's keys, checked ([`VaultKeys::load`]).
     pub fn keys(&self) -> Result<VaultKeys, StoreError> {
@@ -413,7 +493,7 @@ impl DeviceState {
         // (it holds no raw control characters; U+2028 is 3 bytes, 6 escaped).
         let inbox: usize = self.inbox.iter().map(|i| (i.body.len() + i.id.len() + i.kind.len() + 512) * 2 + 32).sum();
         let unlinked = self.unlinked.as_ref().map_or(0, |r| r.len() * 6 + 32);
-        let links = (self.vault.chain.len() + self.vault.seen_links.len()) * 2560;
+        let links = (self.vault.chain.len() + self.vault.seen_links.len()) * 2560 + (self.vault.relay_earlier.len() + self.vault.relay_seen.len()) * 512 + 256;
         let end = self.access_end.as_ref().map_or(0, |p| (p.id.len() + p.session_id.as_ref().map_or(0, String::len)) * 6 + 96);
         16 * 1024
             + self.vault_token.len()
@@ -502,6 +582,13 @@ impl DeviceState {
         }
         if let Some(t) = self.vault.rekey_refused_since {
             vault = vault.string("rekey_refused_since", &format_ts(t));
+        }
+        let earlier: Vec<String> = self.vault.relay_earlier.iter().map(|e| Builder::new().raw("link", &e.link.marshal()).string("cut_off", &e.cut_off).finish()).collect();
+        let relay_links = |l: &[RelayLink]| format!("[{}]", l.iter().map(RelayLink::marshal).collect::<Vec<_>>().join(","));
+        vault = vault.raw("relay_earlier", &format!("[{}]", earlier.join(","))).raw("relay_seen", &relay_links(&self.vault.relay_seen));
+        if let Some(c) = &self.vault.relay_conflict {
+            let c = Builder::new().base64("old", &c.old).base64("first", &c.first).base64("second", &c.second).finish();
+            vault = vault.raw("relay_conflict", &c);
         }
         let vault = vault.finish();
         let times = |m: &BTreeMap<String, DateTime<Utc>>| {
@@ -657,8 +744,49 @@ impl DeviceState {
             if seen_links.len() > MAX_SEEN {
                 return Err(StoreError::Corrupt);
             }
-            VaultRecord { ik, kem, relay, paired_ik: k32(&v, "paired_ik")?, chain: links("chain")?, seen_links, conflict, rekey_refused_since, keys_moved_ts }
+            VaultRecord {
+                ik,
+                kem,
+                relay,
+                paired_ik: k32(&v, "paired_ik")?,
+                chain: links("chain")?,
+                seen_links,
+                conflict,
+                rekey_refused_since,
+                keys_moved_ts,
+                relay_earlier: Vec::new(),
+                relay_seen: Vec::new(),
+                relay_conflict: None,
+            }
         };
+        let mut vault = vault;
+        const RELAY_FIELDS: [&str; 3] = ["relay_earlier", "relay_seen", "relay_conflict"];
+        if version < 4 {
+            // From before the relay links: none of their fields.
+            if RELAY_FIELDS.iter().any(|n| v.has(n)) {
+                return Err(StoreError::Corrupt);
+            }
+        } else {
+            // v is at level 2: its arrays' elements at 3, a link in one at 4.
+            let link = |raw: &str, level: usize| RelayLink::parse(raw, level).map_err(|_| StoreError::Corrupt);
+            vault.relay_earlier = v
+                .array("relay_earlier")
+                .map_err(c)?
+                .iter()
+                .map(|raw| {
+                    let e = strict_json::as_object(raw, 3).map_err(c)?;
+                    Ok(EarlierRelay { link: link(e.get("link").ok_or(StoreError::Corrupt)?, 4)?, cut_off: e.string("cut_off").map_err(c)? })
+                })
+                .collect::<Result<_, StoreError>>()?;
+            vault.relay_seen = v.array("relay_seen").map_err(c)?.iter().map(|raw| link(raw, 3)).collect::<Result<_, _>>()?;
+            if v.has("relay_conflict") {
+                let x = v.object("relay_conflict", 2).map_err(c)?;
+                let k = |n: &str| -> Result<[u8; 32], StoreError> { x.base64(n, Some(32)).map_err(c)?.try_into().map_err(|_| StoreError::Corrupt) };
+                vault.relay_conflict = Some(RelayConflict { old: k("old")?, first: k("first")?, second: k("second")? });
+            }
+        }
+        // Checked as it is read, as the identity links are.
+        vault.check_relay()?;
         // Checked as it is read: a chain that doesn't check is never used.
         vault.keys()?;
         let epoch = parse_epoch(&o.object("epoch", 1).map_err(c)?, 1)?;
